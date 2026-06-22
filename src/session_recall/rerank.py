@@ -28,4 +28,6 @@ class VoyageReranker:
         if not documents:
             return []
         res = self.client.rerank(query, documents, model=self.model, top_k=top_k)
-        return [(r.index, r.relevance_score) for r in res.results]
+        results = [(r.index, r.relevance_score) for r in res.results]
+        results.sort(key=lambda x: x[1], reverse=True)
+        return results
