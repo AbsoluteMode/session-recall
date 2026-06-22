@@ -11,6 +11,7 @@ class FakeEmbedder:
     """Deterministic pseudo-embeddings from text hash. No network."""
     def __init__(self, dim: int = EMBED_DIM):
         self.dim = dim
+        self.doc_calls = 0
 
     def _vec(self, text: str) -> list[float]:
         h = hashlib.sha256(text.encode("utf-8")).digest()
@@ -23,6 +24,7 @@ class FakeEmbedder:
         return [v / norm for v in vals]
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.doc_calls += 1
         return [self._vec(t) for t in texts]
 
     def embed_query(self, text: str) -> list[float]:

@@ -16,8 +16,10 @@ def test_index_then_incremental_noop(tmp_path):
     emb = FakeEmbedder()
     first = index_corpus(store, emb, projects)
     assert first == 2  # 2 surface chunks in fixture
+    calls_after_first = emb.doc_calls
     second = index_corpus(store, emb, projects)
     assert second == 0  # nothing changed -> no re-embed
+    assert emb.doc_calls == calls_after_first  # embedder NOT re-invoked
     store.close()
 
 def test_changed_file_reindexes(tmp_path):
