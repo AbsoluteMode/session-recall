@@ -31,3 +31,20 @@ def test_indexed_marker(tmp_path):
     assert s.is_indexed("/f.jsonl", "sig1")
     assert not s.is_indexed("/f.jsonl", "sig2")  # changed signature
     s.close()
+
+def test_fts_or_join_non_adjacent_terms(tmp_path):
+    """Regression for I2: fts("drop design", …) must match a chunk that contains
+    both words but NOT as a consecutive phrase.  Under the old phrase-match
+    implementation ("drop design") this would return nothing."""
+    s = Store(tmp_path / "t.db")
+    cid = s.add(_chunk("u1", "resilient drop delivery design"), [0.0] * 1024)
+    hits = s.fts("drop design", 5)
+    assert cid in hits, "OR-join FTS failed to match non-adjacent terms"
+    s.close()
+
+def test_fts_empty_query_returns_empty(tmp_path):
+    """Empty query must short-circuit to [] without hitting SQLite."""
+    s = Store(tmp_path / "t.db")
+    s.add(_chunk("u1", "some text"), [0.0] * 1024)
+    assert s.fts("", 5) == []
+    s.close()

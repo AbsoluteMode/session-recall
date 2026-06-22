@@ -46,11 +46,11 @@ class Recall:
                     continue
         return turns
 
-    def _file_for(self, session_id: str) -> str:
+    def _file_for(self, uuid: str) -> str:
         row = self.store.db.execute(
-            "SELECT file_path FROM chunks WHERE session_id = ? LIMIT 1", (session_id,)).fetchone()
+            "SELECT file_path FROM chunks WHERE uuid = ? LIMIT 1", (uuid,)).fetchone()
         if not row:
-            raise KeyError(session_id)
+            raise KeyError(uuid)
         return row[0]
 
     def _as_turn(self, obj: dict) -> Turn:
@@ -60,7 +60,7 @@ class Recall:
         return Turn(role=msg.get("role", ""), type=obj.get("type", ""), content=text or "", raw=obj)
 
     def expand_around(self, session_id: str, uuid: str, before: int = 2, after: int = 2) -> list[Turn]:
-        objs = self._read_turns(self._file_for(session_id))
+        objs = self._read_turns(self._file_for(uuid))
         idx = next((i for i, o in enumerate(objs) if o.get("uuid") == uuid), None)
         if idx is None:
             return []
@@ -68,7 +68,7 @@ class Recall:
         return [self._as_turn(o) for o in objs[lo:hi]]
 
     def step(self, session_id: str, uuid: str, direction: str, count: int = 1) -> list[Turn]:
-        objs = self._read_turns(self._file_for(session_id))
+        objs = self._read_turns(self._file_for(uuid))
         idx = next((i for i, o in enumerate(objs) if o.get("uuid") == uuid), None)
         if idx is None:
             return []

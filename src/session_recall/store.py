@@ -56,10 +56,13 @@ class Store:
         return [(r[0], r[1]) for r in rows]
 
     def fts(self, query: str, n: int) -> list[int]:
-        safe = '"' + query.replace('"', '""') + '"'
+        terms = [t for t in query.split() if t]
+        if not terms:
+            return []
+        match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
         rows = self.db.execute(
             "SELECT chunk_id FROM fts_chunks WHERE fts_chunks MATCH ? LIMIT ?",
-            (safe, n)).fetchall()
+            (match, n)).fetchall()
         return [r[0] for r in rows]
 
     def get_chunk(self, chunk_id: int) -> Chunk:
