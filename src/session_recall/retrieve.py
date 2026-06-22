@@ -72,7 +72,12 @@ class Recall:
         idx = next((i for i, o in enumerate(objs) if o.get("uuid") == uuid), None)
         if idx is None:
             return []
-        target = idx + count if direction == "next" else idx - count
+        if direction == "next":
+            target = idx + count
+        elif direction == "prev":
+            target = idx - count
+        else:
+            raise ValueError(f"direction must be 'next' or 'prev', got {direction!r}")
         if 0 <= target < len(objs):
             return [self._as_turn(objs[target])]
         return []

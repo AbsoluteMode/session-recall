@@ -21,6 +21,7 @@ def test_recall_search_finds_relevant(tmp_path):
     hits = r.recall_search("cache embeddings", k=2)
     assert hits
     assert "cache" in hits[0].snippet.lower()
+    assert hits[0].session_id == "sa"
 
 def test_expand_around_returns_raw_turn(tmp_path):
     r = _built(tmp_path)
