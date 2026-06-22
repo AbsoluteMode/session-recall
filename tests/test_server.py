@@ -1,6 +1,5 @@
 # tests/test_server.py
 import shutil
-from pathlib import Path
 from session_recall.store import Store
 from session_recall.embed import FakeEmbedder
 from session_recall.rerank import FakeReranker

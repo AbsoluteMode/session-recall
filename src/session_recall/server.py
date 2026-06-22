@@ -16,6 +16,9 @@ def build_recall() -> Recall:
 
 
 def _r() -> Recall:
+    # Lazy single-instance init. Assumes single-threaded asyncio use (the FastMCP
+    # event loop); the None-check race is benign under CPython's GIL for a local
+    # single-user server.
     global _recall
     if _recall is None:
         _recall = build_recall()
