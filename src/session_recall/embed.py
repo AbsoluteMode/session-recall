@@ -16,7 +16,7 @@ class FakeEmbedder:
         h = hashlib.sha256(text.encode("utf-8")).digest()
         seed = int.from_bytes(h[:8], "big")
         vals = []
-        for i in range(self.dim):
+        for _ in range(self.dim):
             seed = (seed * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
             vals.append((seed >> 11) / float(1 << 53) * 2 - 1)
         norm = math.sqrt(sum(v * v for v in vals)) or 1.0

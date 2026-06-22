@@ -11,4 +11,4 @@ def test_fake_is_deterministic_and_right_dim():
 def test_fake_documents_batch():
     e = FakeEmbedder()
     vecs = e.embed_documents(["a", "b"])
-    assert len(vecs) == 2 and len(vecs[0]) == EMBED_DIM
+    assert len(vecs) == 2 and all(len(v) == EMBED_DIM for v in vecs)
