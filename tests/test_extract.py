@@ -1,20 +1,23 @@
+import json
+import pathlib
+
 from session_recall.extract import extract_file
 
-FIX = "tests/fixtures/session_a.jsonl"
+FIX = str(pathlib.Path(__file__).parent / "fixtures" / "session_a.jsonl")
 
 def test_extracts_only_surface():
     chunks = extract_file(FIX, project="proj")
     texts = [(c.role, c.text) for c in chunks]
     assert ("user", "how do we cache embeddings") in texts
     assert ("assistant", "We cache via an on-disk store.") in texts
-    # excluded: tool_result-as-user, thinking, queue-operation
+    # excluded: tool_result-as-user, thinking, queue-operation, tool_use-only
     assert len(chunks) == 2
     assert all("secret reasoning" not in c.text for c in chunks)
     assert all("tool output not human" not in c.text for c in chunks)
+    assert all("bash" not in c.text for c in chunks)
 
 def test_offsets_roundtrip_to_source_line():
     chunks = extract_file(FIX, project="proj")
-    import json
     with open(FIX, "rb") as f:
         data = f.read()
     for c in chunks:
