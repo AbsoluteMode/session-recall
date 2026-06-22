@@ -6,6 +6,7 @@ dependencies = [
     "sqlite-vec==0.1.9",
     "voyageai>=0.3.0",
     "mcp>=1.2.0",
+    "pysqlite3>=0.6.0; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]

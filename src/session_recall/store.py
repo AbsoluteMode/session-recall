@@ -2,7 +2,9 @@
 # sqlite3 is compiled without SQLITE_ENABLE_LOAD_EXTENSION, so enable_load_extension()
 # and load_extension() are absent. pysqlite3 (wheel) provides them, which sqlite-vec
 # requires to load vec0. The rest of the API (execute, fetchall, etc.) is identical.
-import pysqlite3 as sqlite3
+import sqlite3
+if not hasattr(sqlite3.Connection, "enable_load_extension"):
+    import pysqlite3 as sqlite3  # macOS stdlib sqlite3 lacks extension loading
 from pathlib import Path
 import sqlite_vec
 from .config import EMBED_DIM
