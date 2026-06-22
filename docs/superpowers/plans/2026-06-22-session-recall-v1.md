@@ -785,7 +785,8 @@ def _built(tmp_path):
 def test_recall_search_finds_relevant(tmp_path):
     r = _built(tmp_path)
     hits = r.recall_search("cache embeddings", k=2)
-    assert hits and hits[0].text_or_snippet_contains("cache") if hasattr(hits[0], "text_or_snippet_contains") else "cache" in hits[0].snippet
+    assert hits
+    assert "cache" in hits[0].snippet.lower()
 
 def test_expand_around_returns_raw_turn(tmp_path):
     r = _built(tmp_path)
@@ -903,7 +904,7 @@ class Recall:
         return hits
 ```
 
-Note for the test: `Anchor` has no `text_or_snippet_contains`; the test's `hasattr` guard falls through to the `"cache" in hits[0].snippet` branch, which is the real assertion.
+Note: `recall_search` degrades to FTS-only if embedding fails (the `try/except` around `embed_query`), so a Voyage outage still returns keyword hits.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
