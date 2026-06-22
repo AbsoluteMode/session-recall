@@ -12,6 +12,9 @@ def test_add_and_knn(tmp_path):
     b = s.add(_chunk("u2", "beta"), [0.0, 1.0] + [0.0] * 1022)
     hits = s.knn([1.0] + [0.0] * 1023, n=2)
     assert hits[0][0] == a  # nearest is u1
+    assert hits[1][0] == b
+    assert isinstance(hits[0][1], float)
+    assert hits[0][1] < hits[1][1]
     s.close()
 
 def test_fts_and_get_chunk(tmp_path):

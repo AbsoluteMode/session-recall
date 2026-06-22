@@ -4,7 +4,7 @@
 # requires to load vec0. The rest of the API (execute, fetchall, etc.) is identical.
 import sqlite3
 if not hasattr(sqlite3.Connection, "enable_load_extension"):
-    import pysqlite3 as sqlite3  # macOS stdlib sqlite3 lacks extension loading
+    import pysqlite3 as sqlite3  # type: ignore[no-redef]  # macOS stdlib lacks extension loading
 from pathlib import Path
 import sqlite_vec
 from .config import EMBED_DIM
@@ -13,6 +13,7 @@ from .models import Chunk
 _COLS = ["session_id", "uuid", "role", "text", "project", "cwd",
          "git_branch", "ts", "file_path", "byte_offset", "byte_len",
          "turn_index", "content_hash"]
+_INT_COLS = {"ts", "byte_offset", "byte_len", "turn_index"}
 
 
 class Store:
@@ -25,8 +26,8 @@ class Store:
         self._schema()
 
     def _schema(self):
-        self.db.execute(f"""CREATE TABLE IF NOT EXISTS chunks(
-            id INTEGER PRIMARY KEY, {', '.join(c + ' TEXT' for c in _COLS)})""")
+        col_defs = ", ".join(f"{c} INTEGER" if c in _INT_COLS else f"{c} TEXT" for c in _COLS)
+        self.db.execute(f"CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, {col_defs})")
         self.db.execute(
             f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0("
             f"chunk_id INTEGER PRIMARY KEY, embedding FLOAT[{EMBED_DIM}])")
