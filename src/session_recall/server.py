@@ -1,0 +1,50 @@
+# src/session_recall/server.py
+from dataclasses import asdict
+from mcp.server.fastmcp import FastMCP
+from .config import DB_PATH
+from .store import Store
+from .embed import VoyageEmbedder
+from .rerank import VoyageReranker
+from .retrieve import Recall
+
+mcp = FastMCP("session-recall")
+_recall: Recall | None = None
+
+
+def build_recall() -> Recall:
+    return Recall(Store(DB_PATH), VoyageEmbedder(), VoyageReranker())
+
+
+def _r() -> Recall:
+    global _recall
+    if _recall is None:
+        _recall = build_recall()
+    return _recall
+
+
+@mcp.tool()
+def recall_search(query: str, k: int = 10) -> list[dict]:
+    """Semantically search past Claude Code sessions. Returns ranked anchors."""
+    return [asdict(a) for a in _r().recall_search(query, k=k)]
+
+
+@mcp.tool()
+def expand_around(session_id: str, uuid: str, before: int = 2, after: int = 2) -> list[dict]:
+    """Return the raw turns around an anchor (tool calls, outputs, thinking)."""
+    return [asdict(t) for t in _r().expand_around(session_id, uuid, before, after)]
+
+
+@mcp.tool()
+def step(session_id: str, uuid: str, direction: str, count: int = 1) -> list[dict]:
+    """Walk to an adjacent turn ('next' or 'prev')."""
+    return [asdict(t) for t in _r().step(session_id, uuid, direction, count)]
+
+
+@mcp.tool()
+def grep(pattern: str, session_id: str | None = None) -> list[dict]:
+    """On-demand substring scan over raw session transcripts."""
+    return [asdict(a) for a in _r().grep(pattern, session_id)]
+
+
+def main():
+    mcp.run()
