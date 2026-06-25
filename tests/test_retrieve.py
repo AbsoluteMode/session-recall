@@ -55,3 +55,33 @@ def test_expand_around_multifile_session_resolves_by_uuid(tmp_path):
     turns = r.expand_around("sa", "side1")
     assert turns, "expand_around returned nothing — uuid lookup broken"
     assert any("sidechain" in t.content for t in turns)
+
+
+def test_recall_collapses_identical_content_across_sessions(tmp_path):
+    """Two chunks with identical text (same content_hash) from different sessions
+    must collapse to ONE result — identical text never wastes two top-k slots.
+    All rows stay in the DB (provenance preserved)."""
+    import hashlib
+    from session_recall.models import Chunk
+
+    def mk(sid, uuid, text, fp):
+        return Chunk(session_id=sid, uuid=uuid, role="assistant", text=text, project="p",
+                     cwd="/c", git_branch="b", ts=1, file_path=fp, byte_offset=0, byte_len=5,
+                     turn_index=0, content_hash=hashlib.sha256(text.encode()).hexdigest())
+
+    store = Store(tmp_path / "d.db")
+    emb = FakeEmbedder()
+    dup = "resilient drop delivery design notes"
+    vecs = emb.embed_documents([dup, dup, "completely unrelated subject matter"])
+    store.add(mk("s1", "u1", dup, "/a.jsonl"), vecs[0])
+    store.add(mk("s2", "u2", dup, "/b.jsonl"), vecs[1])  # identical content, different session
+    store.add(mk("s3", "u3", "completely unrelated subject matter", "/c.jsonl"), vecs[2])
+    r = Recall(store, emb, FakeReranker())
+    hits = r.recall_search(dup, k=10)
+    dup_hits = [a for a in hits if a.snippet.startswith("resilient drop")]
+    assert len(dup_hits) == 1, f"identical content not collapsed: {len(dup_hits)} copies in top-k"
+    # both rows still in the DB (provenance preserved, not deleted)
+    assert store.db.execute(
+        "SELECT count(*) FROM chunks WHERE content_hash = ?",
+        (hashlib.sha256(dup.encode()).hexdigest(),)).fetchone()[0] == 2
+    store.close()

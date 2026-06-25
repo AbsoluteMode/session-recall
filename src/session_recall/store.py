@@ -48,6 +48,19 @@ class Store:
         self.db.commit()
         return cid
 
+    def delete_file(self, path: str):
+        """Remove all chunks (+ their vec/fts rows) for a file. Called before
+        re-indexing a changed file so a growing transcript does not accumulate
+        duplicate chunks every time it is re-scanned. No-op for a new file."""
+        ids = [r[0] for r in self.db.execute(
+            "SELECT id FROM chunks WHERE file_path = ?", (path,)).fetchall()]
+        if ids:
+            marks = ",".join("?" * len(ids))
+            self.db.execute(f"DELETE FROM vec_chunks WHERE chunk_id IN ({marks})", ids)
+            self.db.execute(f"DELETE FROM fts_chunks WHERE chunk_id IN ({marks})", ids)
+            self.db.execute("DELETE FROM chunks WHERE file_path = ?", (path,))
+        self.db.commit()
+
     def knn(self, query_vec: list[float], n: int) -> list[tuple[int, float]]:
         rows = self.db.execute(
             "SELECT chunk_id, distance FROM vec_chunks "

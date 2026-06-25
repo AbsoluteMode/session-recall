@@ -28,6 +28,18 @@ class Recall:
         if not ids:
             return []
         chunks = [self.store.get_chunk(cid) for cid in ids]
+        # Collapse exact duplicates (same content across resumed sessions / sidechains)
+        # BEFORE rerank, so identical text never wastes two top-k slots. All rows remain
+        # in the DB (provenance preserved); we return one representative per content_hash,
+        # keeping the highest-priority occurrence (KNN order, then FTS).
+        seen: set[str] = set()
+        distinct = []
+        for c in chunks:
+            if c.content_hash in seen:
+                continue
+            seen.add(c.content_hash)
+            distinct.append(c)
+        chunks = distinct
         ranked = self.reranker.rerank(query, [c.text for c in chunks], top_k=k)
         out = []
         for orig_idx, score in ranked:

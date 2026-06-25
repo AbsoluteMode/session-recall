@@ -1,11 +1,13 @@
 from pathlib import Path
-from .extract import extract_file
+from .extract import extract_file, EXTRACTOR_VERSION
 from .store import Store
 from .embed import Embedder
 
 def _file_sig(path: Path) -> str:
     st = path.stat()
-    return f"{int(st.st_mtime)}:{st.st_size}"
+    # Extractor version is part of the signature: bumping it invalidates every
+    # file so a changed extractor triggers a clean re-index on the next run.
+    return f"v{EXTRACTOR_VERSION}:{int(st.st_mtime)}:{st.st_size}"
 
 def _project_name(project_dir: Path) -> str:
     # "-Users-me-proj" -> "proj" (last path segment of the decoded dir)
@@ -27,6 +29,9 @@ def index_corpus(store: Store, embedder: Embedder, projects_dir: Path) -> int:
             sig = _file_sig(jsonl)
             if store.is_indexed(str(jsonl), sig):
                 continue
+            # Changed file (or version bump): drop stale rows before re-adding so a
+            # growing transcript never accumulates duplicate chunks. No-op if new.
+            store.delete_file(str(jsonl))
             chunks = extract_file(str(jsonl), project=project)
             if chunks:
                 vectors = embedder.embed_documents([c.text for c in chunks])
