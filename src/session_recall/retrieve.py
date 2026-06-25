@@ -65,11 +65,49 @@ class Recall:
             raise KeyError(uuid)
         return row[0]
 
-    def _as_turn(self, obj: dict) -> Turn:
+    @staticmethod
+    def _render_content(obj: dict) -> str:
+        """Human-readable content for a raw turn.
+
+        NEVER emits the encrypted thinking *signature* or the full message
+        envelope (usage/requestId/etc.) — those flooded the agent with kilobytes
+        of base64 and metadata, making drill-down useless. Assistant blocks are
+        flattened to readable text; tool calls/outputs are shown compactly.
+        """
         msg = obj.get("message") or {}
         content = msg.get("content")
-        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-        return Turn(role=msg.get("role", ""), type=obj.get("type", ""), content=text or "", raw=obj)
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return ""
+        parts: list[str] = []
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            bt = b.get("type")
+            if bt == "text":
+                parts.append(b.get("text", ""))
+            elif bt == "thinking":
+                th = (b.get("thinking") or "").strip()  # the TEXT, never b["signature"]
+                if th:
+                    parts.append(f"[thinking] {th}")
+            elif bt == "tool_use":
+                arg = json.dumps(b.get("input", {}), ensure_ascii=False)
+                parts.append(f"[tool_use:{b.get('name', '')}] {arg[:300]}")
+            elif bt == "tool_result":
+                rc = b.get("content")
+                rc = rc if isinstance(rc, str) else json.dumps(rc, ensure_ascii=False)
+                parts.append(f"[tool_result] {rc[:500]}")
+        return "\n".join(p for p in parts if p)
+
+    def _as_turn(self, obj: dict) -> Turn:
+        msg = obj.get("message") or {}
+        return Turn(
+            role=msg.get("role", ""),
+            type=obj.get("type", ""),
+            content=self._render_content(obj),
+            raw={"uuid": obj.get("uuid", ""), "timestamp": obj.get("timestamp", "")},
+        )
 
     def expand_around(self, session_id: str, uuid: str, before: int = 2, after: int = 2) -> list[Turn]:
         objs = self._read_turns(self._file_for(uuid))

@@ -57,6 +57,32 @@ def test_expand_around_multifile_session_resolves_by_uuid(tmp_path):
     assert any("sidechain" in t.content for t in turns)
 
 
+def test_expand_around_output_is_clean_no_signature_or_envelope(tmp_path):
+    """expand_around must return readable text — never the base64 thinking
+    signature or the full message envelope (the live bug that flooded the agent
+    with kilobytes of useless base64/metadata)."""
+    import dataclasses
+    proj = tmp_path / "projects" / "-Users-me-proj"
+    proj.mkdir(parents=True)
+    sig = "ErwTCmMIDhgCKkBn13Tkjy" * 40  # base64-like encrypted thinking signature
+    (proj / "s.jsonl").write_text("\n".join([
+        '{"type":"user","uuid":"u1","sessionId":"sx","message":{"role":"user","content":"the question"}}',
+        '{"type":"assistant","uuid":"a1","sessionId":"sx","message":{"role":"assistant","content":'
+        '[{"type":"thinking","thinking":"","signature":"' + sig + '"},'
+        '{"type":"text","text":"the real answer about caching"}]}}',
+    ]) + "\n")
+    store = Store(tmp_path / "e.db")
+    emb = FakeEmbedder()
+    index_corpus(store, emb, tmp_path / "projects")
+    r = Recall(store, emb, FakeReranker())
+    turns = r.expand_around("sx", "a1", before=1, after=0)
+    asst = [t for t in turns if t.type == "assistant"]
+    assert asst and "the real answer about caching" in asst[0].content
+    blob = str([dataclasses.asdict(t) for t in turns])
+    assert sig not in blob, "encrypted thinking signature leaked into expand_around output"
+    assert "requestId" not in blob and "cache_read_input_tokens" not in blob, "raw envelope leaked"
+
+
 def test_recall_collapses_identical_content_across_sessions(tmp_path):
     """Two chunks with identical text (same content_hash) from different sessions
     must collapse to ONE result — identical text never wastes two top-k slots.
