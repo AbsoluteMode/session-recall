@@ -33,3 +33,7 @@ def main(argv=None):
         for a in recall.recall_search(args.query, k=args.k):
             print(f"[{a.score:.3f}] {a.project} {a.session_id} {a.role}: {a.snippet}")
     store.close()
+
+
+if __name__ == "__main__":
+    main()

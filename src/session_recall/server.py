@@ -51,3 +51,7 @@ def grep(pattern: str, session_id: str | None = None) -> list[dict]:
 
 def main():
     mcp.run()
+
+
+if __name__ == "__main__":
+    main()

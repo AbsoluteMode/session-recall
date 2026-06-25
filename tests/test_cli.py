@@ -1,4 +1,6 @@
 import shutil
+import subprocess
+import sys
 from session_recall import cli, config
 from session_recall.embed import FakeEmbedder
 
@@ -15,3 +17,16 @@ def test_cli_index_then_search(tmp_path, monkeypatch, capsys):
     cli.main(["search", "cache embeddings"])
     out = capsys.readouterr().out
     assert "cache" in out
+
+
+def test_cli_module_entrypoint_runs_main():
+    # Regression: `python -m session_recall.cli` must invoke main(), not no-op.
+    # A missing __main__ guard once made `index` silently do nothing (no DB).
+    proc = subprocess.run(
+        [sys.executable, "-m", "session_recall.cli"],
+        capture_output=True,
+        text=True,
+    )
+    # argparse requires a subcommand -> exit 2 + usage text proves main() ran.
+    assert proc.returncode == 2
+    assert "usage" in proc.stderr.lower()
