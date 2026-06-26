@@ -10,42 +10,65 @@ def _snippet(text: str, n: int = 200) -> str:
     return text[:n] + ("…" if len(text) > n else "")
 
 class Recall:
-    def __init__(self, store: Store, embedder: Embedder, reranker: Reranker):
+    def __init__(self, store: Store, embedder: Embedder, reranker: "Reranker | None" = None):
         self.store = store
         self.embedder = embedder
         self.reranker = reranker
 
+    @staticmethod
+    def _anchor(c, score: float) -> Anchor:
+        return Anchor(session_id=c.session_id, uuid=c.uuid, role=c.role,
+                      snippet=_snippet(c.text), score=score, project=c.project, when=c.ts)
+
     def recall_search(self, query: str, k: int = 10, candidates: int = 100) -> list[Anchor]:
-        ids: list[int] = []
+        order: list[int] = []
+        dist: dict[int, float | None] = {}
         try:
             qv = self.embedder.embed_query(query)
-            ids = [cid for cid, _ in self.store.knn(qv, candidates)]
+            for cid, d in self.store.knn(qv, candidates):
+                order.append(cid)
+                dist[cid] = d
         except Exception:
-            pass  # degrade to FTS-only if embedding fails
+            pass  # embedding unavailable -> FTS-only
         for cid in self.store.fts(query, candidates):
-            if cid not in ids:
-                ids.append(cid)
-        if not ids:
+            if cid not in dist:
+                order.append(cid)
+                dist[cid] = None  # keyword match, no vector distance
+        if not order:
             return []
-        chunks = [self.store.get_chunk(cid) for cid in ids]
-        # Collapse exact duplicates (same content across resumed sessions / sidechains)
-        # BEFORE rerank, so identical text never wastes two top-k slots. All rows remain
-        # in the DB (provenance preserved); we return one representative per content_hash,
-        # keeping the highest-priority occurrence (KNN order, then FTS).
+        # Collapse exact duplicates (same content across resumed sessions / sidechains) so
+        # identical text never wastes two top-k slots. All rows stay in the DB (provenance);
+        # we keep the highest-priority occurrence (KNN order, then FTS).
         seen: set[str] = set()
-        distinct = []
-        for c in chunks:
+        distinct: list[int] = []
+        chunk_by_id = {}
+        for cid in order:
+            c = self.store.get_chunk(cid)
             if c.content_hash in seen:
                 continue
             seen.add(c.content_hash)
-            distinct.append(c)
-        chunks = distinct
-        ranked = self.reranker.rerank(query, [c.text for c in chunks], top_k=k)
-        out = []
-        for orig_idx, score in ranked:
-            c = chunks[orig_idx]
-            out.append(Anchor(session_id=c.session_id, uuid=c.uuid, role=c.role,
-                              snippet=_snippet(c.text), score=score, project=c.project, when=c.ts))
+            chunk_by_id[cid] = c
+            distinct.append(cid)
+
+        # Rerank if a reranker is configured AND reachable. The reranker is OPTIONAL (some
+        # embedding providers ship none) and may be down — either way we fall back to the
+        # KNN/FTS candidate order so recall never hard-fails.
+        ranked: list[tuple[int, float]] | None = None
+        if self.reranker is not None:
+            try:
+                ranked = self.reranker.rerank(
+                    query, [chunk_by_id[cid].text for cid in distinct], top_k=k)
+            except Exception:
+                ranked = None
+
+        if ranked is not None:
+            return [self._anchor(chunk_by_id[distinct[idx]], score) for idx, score in ranked]
+        # no reranker: KNN-similarity order; score monotonic in similarity, metric-agnostic
+        out: list[Anchor] = []
+        for cid in distinct[:k]:
+            d = dist.get(cid)
+            score = round(1.0 / (1.0 + d), 4) if isinstance(d, (int, float)) else 0.0
+            out.append(self._anchor(chunk_by_id[cid], score))
         return out
 
     def _read_turns(self, file_path: str) -> list[dict]:

@@ -3,8 +3,8 @@ from dataclasses import asdict
 from mcp.server.fastmcp import FastMCP
 from .config import DB_PATH
 from .store import Store
-from .embed import VoyageEmbedder
-from .rerank import VoyageReranker
+from .embed import make_embedder
+from .rerank import make_reranker
 from .retrieve import Recall
 
 mcp = FastMCP("session-recall")
@@ -12,7 +12,7 @@ _recall: Recall | None = None
 
 
 def build_recall() -> Recall:
-    return Recall(Store(DB_PATH), VoyageEmbedder(), VoyageReranker())
+    return Recall(Store(DB_PATH), make_embedder(), make_reranker())
 
 
 def _r() -> Recall:

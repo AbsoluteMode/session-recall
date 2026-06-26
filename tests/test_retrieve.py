@@ -83,6 +83,38 @@ def test_expand_around_output_is_clean_no_signature_or_envelope(tmp_path):
     assert "requestId" not in blob and "cache_read_input_tokens" not in blob, "raw envelope leaked"
 
 
+def test_recall_search_without_reranker_uses_knn_order(tmp_path):
+    """reranker=None must work (graceful fallback): KNN-similarity order, deduped,
+    monotonic scores — recall never hard-fails without a reranker (pluggable providers)."""
+    import hashlib
+    from session_recall.models import Chunk
+
+    def mk(uuid, text, slot):
+        v = [0.0] * 1024
+        v[slot] = 1.0
+        c = Chunk(session_id="s", uuid=uuid, role="assistant", text=text, project="p",
+                  cwd="/c", git_branch="b", ts=1, file_path="/f.jsonl", byte_offset=0,
+                  byte_len=5, turn_index=0, content_hash=hashlib.sha256(text.encode()).hexdigest())
+        return c, v
+
+    store = Store(tmp_path / "nr.db")
+    store.add(*mk("u1", "alpha apple", 0))
+    store.add(*mk("u2", "beta banana", 1))
+    qvec = [0.0] * 1024
+    qvec[0] = 1.0  # closest to u1
+
+    class _QEmb(FakeEmbedder):
+        def embed_query(self, text):
+            return qvec
+
+    hits = Recall(store, _QEmb(), None).recall_search("anything", k=10)  # reranker=None
+    assert hits, "no-reranker recall returned nothing"
+    assert hits[0].snippet.startswith("alpha apple")   # nearest by KNN distance
+    assert hits[0].score >= hits[-1].score             # monotonic
+    assert all(isinstance(h.score, float) for h in hits)
+    store.close()
+
+
 def test_recall_collapses_identical_content_across_sessions(tmp_path):
     """Two chunks with identical text (same content_hash) from different sessions
     must collapse to ONE result — identical text never wastes two top-k slots.

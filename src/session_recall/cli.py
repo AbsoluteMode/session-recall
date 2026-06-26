@@ -1,18 +1,10 @@
 import argparse
 from . import config
 from .store import Store
-from .embed import VoyageEmbedder
-from .rerank import VoyageReranker
+from .embed import make_embedder
+from .rerank import make_reranker
 from .index import index_corpus
 from .retrieve import Recall
-
-
-def make_embedder():
-    return VoyageEmbedder()
-
-
-def make_reranker():
-    return VoyageReranker()
 
 
 def main(argv=None):

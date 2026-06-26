@@ -11,6 +11,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-mock>=3.12"]
+openai = ["openai>=1.0"]
 
 [project.scripts]
 session-recall = "session_recall.cli:main"
