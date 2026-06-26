@@ -56,6 +56,48 @@ def _chunk_in(uuid, text, file_path):
     return c
 
 
+def _chunk_cwd(uuid, text, cwd):
+    c = _chunk(uuid, text)
+    c.cwd = cwd
+    return c
+
+
+def test_knn_scope_filters_by_cwd_prefix(tmp_path):
+    """knn(scope_root=...) keeps only chunks whose cwd is at/under the root —
+    including worktrees nested under it."""
+    s = Store(tmp_path / "t.db")
+    inside = s.add(_chunk_cwd("u1", "alpha", "/repo/.claude/worktrees/wt-1"), [1.0] + [0.0] * 1023)
+    s.add(_chunk_cwd("u2", "alpha two", "/other/proj"), [0.9, 0.1] + [0.0] * 1022)
+    hits = s.knn([1.0] + [0.0] * 1023, n=5, scope_root="/repo")
+    ids = [cid for cid, _ in hits]
+    assert inside in ids
+    assert all(s.get_chunk(cid).cwd.startswith("/repo") for cid in ids)
+    s.close()
+
+
+def test_knn_scope_excludes_sibling_prefix(tmp_path):
+    """Boundary: scope '/repo' must NOT match the sibling '/repo-backend'."""
+    s = Store(tmp_path / "t.db")
+    s.add(_chunk_cwd("u1", "alpha", "/repo-backend/src"), [1.0] + [0.0] * 1023)
+    assert s.knn([1.0] + [0.0] * 1023, n=5, scope_root="/repo") == []
+    s.close()
+
+
+def test_fts_scope_filters_by_cwd_prefix(tmp_path):
+    s = Store(tmp_path / "t.db")
+    inside = s.add(_chunk_cwd("u1", "embedding cache", "/repo/sub"), [0.0] * 1024)
+    s.add(_chunk_cwd("u2", "embedding cache", "/other"), [0.0] * 1024)
+    assert s.fts("embedding", n=5, scope_root="/repo") == [inside]
+    s.close()
+
+
+def test_fts_scope_excludes_sibling_prefix(tmp_path):
+    s = Store(tmp_path / "t.db")
+    s.add(_chunk_cwd("u1", "embedding cache", "/repo-backend"), [0.0] * 1024)
+    assert s.fts("embedding", n=5, scope_root="/repo") == []
+    s.close()
+
+
 def test_delete_file_removes_chunks_vec_and_fts(tmp_path):
     """delete_file must clear a file's rows from chunks + vec_chunks + fts_chunks,
     leaving other files untouched (used for delete-before-reinsert)."""

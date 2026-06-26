@@ -115,6 +115,76 @@ def test_recall_search_without_reranker_uses_knn_order(tmp_path):
     store.close()
 
 
+def _scoped_chunk(uuid, text, cwd, slot, file_path="/f.jsonl", session_id="s"):
+    import hashlib
+    from session_recall.models import Chunk
+    v = [0.0] * 1024
+    v[slot] = 1.0
+    c = Chunk(session_id=session_id, uuid=uuid, role="assistant", text=text, project="p",
+              cwd=cwd, git_branch="b", ts=1, file_path=file_path, byte_offset=0, byte_len=5,
+              turn_index=0, content_hash=hashlib.sha256((uuid + text).encode()).hexdigest())
+    return c, v
+
+
+def test_recall_search_scoped_excludes_other_repos(tmp_path):
+    """scope_cwd restricts results to the repo, even when a nearer chunk lives
+    in another project."""
+    store = Store(tmp_path / "sc.db")
+    store.add(*_scoped_chunk("u1", "alpha apple", "/Users/me/repoA", 0))
+    store.add(*_scoped_chunk("u2", "alpha apple too", "/Users/me/repoB", 1))
+    qvec = [0.0] * 1024
+    qvec[1] = 1.0  # nearest is u2 (repoB)
+
+    class _QEmb(FakeEmbedder):
+        def embed_query(self, text):
+            return qvec
+
+    r = Recall(store, _QEmb(), None)
+    glob = r.recall_search("anything", k=10)
+    assert any(h.uuid == "u2" for h in glob), "global search should see repoB"
+    scoped = r.recall_search("anything", k=10, scope_cwd="/Users/me/repoA")
+    assert scoped and all(h.uuid == "u1" for h in scoped), "scoped search leaked another repo"
+    store.close()
+
+
+def test_recall_search_scope_normalizes_worktree(tmp_path):
+    """A query cwd inside a worktree must match chunks recorded in the main
+    checkout (worktrees collapse to the repo root)."""
+    store = Store(tmp_path / "wt.db")
+    store.add(*_scoped_chunk("u1", "alpha apple", "/Users/me/repoA", 0))
+    qvec = [0.0] * 1024
+    qvec[0] = 1.0
+
+    class _QEmb(FakeEmbedder):
+        def embed_query(self, text):
+            return qvec
+
+    r = Recall(store, _QEmb(), None)
+    scoped = r.recall_search("anything", k=10,
+                             scope_cwd="/Users/me/repoA/.claude/worktrees/wt-9")
+    assert scoped and scoped[0].uuid == "u1", "worktree cwd did not normalize to repo root"
+    store.close()
+
+
+def test_grep_scoped_to_repo(tmp_path):
+    fa = tmp_path / "a.jsonl"
+    fa.write_text('{"type":"user","uuid":"u1","sessionId":"sa",'
+                  '"message":{"role":"user","content":"needle here"}}\n')
+    fb = tmp_path / "b.jsonl"
+    fb.write_text('{"type":"user","uuid":"u2","sessionId":"sb",'
+                  '"message":{"role":"user","content":"needle here"}}\n')
+    store = Store(tmp_path / "g.db")
+    store.add(*_scoped_chunk("u1", "needle here", "/Users/me/repoA", 0,
+                             file_path=str(fa), session_id="sa"))
+    store.add(*_scoped_chunk("u2", "needle here", "/Users/me/repoB", 1,
+                             file_path=str(fb), session_id="sb"))
+    r = Recall(store, FakeEmbedder(), FakeReranker())
+    assert r.grep("needle")  # global sees both
+    hits = r.grep("needle", scope_cwd="/Users/me/repoA")
+    assert hits and all(h.session_id == "sa" for h in hits), "grep scope leaked another repo"
+    store.close()
+
+
 def test_recall_collapses_identical_content_across_sessions(tmp_path):
     """Two chunks with identical text (same content_hash) from different sessions
     must collapse to ONE result — identical text never wastes two top-k slots.

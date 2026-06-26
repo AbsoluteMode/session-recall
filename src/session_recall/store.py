@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite_vec
 from .config import EMBED_DIM
 from .models import Chunk
+from .scope import scope_clause
 
 _COLS = ["session_id", "uuid", "role", "text", "project", "cwd",
          "git_branch", "ts", "file_path", "byte_offset", "byte_len",
@@ -61,21 +62,45 @@ class Store:
             self.db.execute("DELETE FROM chunks WHERE file_path = ?", (path,))
         self.db.commit()
 
-    def knn(self, query_vec: list[float], n: int) -> list[tuple[int, float]]:
+    def knn(self, query_vec: list[float], n: int, scope_root: str | None = None) -> list[tuple[int, float]]:
+        clause, params = scope_clause("c.cwd", scope_root)
+        if not clause:
+            rows = self.db.execute(
+                "SELECT chunk_id, distance FROM vec_chunks "
+                "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                (sqlite_vec.serialize_float32(query_vec), n)).fetchall()
+            return [(r[0], r[1]) for r in rows]
+        # Scoped: vec0 KNN can't pre-filter on a joined column, so over-fetch
+        # candidates then filter to the repo, keeping the top n. The brute-force
+        # scan cost is independent of k, so over-fetching is ~free; clamp so a
+        # repo that is a tiny slice of the corpus still gets enough survivors.
+        total = self.db.execute("SELECT count(*) FROM chunks").fetchone()[0]
+        k_over = min(total, max(300, min(n * 30, 2000)))
         rows = self.db.execute(
-            "SELECT chunk_id, distance FROM vec_chunks "
-            "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-            (sqlite_vec.serialize_float32(query_vec), n)).fetchall()
+            f"SELECT vec_chunks.chunk_id, vec_chunks.distance FROM vec_chunks "
+            f"JOIN chunks c ON c.id = vec_chunks.chunk_id "
+            f"WHERE vec_chunks.embedding MATCH ? AND k = ? AND {clause} "
+            f"ORDER BY vec_chunks.distance LIMIT ?",
+            (sqlite_vec.serialize_float32(query_vec), k_over, *params, n)).fetchall()
         return [(r[0], r[1]) for r in rows]
 
-    def fts(self, query: str, n: int) -> list[int]:
+    def fts(self, query: str, n: int, scope_root: str | None = None) -> list[int]:
         terms = [t for t in query.split() if t]
         if not terms:
             return []
         match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+        clause, params = scope_clause("c.cwd", scope_root)
+        if not clause:
+            rows = self.db.execute(
+                "SELECT chunk_id FROM fts_chunks WHERE fts_chunks MATCH ? LIMIT ?",
+                (match, n)).fetchall()
+            return [r[0] for r in rows]
+        # Scoped: filter applies BEFORE limit via JOIN — exact, no over-fetch.
         rows = self.db.execute(
-            "SELECT chunk_id FROM fts_chunks WHERE fts_chunks MATCH ? LIMIT ?",
-            (match, n)).fetchall()
+            f"SELECT fts_chunks.chunk_id FROM fts_chunks "
+            f"JOIN chunks c ON c.id = fts_chunks.chunk_id "
+            f"WHERE fts_chunks MATCH ? AND {clause} LIMIT ?",
+            (match, *params, n)).fetchall()
         return [r[0] for r in rows]
 
     def get_chunk(self, chunk_id: int) -> Chunk:

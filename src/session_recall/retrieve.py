@@ -5,6 +5,7 @@ from .store import Store
 from .embed import Embedder
 from .rerank import Reranker
 from .models import Anchor, Turn
+from .scope import repo_root, scope_clause
 
 def _snippet(text: str, n: int = 200) -> str:
     return text[:n] + ("…" if len(text) > n else "")
@@ -20,17 +21,21 @@ class Recall:
         return Anchor(session_id=c.session_id, uuid=c.uuid, role=c.role,
                       snippet=_snippet(c.text), score=score, project=c.project, when=c.ts)
 
-    def recall_search(self, query: str, k: int = 10, candidates: int = 100) -> list[Anchor]:
+    def recall_search(self, query: str, k: int = 10, candidates: int = 100,
+                      scope_cwd: str | None = None) -> list[Anchor]:
+        # scope_cwd is the agent's raw cwd; normalize to a repo root so the main
+        # checkout and every worktree under it collapse to one scope. None = global.
+        root = repo_root(scope_cwd) if scope_cwd else None
         order: list[int] = []
         dist: dict[int, float | None] = {}
         try:
             qv = self.embedder.embed_query(query)
-            for cid, d in self.store.knn(qv, candidates):
+            for cid, d in self.store.knn(qv, candidates, scope_root=root):
                 order.append(cid)
                 dist[cid] = d
         except Exception:
             pass  # embedding unavailable -> FTS-only
-        for cid in self.store.fts(query, candidates):
+        for cid in self.store.fts(query, candidates, scope_root=root):
             if cid not in dist:
                 order.append(cid)
                 dist[cid] = None  # keyword match, no vector distance
@@ -155,11 +160,21 @@ class Recall:
             return [self._as_turn(objs[target])]
         return []
 
-    def grep(self, pattern: str, session_id: str | None = None) -> list[Anchor]:
+    def grep(self, pattern: str, session_id: str | None = None,
+             scope_cwd: str | None = None) -> list[Anchor]:
+        root = repo_root(scope_cwd) if scope_cwd else None
+        clause, params = scope_clause("cwd", root)
+        conds, args = [], []
+        if session_id:
+            conds.append("session_id = ?")
+            args.append(session_id)
+        if clause:
+            conds.append(clause)
+            args.extend(params)
+        where = (" WHERE " + " AND ".join(conds)) if conds else ""
         rows = self.store.db.execute(
-            "SELECT DISTINCT session_id, file_path, project FROM chunks"
-            + (" WHERE session_id = ?" if session_id else ""),
-            (session_id,) if session_id else ()).fetchall()
+            "SELECT DISTINCT session_id, file_path, project FROM chunks" + where,
+            tuple(args)).fetchall()
         hits: list[Anchor] = []
         for sid, path, project in rows:
             for o in self._read_turns(path):

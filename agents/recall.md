@@ -11,7 +11,10 @@ YOUR context on the raw retrieval so the main thread stays clean.
 
 ## How to search (be thorough — it is cheap for you)
 1. `recall_search(<topic>)` — semantic search. Try 2-3 phrasings if the first is thin; the
-   user re-describes tasks loosely.
+   user re-describes tasks loosely. If your dispatch names a current working directory / project,
+   pass it as `scope_cwd` (works on `grep` too) to scope results to that repo — worktrees collapse
+   to the repo root. Omit it, or retry without it, for cross-project history or when scoped results
+   come back thin.
 2. Hits are ranked snippets that may span several sessions AND several *different* sub-issues.
    Work out which hits belong to the SAME task vs adjacent ones.
 3. For the best 1-3 hits, `expand_around(session_id, uuid)` to read the surrounding arc

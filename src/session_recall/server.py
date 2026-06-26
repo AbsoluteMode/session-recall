@@ -26,9 +26,14 @@ def _r() -> Recall:
 
 
 @mcp.tool()
-def recall_search(query: str, k: int = 10) -> list[dict]:
-    """Semantically search past Claude Code sessions. Returns ranked anchors."""
-    return [asdict(a) for a in _r().recall_search(query, k=k)]
+def recall_search(query: str, k: int = 10, scope_cwd: str | None = None) -> list[dict]:
+    """Semantically search past Claude Code sessions. Returns ranked anchors.
+
+    scope_cwd: pass your current working directory to restrict results to the
+    current project/repo (worktrees collapse to the repo root). Omit it for a
+    global, cross-project search.
+    """
+    return [asdict(a) for a in _r().recall_search(query, k=k, scope_cwd=scope_cwd)]
 
 
 @mcp.tool()
@@ -44,9 +49,13 @@ def step(session_id: str, uuid: str, direction: str, count: int = 1) -> list[dic
 
 
 @mcp.tool()
-def grep(pattern: str, session_id: str | None = None) -> list[dict]:
-    """On-demand substring scan over raw session transcripts."""
-    return [asdict(a) for a in _r().grep(pattern, session_id)]
+def grep(pattern: str, session_id: str | None = None, scope_cwd: str | None = None) -> list[dict]:
+    """On-demand substring scan over raw session transcripts.
+
+    scope_cwd: pass your current working directory to restrict the scan to the
+    current project/repo; omit for a global scan.
+    """
+    return [asdict(a) for a in _r().grep(pattern, session_id, scope_cwd=scope_cwd)]
 
 
 def main():
