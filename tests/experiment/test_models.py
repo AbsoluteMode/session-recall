@@ -28,6 +28,7 @@ def _minimal_manifest():
             "artifact_id": "C01-P01",
             "relpath": "prompt.json",
             "kind": "prompt",
+            "placement": "task",
             "sha256": "0" * 64,
             "provenance_id": "PV-C01-P01",
             "source_version_sha256": "1" * 64,
@@ -67,6 +68,16 @@ def test_load_manifest_rejects_unknown_fields(tmp_path):
     payload["unexpected"] = True
     path.write_text(json.dumps(payload))
     with pytest.raises(ManifestError, match="unknown manifest fields"):
+        load_case_manifest(path)
+
+
+def test_manifest_requires_closed_artifact_placement_compatible_with_exposure(tmp_path):
+    payload = _minimal_manifest()
+    payload["artifacts"][0]["placement"] = "history"
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ManifestError, match="task placement"):
         load_case_manifest(path)
 
 
@@ -134,6 +145,7 @@ def test_manifest_rejects_post_t0_artifact_not_after_t0(tmp_path):
         **payload["artifacts"][0],
         "artifact_id": "C01-E01",
         "kind": "evaluator-ledger",
+        "placement": "evaluator",
         "provenance_id": "PV-C01-E01",
         "temporal_class": "post_t0_evaluator",
         "available_in": ["evaluator"],
@@ -165,6 +177,7 @@ def test_manifest_rejects_any_second_prompt_looking_artifact(
         "artifact_id": "C01-X01",
         "relpath": "other.json",
         "kind": kind,
+        "placement": "task",
         "sha256": "3" * 64,
         "provenance_id": "PV-C01-X01",
         "source_version_sha256": "4" * 64,
@@ -298,6 +311,7 @@ def test_manifest_rejects_pre_t0_artifact_at_t0(tmp_path):
         "artifact_id": "C01-A01",
         "relpath": "repo.txt",
         "kind": "repository",
+        "placement": "task",
         "sha256": "3" * 64,
         "provenance_id": "PV-C01-A01",
         "source_version_sha256": "4" * 64,
@@ -338,6 +352,7 @@ def test_manifest_rejects_t0_attestation_for_non_prompt_artifact(tmp_path):
         "artifact_id": "C01-A01",
         "relpath": "repo.txt",
         "kind": "repository",
+        "placement": "task",
         "sha256": "3" * 64,
         "provenance_id": "PV-C01-A01",
         "source_version_sha256": "4" * 64,
@@ -371,6 +386,7 @@ def test_manifest_rejects_post_t0_artifact_exposed_to_agent(tmp_path):
         "artifact_id": "C01-E02",
         "relpath": "evaluator.json",
         "kind": "evaluator-ledger",
+        "placement": "evaluator",
         "sha256": "3" * 64,
         "provenance_id": "PV-C01-E02",
         "source_version_sha256": "4" * 64,

@@ -1,0 +1,373 @@
+"""Deterministic bundle auditing, locking, and condition filesystem layouts."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+from typing import Any, Mapping
+
+from .attestation import SandboxRunner, TrustedVerifier, VerificationTrace, verify_provenance
+from .models import ArtifactSpec, CaseManifest, ManifestError, canonical_json_bytes, sha256_path
+from .provenance import validate_artifact_times
+
+
+_CONDITIONS = frozenset({"R0", "R1", "R2", "oracle"})
+
+
+@dataclass(frozen=True)
+class AuditFinding:
+    code: str
+    relpath: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class AuditReport:
+    findings: tuple[AuditFinding, ...]
+    traces: tuple[VerificationTrace, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.findings
+
+
+@dataclass(frozen=True)
+class LockedBundle:
+    root: Path
+    lock_sha256: str
+    manifest_sha256: str
+    case_id: str
+    artifacts: tuple[ArtifactSpec, ...]
+    traces: tuple[VerificationTrace, ...]
+
+
+@dataclass(frozen=True)
+class ConditionLayout:
+    root: Path
+    condition: str
+    agent_root: Path
+    builder_root: Path
+    service_root: Path
+    lock_sha256: str
+    manifest_sha256: str
+    sealed: bool
+    profile_hash: str | None = None
+    seal_sha256: str | None = None
+
+
+def audit_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registry: Mapping[str, TrustedVerifier], runner: SandboxRunner) -> AuditReport:
+    """Check an untrusted artifact root against its evaluator-side manifest."""
+    root = Path(root)
+    findings: list[AuditFinding] = []
+    traces: list[VerificationTrace] = []
+    if not root.is_dir() or root.is_symlink():
+        return AuditReport((AuditFinding("invalid_root", "."),))
+    actual = _scan(root, findings)
+    declared = {artifact.relpath: artifact for artifact in manifest.artifacts}
+    for relpath in sorted(actual - set(declared)):
+        findings.append(AuditFinding("undeclared_file", relpath))
+    for relpath, artifact in sorted(declared.items()):
+        if relpath not in actual:
+            findings.append(AuditFinding("missing_file", relpath))
+            if artifact.artifact_id == manifest.prompt_artifact_id:
+                findings.append(AuditFinding("missing_prompt", relpath))
+            continue
+        try:
+            data = _read_regular(root, relpath)
+        except ManifestError as exc:
+            findings.append(AuditFinding("unsafe_file", relpath, str(exc)))
+            continue
+        if sha256_bytes(data) != artifact.sha256:
+            findings.append(AuditFinding("hash_mismatch", relpath))
+        for pattern in manifest.forbidden_patterns:
+            if pattern.encode("utf-8") in data:
+                findings.append(AuditFinding("forbidden_pattern", relpath, pattern))
+        try:
+            _validate_temporal_class(artifact, manifest)
+        except ManifestError as exc:
+            findings.append(AuditFinding("invalid_time", relpath, str(exc)))
+        if not _placement_compatible(artifact):
+            findings.append(AuditFinding("invalid_placement", relpath))
+        attestation = next((item for item in manifest.provenance_attestations if item.provenance_id == artifact.provenance_id), None)
+        if attestation is None:
+            findings.append(AuditFinding("missing_attestation", relpath))
+        else:
+            try:
+                traces.append(verify_provenance(manifest, artifact, attestation, capture_root, registry, runner))
+            except ManifestError as exc:
+                findings.append(AuditFinding("provenance", relpath, str(exc)))
+    findings.sort(key=lambda item: (item.relpath, item.code))
+    return AuditReport(tuple(findings), tuple(sorted(traces, key=lambda item: item.attestation_id)))
+
+
+def lock_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registry: Mapping[str, TrustedVerifier], runner: SandboxRunner, data_root: Path) -> LockedBundle:
+    report = audit_bundle(root, manifest, capture_root, registry, runner)
+    if not report.ok:
+        rendered = ", ".join(f"{item.code}:{item.relpath}" for item in report.findings)
+        raise ManifestError(f"bundle audit failed: {rendered}")
+    data_root = Path(data_root)
+    if data_root.exists() and (not data_root.is_dir() or data_root.is_symlink()):
+        raise ValueError("data root must be a real directory")
+    data_root.mkdir(parents=True, exist_ok=True)
+    target = data_root / manifest.case_id
+    if target.exists():
+        raise ValueError("locked bundle target must be fresh")
+    target.mkdir(mode=0o700)
+    try:
+        artifact_hashes: dict[str, str] = {}
+        source_versions: dict[str, str] = {}
+        captures: dict[str, str] = {}
+        for artifact in manifest.artifacts:
+            source = Path(root) / artifact.relpath
+            destination = target / artifact.relpath
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            _copy_regular(source, destination)
+            artifact_hashes[artifact.artifact_id] = artifact.sha256
+            source_versions[artifact.provenance_id] = artifact.source_version_sha256
+            attestation = next(item for item in manifest.provenance_attestations if item.provenance_id == artifact.provenance_id)
+            captures[attestation.attestation_id] = attestation.capture_record_sha256
+        trace_hash = sha256_bytes(canonical_json_bytes([trace.canonical() for trace in report.traces]))
+        manifest_sha256 = _manifest_sha(manifest)
+        lock = {
+            "schema_version": 1, "case_id": manifest.case_id, "manifest_sha256": manifest_sha256,
+            "artifact_sha256": artifact_hashes, "source_version_sha256": source_versions,
+            "capture_record_sha256": captures, "provenance_verification_sha256": trace_hash,
+            "locked_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        }
+        lock_path = target / "LOCK.json"
+        lock_path.write_bytes(canonical_json_bytes(lock))
+        _make_readonly(target)
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+    return LockedBundle(target, sha256_path(lock_path), manifest_sha256, manifest.case_id, manifest.artifacts, report.traces)
+
+
+def materialize_condition(locked: LockedBundle, condition: str, layout_root: Path) -> ConditionLayout:
+    if condition not in _CONDITIONS:
+        raise ValueError("unknown replay condition")
+    layout_root = Path(layout_root)
+    if layout_root.exists() and (not layout_root.is_dir() or layout_root.is_symlink() or any(layout_root.iterdir())):
+        raise ValueError("layout output must be fresh")
+    layout_root.mkdir(parents=True, exist_ok=True)
+    agent = layout_root / "agent"
+    builder = layout_root / "builder"
+    agent.mkdir()
+    builder.mkdir()
+    opaque_map: dict[str, dict[str, str]] = {}
+    native_map: dict[str, dict[str, str]] = {}
+    try:
+        for artifact in locked.artifacts:
+            placement = artifact.placement
+            if not _placement_compatible(artifact):
+                raise ManifestError(f"invalid artifact placement {placement}")
+            if placement == "evaluator":
+                continue
+            if condition not in artifact.available_in:
+                continue
+            if artifact.temporal_class == "post_t0_evaluator":
+                continue
+            source = locked.root / artifact.relpath
+            destination_id = artifact.artifact_id
+            if placement == "history":
+                destination_root = agent / "history" if condition == "R1" else builder / "history"
+                if condition not in {"R1", "R2"}:
+                    continue
+                opaque_id = f"evidence-{len(opaque_map) + 1:03d}"
+                opaque_map[opaque_id] = {"sha256": artifact.sha256, "path": f"history/{opaque_id}"}
+                native_map[artifact.artifact_id] = {"opaque_id": opaque_id, "sha256": artifact.sha256}
+                destination_id = opaque_id
+            elif placement == "oracle_history":
+                if condition != "oracle":
+                    continue
+                destination_root = builder / "oracle-history"
+                native_map[artifact.artifact_id] = {"opaque_id": f"evidence-{len(native_map) + 1:03d}", "sha256": artifact.sha256}
+            else:
+                destination_root = agent / "task"
+                if artifact.kind in {"repository", "repo"}:
+                    destination_root = agent / "repository"
+                    opaque_id = f"evidence-{len(opaque_map) + 1:03d}"
+                    opaque_map[opaque_id] = {"sha256": artifact.sha256, "path": f"repository/{opaque_id}"}
+                    native_map[artifact.artifact_id] = {"opaque_id": opaque_id, "sha256": artifact.sha256}
+                    destination_id = opaque_id
+            destination = destination_root / destination_id / Path(artifact.relpath).name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            _copy_regular(source, destination)
+        (agent / "artifact-map.json").write_bytes(canonical_json_bytes(opaque_map))
+        (builder / "native-session-map.json").write_bytes(canonical_json_bytes(native_map))
+        _make_readonly(agent)
+        layout = ConditionLayout(layout_root, condition, agent, builder, layout_root / "service", locked.lock_sha256, locked.manifest_sha256, False)
+        if condition in {"R0", "R1"}:
+            return seal_layout(layout)
+        return layout
+    except BaseException:
+        _make_writable(layout_root)
+        shutil.rmtree(layout_root, ignore_errors=True)
+        raise
+
+
+def seal_layout(layout: ConditionLayout, profile_hash: str | None = None) -> ConditionLayout:
+    if layout.sealed:
+        return layout
+    if layout.condition in {"R2", "oracle"} and (not isinstance(profile_hash, str) or not _is_hash(profile_hash)):
+        raise ValueError("sealed profile hash is required")
+    if layout.condition in {"R0", "R1"} and profile_hash is not None:
+        raise ValueError("R0/R1 do not accept a profile hash")
+    layout_path = layout.root / "LAYOUT.json"
+    if layout_path.exists():
+        raise ValueError("layout already has a seal")
+    hashes = _layout_hashes(layout.root)
+    payload = {
+        "schema_version": 1, "condition": layout.condition, "lock_sha256": layout.lock_sha256,
+        "manifest_sha256": layout.manifest_sha256,
+        "profile_hash": profile_hash, "sealed": True, "files": hashes,
+    }
+    layout_path.write_bytes(canonical_json_bytes(payload))
+    seal_sha256 = sha256_path(layout_path)
+    _make_readonly(layout.root)
+    return replace(layout, sealed=True, profile_hash=profile_hash, seal_sha256=seal_sha256)
+
+
+def verify_layout_hash(layout: ConditionLayout) -> bool:
+    path = layout.root / "LAYOUT.json"
+    if not layout.sealed or not isinstance(layout.seal_sha256, str) or not path.is_file() or path.is_symlink():
+        return False
+    if sha256_path(path) != layout.seal_sha256:
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict) or payload.get("sealed") is not True or payload.get("condition") != layout.condition or payload.get("lock_sha256") != layout.lock_sha256 or payload.get("manifest_sha256") != layout.manifest_sha256:
+        return False
+    if payload.get("profile_hash") != layout.profile_hash or not isinstance(payload.get("files"), dict):
+        return False
+    return payload["files"] == _layout_hashes(layout.root)
+
+
+def _validate_temporal_class(artifact: ArtifactSpec, manifest: CaseManifest) -> None:
+    if artifact.temporal_class == "pre_t0":
+        validate_artifact_times(artifact, manifest.t0)
+    elif artifact.temporal_class == "prompt":
+        if artifact.valid_time != manifest.t0 or artifact.recorded_time != manifest.t0:
+            raise ManifestError("prompt timestamps must equal T0")
+    elif artifact.temporal_class == "post_t0_evaluator":
+        if artifact.valid_time <= manifest.t0 or artifact.recorded_time <= manifest.t0 or artifact.available_in != frozenset({"evaluator"}):
+            raise ManifestError("invalid evaluator artifact timing")
+    else:
+        raise ManifestError("unknown temporal class")
+
+
+def _scan(root: Path, findings: list[AuditFinding], prefix: Path = Path()) -> set[str]:
+    files: set[str] = set()
+    with os.scandir(root) as entries:
+        for entry in entries:
+            relative = (prefix / entry.name).as_posix()
+            if entry.is_symlink():
+                findings.append(AuditFinding("symlink", relative))
+            elif entry.is_dir(follow_symlinks=False):
+                files |= _scan(Path(entry.path), findings, prefix / entry.name)
+            elif entry.is_file(follow_symlinks=False):
+                files.add(relative)
+            else:
+                findings.append(AuditFinding("non_regular_file", relative))
+    return files
+
+
+def _read_regular(root: Path, relpath: str) -> bytes:
+    components = Path(relpath).parts
+    current = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in components[:-1]:
+            next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+            os.close(current)
+            current = next_fd
+        final = os.open(components[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current)
+        try:
+            if not stat.S_ISREG(os.fstat(final).st_mode):
+                raise ManifestError("not a regular file")
+            blocks = []
+            while block := os.read(final, 1024 * 1024):
+                blocks.append(block)
+            return b"".join(blocks)
+        finally:
+            os.close(final)
+    except OSError as exc:
+        raise ManifestError("unsafe artifact path") from exc
+    finally:
+        os.close(current)
+
+
+def _copy_regular(source: Path, destination: Path) -> None:
+    if source.is_symlink() or not source.is_file() or destination.exists():
+        raise ManifestError("unsafe copy target")
+    with source.open("rb") as read_handle, destination.open("xb") as write_handle:
+        shutil.copyfileobj(read_handle, write_handle)
+        write_handle.flush()
+        os.fsync(write_handle.fileno())
+
+
+def _manifest_sha(manifest: CaseManifest) -> str:
+    def normalize(value: Any) -> Any:
+        if isinstance(value, datetime):
+            return value.isoformat().replace("+00:00", "Z")
+        if isinstance(value, frozenset):
+            return sorted(normalize(item) for item in value)
+        if isinstance(value, tuple):
+            return [normalize(item) for item in value]
+        if hasattr(value, "__dataclass_fields__"):
+            return normalize(asdict(value))
+        if isinstance(value, dict):
+            return {key: normalize(item) for key, item in value.items()}
+        return value
+    return sha256_bytes(canonical_json_bytes(normalize(manifest)))
+
+
+def _layout_hashes(root: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("layout contains symlink")
+        if path.is_file() and path.name != "LAYOUT.json":
+            hashes[path.relative_to(root).as_posix()] = sha256_path(path)
+    return hashes
+
+
+def _make_readonly(root: Path) -> None:
+    for path in sorted(root.rglob("*"), reverse=True):
+        if path.is_symlink():
+            raise ManifestError("symlink cannot be sealed")
+        path.chmod(0o555 if path.is_dir() else 0o444)
+    root.chmod(0o555)
+
+
+def _make_writable(root: Path) -> None:
+    for path in sorted(root.rglob("*")):
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    root.chmod(0o755)
+
+
+def _is_hash(value: str) -> bool:
+    return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
+
+
+def _placement_compatible(artifact: ArtifactSpec) -> bool:
+    if artifact.placement == "task":
+        return artifact.temporal_class in {"pre_t0", "prompt"} and artifact.available_in <= _CONDITIONS
+    if artifact.placement == "history":
+        return artifact.temporal_class == "pre_t0" and artifact.available_in == frozenset({"R1", "R2"})
+    if artifact.placement == "oracle_history":
+        return artifact.temporal_class == "pre_t0" and artifact.available_in == frozenset({"oracle"})
+    if artifact.placement == "evaluator":
+        return artifact.temporal_class == "post_t0_evaluator" and artifact.available_in == frozenset({"evaluator"})
+    return False
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()

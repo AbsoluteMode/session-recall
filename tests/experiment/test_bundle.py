@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+
+import pytest
+
+from session_recall.experiment.attestation import SandboxRunner, TrustedVerifier
+from session_recall.experiment.bundle import (
+    audit_bundle,
+    lock_bundle,
+    materialize_condition,
+    seal_layout,
+    verify_layout_hash,
+)
+from session_recall.experiment.models import (
+    ArtifactSpec,
+    CaseManifest,
+    ProvenanceAttestation,
+    canonical_json_bytes,
+    sha256_path,
+)
+
+
+T0 = datetime(2026, 7, 21, 13, 27, 30, tzinfo=UTC)
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _registry(tmp_path: Path) -> dict[str, TrustedVerifier]:
+    fixture = Path(__file__).parents[1] / "fixtures" / "experiment" / "fake_time_verifier.py"
+    executable = tmp_path / "fake-time-verifier.py"
+    shutil.copyfile(fixture, executable)
+    executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
+    trust = tmp_path / "trust.pem"
+    trust.write_text("synthetic trust material\n")
+    return {"fake-time-v1": TrustedVerifier(
+        "fake-time-v1", executable, sha256_path(executable), "synthetic-policy-v1",
+        frozenset({"synthetic-signer"}), trust, sha256_path(trust),
+        frozenset({"append_only_recorded_at"}),
+    )}
+
+
+def _sandbox() -> SandboxRunner:
+    executable = Path("/usr/bin/sandbox-exec")
+    return SandboxRunner(executable, sha256_path(executable), "(version 1) (deny default) (allow process*) (allow file-read*) (allow file-write*) (deny network*)")
+
+
+def _valid_case(tmp_path: Path) -> tuple[CaseManifest, Path, Path]:
+    capture_root = tmp_path / "capture"
+    root = tmp_path / "case"
+    root.mkdir()
+    (capture_root / "receipts").mkdir(parents=True)
+    receipt = capture_root / "receipts/receipt.json"
+    receipt.write_bytes(canonical_json_bytes({
+        "verified_system_time": "2026-07-21T13:27:29Z",
+        "time_semantics": "append_only_recorded_at", "signer_id": "synthetic-signer",
+    }))
+    artifacts: list[ArtifactSpec] = []
+    attestations: list[ProvenanceAttestation] = []
+    definitions = [
+        ("C01-P01", "task/prompt.json", "prompt", "task", {"R0", "R1", "R2", "oracle"}, "prompt"),
+        ("C01-R01", "repo/state.json", "repository", "task", {"R0", "R1", "R2", "oracle"}, "pre_t0"),
+        ("C01-H01", "history/archive.jsonl", "history", "history", {"R1", "R2"}, "pre_t0"),
+        ("C01-O01", "oracle/evidence.jsonl", "oracle-history", "oracle_history", {"oracle"}, "pre_t0"),
+        ("C01-E01", "evaluator/gold.json", "evaluator-ledger", "evaluator", {"evaluator"}, "post_t0_evaluator"),
+    ]
+    for artifact_id, relpath, kind, placement, available, temporal in definitions:
+        data = canonical_json_bytes({"artifact": artifact_id})
+        destination = root / relpath
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+        export = capture_root / "exports" / f"{artifact_id}.bin"
+        export.parent.mkdir(parents=True, exist_ok=True)
+        export.write_bytes(data)
+        provenance_id = "PV-" + artifact_id
+        artifact = ArtifactSpec(
+            artifact_id, relpath, kind, placement, _sha(data), provenance_id, _sha(data), frozenset(available), temporal,
+            T0 if temporal == "prompt" else (T0 + timedelta(seconds=1) if temporal == "post_t0_evaluator" else T0 - timedelta(seconds=1)),
+            T0 if temporal == "prompt" else (T0 + timedelta(seconds=1) if temporal == "post_t0_evaluator" else T0 - timedelta(seconds=1)),
+        )
+        envelope = {
+            "schema_version": 1, "kind": "signed_export", "attestation_id": "AT-" + artifact_id,
+            "provenance_id": provenance_id, "case_id": "C01", "artifact_id": artifact_id,
+            "source_version_sha256": artifact.source_version_sha256, "system_time": "2026-07-21T13:27:29Z",
+            "subject": {"export_relpath": f"exports/{artifact_id}.bin", "export_sha256": _sha(data), "media_type": "application/json"},
+            "time_proof": {"kind": "trusted_plugin", "plugin_id": "fake-time-v1", "policy_id": "synthetic-policy-v1",
+                           "receipt_relpath": "receipts/receipt.json", "receipt_sha256": sha256_path(receipt)},
+        }
+        record = capture_root / "records" / f"{artifact_id}.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_bytes(canonical_json_bytes(envelope))
+        attestation = ProvenanceAttestation("AT-" + artifact_id, provenance_id, "signed_export", f"records/{artifact_id}.json", sha256_path(record), artifact.source_version_sha256, T0 - timedelta(seconds=1))
+        artifacts.append(artifact)
+        attestations.append(attestation)
+    return CaseManifest(1, "C01", T0, "C01-P01", tuple(attestations), tuple(artifacts), (), (), ("FORBIDDEN",)), root, capture_root
+
+
+def test_audit_rejects_undeclared_file_and_symlink(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    (root / "extra.txt").write_text("leak")
+    (root / "link").symlink_to(root / manifest.artifacts[0].relpath)
+
+    report = audit_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox())
+
+    assert report.ok is False
+    assert [(item.code, item.relpath) for item in report.findings] == [
+        ("undeclared_file", "extra.txt"), ("symlink", "link"),
+    ]
+
+
+def test_audit_rejects_hash_forbidden_pattern_and_invalid_provenance(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    (root / manifest.artifacts[1].relpath).write_text("FORBIDDEN")
+
+    report = audit_bundle(root, manifest, capture_root, {}, _sandbox())
+
+    assert report.ok is False
+    assert {item.code for item in report.findings} >= {"hash_mismatch", "forbidden_pattern", "provenance"}
+
+
+def test_audit_rejects_missing_prompt_and_artifacts_with_nonpre_t0_times(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    (root / manifest.artifacts[0].relpath).unlink()
+    invalid = replace(manifest.artifacts[1], valid_time=T0, recorded_time=T0)
+    bad_manifest = replace(manifest, artifacts=(manifest.artifacts[0], invalid, *manifest.artifacts[2:]))
+
+    report = audit_bundle(root, bad_manifest, capture_root, _registry(tmp_path), _sandbox())
+
+    assert {item.code for item in report.findings} >= {"missing_prompt", "missing_file", "invalid_time"}
+
+
+def test_audit_rejects_a_missing_capture_root(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    shutil.rmtree(capture_root)
+
+    report = audit_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox())
+
+    assert report.ok is False
+    assert {item.code for item in report.findings} == {"provenance"}
+
+
+def test_audit_and_materialization_reject_evaluator_placement_exposed_to_agents(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    unsafe = replace(manifest.artifacts[1], placement="evaluator")
+    manifest = replace(manifest, artifacts=(manifest.artifacts[0], unsafe, *manifest.artifacts[2:]))
+
+    report = audit_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox())
+
+    assert ("invalid_placement", unsafe.relpath) in {(item.code, item.relpath) for item in report.findings}
+
+
+def test_audit_rejects_an_unclassified_placement_instead_of_mounting_it_as_task_data(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    unknown = replace(manifest.artifacts[1], placement="private_evaluator")
+    manifest = replace(manifest, artifacts=(manifest.artifacts[0], unknown, *manifest.artifacts[2:]))
+
+    report = audit_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox())
+
+    assert ("invalid_placement", unknown.relpath) in {(item.code, item.relpath) for item in report.findings}
+
+
+@pytest.mark.parametrize(
+    ("condition", "agent_history", "builder_history"),
+    [("R0", False, False), ("R1", True, False), ("R2", False, True), ("oracle", False, True)],
+)
+def test_materialize_condition_places_history_on_the_correct_side(tmp_path, condition, agent_history, builder_history):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+
+    layout = materialize_condition(locked, condition, tmp_path / condition)
+
+    assert (layout.agent_root / "history").exists() is agent_history
+    history_name = "oracle-history" if condition == "oracle" else "history"
+    assert (layout.builder_root / history_name).exists() is builder_history
+    assert not layout.service_root.exists()
+    assert not any("evaluator" in str(path) for path in layout.root.rglob("*"))
+    assert layout.sealed is (condition in {"R0", "R1"})
+    assert verify_layout_hash(layout) is (condition in {"R0", "R1"})
+
+
+def test_materialization_refuses_nonempty_output_and_sealing_detects_mutation(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout_root = tmp_path / "R2"
+    layout = materialize_condition(locked, "R2", layout_root)
+    with pytest.raises(ValueError, match="fresh"):
+        materialize_condition(locked, "R2", layout_root)
+    with pytest.raises(ValueError, match="profile hash"):
+        seal_layout(layout)
+    sealed = seal_layout(layout, "a" * 64)
+    assert verify_layout_hash(sealed) is True
+    target = next(path for path in sealed.builder_root.rglob("*") if path.is_file())
+    target.chmod(0o644)
+    target.write_bytes(b"mutation")
+    assert verify_layout_hash(sealed) is False
+    layout_file = sealed.root / "LAYOUT.json"
+    layout_file.chmod(0o644)
+    payload = json.loads(layout_file.read_text())
+    payload["files"] = {path.relative_to(sealed.root).as_posix(): sha256_path(path) for path in sealed.root.rglob("*") if path.is_file() and path.name != "LAYOUT.json"}
+    layout_file.write_bytes(canonical_json_bytes(payload))
+    assert verify_layout_hash(sealed) is False

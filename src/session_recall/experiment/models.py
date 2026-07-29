@@ -17,6 +17,7 @@ _VERIFIERS = frozenset({"jsonl_prefix", "git_object", "signed_export"})
 _SEVERITIES = frozenset({"critical", "high", "medium", "low"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _PROMPT_CONDITIONS = frozenset({"R0", "R1", "R2", "oracle"})
+_PLACEMENTS = frozenset({"task", "history", "oracle_history", "evaluator"})
 
 
 class ManifestError(ValueError):
@@ -28,6 +29,7 @@ class ArtifactSpec:
     artifact_id: str
     relpath: str
     kind: str
+    placement: str
     sha256: str
     provenance_id: str
     source_version_sha256: str
@@ -137,8 +139,8 @@ def load_case_manifest(path: Path) -> CaseManifest:
     prompt = by_artifact.get(prompt_artifact_id)
     if prompt is None:
         raise ManifestError(f"missing prompt artifact {prompt_artifact_id}")
-    if prompt.kind != "prompt" or prompt.temporal_class != "prompt":
-        raise ManifestError(f"prompt artifact {prompt_artifact_id} must have kind and temporal class prompt")
+    if prompt.kind != "prompt" or prompt.temporal_class != "prompt" or prompt.placement != "task":
+        raise ManifestError(f"prompt artifact {prompt_artifact_id} must have task placement, kind, and temporal class prompt")
     if prompt.available_in != _PROMPT_CONDITIONS:
         raise ManifestError("prompt artifact must be available in all agent conditions")
     for artifact in artifacts:
@@ -161,6 +163,7 @@ def load_case_manifest(path: Path) -> CaseManifest:
                 f"attestation at T0 allowed only for declared prompt artifact {prompt_artifact_id}"
             )
         _validate_artifact_time(artifact, t0)
+        _validate_placement(artifact)
 
     for fact in facts:
         for artifact_id in fact.allowed_evidence:
@@ -204,7 +207,7 @@ def _attestation(raw: Any) -> ProvenanceAttestation:
 
 def _artifact(raw: Any) -> ArtifactSpec:
     _object(raw, {
-        "artifact_id", "relpath", "kind", "sha256", "provenance_id",
+        "artifact_id", "relpath", "kind", "placement", "sha256", "provenance_id",
         "source_version_sha256", "available_in", "temporal_class", "valid_time",
         "recorded_time",
     }, "artifact")
@@ -217,10 +220,14 @@ def _artifact(raw: Any) -> ArtifactSpec:
         raise ManifestError(f"unknown condition {sorted(unknown)[0]}")
     if not available_in:
         raise ManifestError("available_in must not be empty")
+    placement = _string(raw["placement"], "artifact placement")
+    if placement not in _PLACEMENTS:
+        raise ManifestError(f"invalid artifact placement {placement}")
     return ArtifactSpec(
         artifact_id=_string(raw["artifact_id"], "artifact_id"),
         relpath=_relpath(raw["relpath"], "relpath"),
         kind=_string(raw["kind"], "kind"),
+        placement=placement,
         sha256=_sha256(raw["sha256"], "artifact sha256"),
         provenance_id=_string(raw["provenance_id"], "provenance_id"),
         source_version_sha256=_sha256(raw["source_version_sha256"], "source_version_sha256"),
@@ -282,6 +289,21 @@ def _validate_artifact_time(artifact: ArtifactSpec, t0: datetime) -> None:
             raise ManifestError(f"post-T0 artifact {artifact.artifact_id} must follow T0")
         if artifact.available_in != frozenset({"evaluator"}):
             raise ManifestError(f"post-T0 artifact {artifact.artifact_id} may be exposed only to evaluator")
+
+
+def _validate_placement(artifact: ArtifactSpec) -> None:
+    if artifact.placement == "task":
+        if artifact.temporal_class not in {"pre_t0", "prompt"} or not artifact.available_in <= _PROMPT_CONDITIONS:
+            raise ManifestError(f"task placement for artifact {artifact.artifact_id} must be agent-only pre-T0/prompt")
+    elif artifact.placement == "history":
+        if artifact.temporal_class != "pre_t0" or artifact.available_in != frozenset({"R1", "R2"}):
+            raise ManifestError(f"history placement for artifact {artifact.artifact_id} must be pre-T0 and available exactly in R1/R2")
+    elif artifact.placement == "oracle_history":
+        if artifact.temporal_class != "pre_t0" or artifact.available_in != frozenset({"oracle"}):
+            raise ManifestError(f"oracle_history placement for artifact {artifact.artifact_id} must be pre-T0 and available only in oracle")
+    elif artifact.placement == "evaluator":
+        if artifact.temporal_class != "post_t0_evaluator" or artifact.available_in != frozenset({"evaluator"}):
+            raise ManifestError(f"evaluator placement for artifact {artifact.artifact_id} must be post-T0 evaluator-only")
 
 
 def _object(value: Any, fields: set[str], name: str) -> None:
