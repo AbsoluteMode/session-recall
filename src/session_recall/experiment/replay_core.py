@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import base64
+import codecs
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ import re
 import secrets
 import stat
 import unicodedata
-from typing import Any, Mapping
+from typing import Any
 
 from .bundle import ConditionLayout, _verify_layout_lock_binding, verify_layout_hash
 from .models import ManifestError, VirtualClock, canonical_json_bytes
@@ -36,10 +37,17 @@ _MAX_LIST_LIMIT = 100
 _MAX_SEARCH_LIMIT = 50
 _MAX_READ_BYTES = 32768
 _MAX_OUTPUT_BYTES = 131072
+_MAX_FIXTURE_BYTES = 1_048_576
+_MAX_FIXTURE_RESPONSES = 1000
 _PREVIEW_BYTES = 240
 _SCAN_BLOCK = 65536
-_SPEC_CAPABILITIES: dict[str, tuple[object, ...]] = {}
-_REGISTRY_CAPABILITIES: dict[str, tuple[object, ...]] = {}
+_SPEC_CAPABILITIES: dict[str, tuple["ReplayToolSpec", tuple[object, ...], tuple[tuple[bytes, object], ...]]] = {}
+_REGISTRY_CAPABILITIES: dict[str, tuple["ReplayToolRegistry", tuple["ReplayToolSpec", ...], "ReplayRegistryDigest"]] = {}
+_PRIVATE_KEY = re.compile(r"(?:private|session|native|uuid|path|root|secret|token|credential|password|apikey)", re.I)
+_COMPACT_NATIVE = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")
+_PATH_TEXT = re.compile(r"(?:^|[\s\"'=(])(?:/[^\s\"']+|[A-Za-z]:\\[^\s\"']+|\\\\[^\s\"']+)")
+_SECRET_TEXT = re.compile(r"(?i)(?:\b(?:secret|password|credential|api[ _-]?key)\b|\bbearer\s+\S+|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|\bAKIA[0-9A-Z]{16}\b)")
+_RFC3339_TEXT = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b")
 
 
 def _sha(data: bytes) -> str:
@@ -47,8 +55,7 @@ def _sha(data: bytes) -> str:
 
 
 def _stamp(value: datetime) -> str:
-    if (not isinstance(value, datetime) or value.tzinfo is None
-            or value.utcoffset() != UTC.utcoffset(value)):
+    if type(value) is not datetime or value.tzinfo is not UTC:
         raise ManifestError("clock must be aware UTC")
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
@@ -77,6 +84,7 @@ def _no_float(value: str) -> None:
 
 
 def _canonical_value(value: object, label: str) -> Any:
+    _exact_json_types(value, label)
     try:
         data = canonical_json_bytes(value)
     except (TypeError, ValueError) as exc:
@@ -85,13 +93,13 @@ def _canonical_value(value: object, label: str) -> Any:
 
 
 def _integer(value: object, label: str, maximum: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > maximum:
+    if type(value) is not int or value < 1 or value > maximum:
         raise ManifestError(f"invalid {label}")
     return value
 
 
 def _safe_relative(value: object, label: str, *, allow_empty: bool = False) -> str:
-    if not isinstance(value, str) or (not value and not allow_empty):
+    if type(value) is not str or (not value and not allow_empty):
         raise ManifestError(f"invalid {label} path")
     if len(value) > _MAX_PATH or value.startswith("/") or "\\" in value or "\0" in value:
         raise ManifestError(f"invalid {label} path")
@@ -105,11 +113,28 @@ def _safe_relative(value: object, label: str, *, allow_empty: bool = False) -> s
 
 
 def _safe_text(value: object, label: str, maximum: int) -> str:
-    if not isinstance(value, str) or not value or len(value.encode("utf-8")) > maximum:
+    if type(value) is not str or not value or len(value.encode("utf-8")) > maximum:
         raise ManifestError(f"invalid {label}")
     if "\0" in value or unicodedata.normalize("NFC", value) != value:
         raise ManifestError(f"invalid {label}")
     return value
+
+
+def _exact_json_types(value: object, label: str) -> None:
+    """Reject subclasses before JSON canonicalization can erase their type."""
+    if value is None or type(value) in {str, int, bool}:
+        return
+    if type(value) is list:
+        for item in value:
+            _exact_json_types(item, label)
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ManifestError(f"invalid {label} JSON value")
+            _exact_json_types(item, label)
+        return
+    raise ManifestError(f"invalid {label} JSON value")
 
 
 def _open_root(path: Path) -> int:
@@ -151,6 +176,38 @@ def _read_fd(fd: int, *, limit: int | None = None) -> bytes:
         blocks.append(block)
         total += len(block)
     return b"".join(blocks)
+
+
+def _stream_hash_and_utf8(fd: int) -> tuple[str, int]:
+    """Hash and validate a regular file without retaining its contents."""
+    digest = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    total = 0
+    try:
+        while block := os.read(fd, _SCAN_BLOCK):
+            digest.update(block)
+            decoder.decode(block, final=False)
+            total += len(block)
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        raise ManifestError("replay file is not strict UTF-8") from exc
+    return digest.hexdigest(), total
+
+
+def _freeze_json(value: object) -> object:
+    if type(value) is dict:
+        return ("object", tuple((key, _freeze_json(item)) for key, item in value.items()))
+    if type(value) is list:
+        return ("array", tuple(_freeze_json(item) for item in value))
+    return value
+
+
+def _thaw_json(value: object) -> object:
+    if type(value) is tuple and len(value) == 2 and value[0] == "object":
+        return {key: _thaw_json(item) for key, item in value[1]}
+    if type(value) is tuple and len(value) == 2 and value[0] == "array":
+        return [_thaw_json(item) for item in value[1]]
+    return value
 
 
 @dataclass(frozen=True)
@@ -216,6 +273,23 @@ class _FileEntry:
 
 
 @dataclass(frozen=True)
+class _BoundLayout:
+    """Primitive construction snapshot; never retains caller dataclasses."""
+
+    root: Path
+    agent_root: Path
+    layout_control_sha256: str
+    root_device: int
+    root_inode: int
+    agent_device: int
+    agent_inode: int
+    condition: str
+    case_id: str
+    t0: datetime
+    private_markers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ReplayToolSpec:
     """An evaluator-issued declarative replay fixture.
 
@@ -252,7 +326,7 @@ def _spec_snapshot(spec: ReplayToolSpec) -> tuple[object, ...]:
 
 
 def _validate_tool_name(value: object) -> str:
-    if not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9]*(?:[._][a-z0-9]+)*", value):
+    if type(value) is not str or not re.fullmatch(r"[a-z][a-z0-9]*(?:[._][a-z0-9]+)*", value):
         raise ManifestError("invalid replay tool name")
     return value
 
@@ -260,7 +334,7 @@ def _validate_tool_name(value: object) -> str:
 def _validate_schema(schema: object, label: str) -> Any:
     value = _canonical_value(schema, label)
     def visit(node: object) -> None:
-        if not isinstance(node, dict) or not isinstance(node.get("type"), str):
+        if type(node) is not dict or type(node.get("type")) is not str:
             raise ManifestError(f"invalid {label} schema")
         kind = node["type"]
         if kind in {"string", "integer", "boolean", "null"}:
@@ -277,9 +351,9 @@ def _validate_schema(schema: object, label: str) -> Any:
                 raise ManifestError(f"invalid {label} schema")
             props = node["properties"]
             required = node["required"]
-            if (not isinstance(props, dict) or not isinstance(required, list)
+            if (type(props) is not dict or type(required) is not list
                     or node["additionalProperties"] is not False
-                    or any(not isinstance(key, str) or not key for key in props)):
+                    or any(type(key) is not str or not key for key in props)):
                 raise ManifestError(f"invalid {label} schema")
             if required != sorted(required) or len(set(required)) != len(required) or any(item not in props for item in required):
                 raise ManifestError(f"invalid {label} schema")
@@ -294,24 +368,24 @@ def _validate_schema(schema: object, label: str) -> Any:
 def _validate_json_schema(value: object, schema: Any, label: str) -> None:
     kind = schema["type"]
     if kind == "string":
-        if not isinstance(value, str):
+        if type(value) is not str:
             raise ManifestError(f"{label} schema violation")
     elif kind == "integer":
-        if isinstance(value, bool) or not isinstance(value, int):
+        if type(value) is not int:
             raise ManifestError(f"{label} schema violation")
     elif kind == "boolean":
-        if not isinstance(value, bool):
+        if type(value) is not bool:
             raise ManifestError(f"{label} schema violation")
     elif kind == "null":
         if value is not None:
             raise ManifestError(f"{label} schema violation")
     elif kind == "array":
-        if not isinstance(value, list) or ("maxItems" in schema and len(value) > schema["maxItems"]):
+        if type(value) is not list or ("maxItems" in schema and len(value) > schema["maxItems"]):
             raise ManifestError(f"{label} schema violation")
         for item in value:
             _validate_json_schema(item, schema["items"], label)
     else:
-        if not isinstance(value, dict) or set(value) - set(schema["properties"]):
+        if type(value) is not dict or set(value) - set(schema["properties"]):
             raise ManifestError(f"{label} schema violation")
         if any(name not in value for name in schema["required"]):
             raise ManifestError(f"{label} schema violation")
@@ -321,12 +395,15 @@ def _validate_json_schema(value: object, schema: Any, label: str) -> None:
 
 def _fixture_pairs(spec: ReplayToolSpec) -> tuple[tuple[object, object], ...]:
     fixture = _strict_json(spec.fixture_bytes, "replay fixture")
-    if not isinstance(fixture, dict) or set(fixture) != {"schema_version", "responses"} or fixture.get("schema_version") != 1 or not isinstance(fixture.get("responses"), list):
+    if (canonical_json_bytes(fixture) != spec.fixture_bytes or type(fixture) is not dict
+            or set(fixture) != {"schema_version", "responses"} or fixture.get("schema_version") != 1
+            or type(fixture.get("responses")) is not list or not fixture["responses"]
+            or len(fixture["responses"]) > _MAX_FIXTURE_RESPONSES):
         raise ManifestError("invalid replay fixture")
     pairs: list[tuple[object, object]] = []
     seen: set[bytes] = set()
     for item in fixture["responses"]:
-        if not isinstance(item, dict) or set(item) != {"input", "output"}:
+        if type(item) is not dict or set(item) != {"input", "output"}:
             raise ManifestError("invalid replay fixture")
         _validate_json_schema(item["input"], spec.input_schema, "fixture input")
         _validate_fixture_output(item["output"], spec.output_schema)
@@ -334,7 +411,7 @@ def _fixture_pairs(spec: ReplayToolSpec) -> tuple[tuple[object, object], ...]:
         if key in seen:
             raise ManifestError("duplicate replay fixture input")
         seen.add(key)
-        pairs.append((item["input"], item["output"]))
+        pairs.append((key, _freeze_json(item["output"])))
     if not pairs:
         raise ManifestError("replay fixture has no responses")
     return tuple(pairs)
@@ -347,13 +424,13 @@ def _validate_fixture_output(value: object, schema: Any) -> None:
             raise ManifestError("clock placeholder violates output schema")
         return
     kind = schema["type"]
-    if kind == "object" and isinstance(value, dict):
+    if kind == "object" and type(value) is dict:
         if set(value) - set(schema["properties"]) or any(name not in value for name in schema["required"]):
             raise ManifestError("fixture output schema violation")
         for name, item in value.items():
             _validate_fixture_output(item, schema["properties"][name])
         return
-    if kind == "array" and isinstance(value, list):
+    if kind == "array" and type(value) is list:
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             raise ManifestError("fixture output schema violation")
         for item in value:
@@ -371,7 +448,7 @@ def issue_replay_tool_spec(name: str, input_schema: object, output_schema: objec
     as pure.
     """
     name = _validate_tool_name(name)
-    if type(fixture_bytes) is not bytes:
+    if type(fixture_bytes) is not bytes or len(fixture_bytes) > _MAX_FIXTURE_BYTES:
         raise ManifestError("replay fixture must be immutable bytes")
     input_schema = _validate_schema(input_schema, "input")
     output_schema = _validate_schema(output_schema, "output")
@@ -379,15 +456,16 @@ def issue_replay_tool_spec(name: str, input_schema: object, output_schema: objec
     output_limit = _integer(output_limit, "output byte limit", _MAX_OUTPUT_BYTES)
     capability = secrets.token_urlsafe(32)
     spec = ReplayToolSpec(name, input_schema, output_schema, fixture_bytes, input_limit, output_limit, capability)
-    _fixture_pairs(spec)
-    _SPEC_CAPABILITIES[capability] = _spec_snapshot(spec)
+    pairs = _fixture_pairs(spec)
+    _SPEC_CAPABILITIES[capability] = (spec, _spec_snapshot(spec), pairs)
     return spec
 
 
 def _validate_spec_receipt(spec: object) -> ReplayToolSpec:
     if type(spec) is not ReplayToolSpec:
         raise ManifestError("invalid replay tool spec")
-    if _SPEC_CAPABILITIES.get(spec.capability) != _spec_snapshot(spec):
+    receipt = _SPEC_CAPABILITIES.get(spec.capability)
+    if receipt is None or receipt[0] is not spec or receipt[1] != _spec_snapshot(spec):
         raise ManifestError("replay tool capability is not evaluator-issued")
     _validate_tool_name(spec.name)
     if type(spec.fixture_bytes) is not bytes or not _HASH.fullmatch(spec.fixture_sha256):
@@ -396,7 +474,8 @@ def _validate_spec_receipt(spec: object) -> ReplayToolSpec:
     _validate_schema(spec.output_schema, "output")
     _integer(spec.input_limit, "input byte limit", _MAX_OUTPUT_BYTES)
     _integer(spec.output_limit, "output byte limit", _MAX_OUTPUT_BYTES)
-    _fixture_pairs(spec)
+    if type(spec.fixture_bytes) is not bytes or len(spec.fixture_bytes) > _MAX_FIXTURE_BYTES:
+        raise ManifestError("invalid replay fixture")
     return spec
 
 
@@ -431,7 +510,7 @@ class ReplayToolRegistry:
         self._locked_specs = specs
         self._locked = True
         self._capability = secrets.token_urlsafe(32)
-        _REGISTRY_CAPABILITIES[self._capability] = (id(self), tuple(_spec_snapshot(spec) for spec in specs), self._digest.sha256)
+        _REGISTRY_CAPABILITIES[self._capability] = (self, specs, self._digest)
         return self
 
     @property
@@ -446,11 +525,15 @@ class ReplayToolRegistry:
         return self._locked_specs
 
     def _validate_locked(self) -> None:
-        if not self._locked or not isinstance(self._capability, str) or self._digest is None:
+        if not self._locked or type(self._capability) is not str or type(self._digest) is not ReplayRegistryDigest:
             raise ManifestError("replay registry must be locked")
         expected = _REGISTRY_CAPABILITIES.get(self._capability)
-        actual = (id(self), tuple(_spec_snapshot(spec) for spec in self._locked_specs), self._digest.sha256)
-        if expected != actual or tuple(self._specs[name] for name in sorted(self._specs)) != self._locked_specs:
+        current = tuple(self._specs[name] for name in sorted(self._specs))
+        if (expected is None or expected[0] is not self or expected[2] is not self._digest
+                or len(expected[1]) != len(self._locked_specs)
+                or any(left is not right for left, right in zip(expected[1], self._locked_specs, strict=True))
+                or len(current) != len(self._locked_specs)
+                or any(left is not right for left, right in zip(current, self._locked_specs, strict=True))):
             raise ManifestError("replay registry receipt mismatch")
         for spec in self._locked_specs:
             _validate_spec_receipt(spec)
@@ -461,46 +544,57 @@ def _cursor_encode(value: dict[str, object]) -> str:
 
 
 def _cursor_decode(value: object, expected: dict[str, object]) -> int:
-    if not isinstance(value, str) or not value or len(value) > 4096:
+    if type(value) is not str or not value or len(value) > 4096:
         raise ManifestError("invalid replay cursor")
     try:
         padded = value + "=" * (-len(value) % 4)
-        parsed = _strict_json(base64.urlsafe_b64decode(padded.encode("ascii")), "replay cursor")
-    except (ValueError, UnicodeEncodeError) as exc:
+        parsed = _strict_json(base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True), "replay cursor")
+    except (ValueError, UnicodeEncodeError, base64.binascii.Error) as exc:
         raise ManifestError("invalid replay cursor") from exc
-    if not isinstance(parsed, dict) or set(parsed) != {*expected, "n"} or any(parsed.get(key) != item for key, item in expected.items()):
+    if _cursor_encode(parsed) != value or type(parsed) is not dict or set(parsed) != {*expected, "n"} or any(parsed.get(key) != item for key, item in expected.items()):
         raise ManifestError("stale or cross-operation replay cursor")
     n = parsed.get("n")
-    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+    if type(n) is not int or n < 0:
         raise ManifestError("invalid replay cursor")
     return n
 
 
-def _public_value(value: object, *, case_id: str, condition: str, timestamps_must_be_clock: str | None = None) -> None:
-    if isinstance(value, str):
-        if (value.startswith("/") or re.match(r"^[A-Za-z]:", value) or _UUID.search(value)
-                or case_id in value or any(label in value for label in ("R0", "R1", "R2", "oracle"))
-                or re.search(r"(?i)\bsecret\b", value)):
+def _public_value(value: object, *, bound: _BoundLayout, timestamps_must_be_clock: str | None = None) -> None:
+    """Fail closed on private-looking keys, strings, and hidden control values."""
+    if type(value) is str:
+        folded = value.casefold()
+        normalized = re.sub(r"[^a-z0-9]", "", folded)
+        labels = (bound.case_id.casefold(), "r0", "r1", "r2", "oracle")
+        if (_PATH_TEXT.search(value) or _UUID.search(value) or _COMPACT_NATIVE.search(value)
+                or _SECRET_TEXT.search(value) or _PRIVATE_KEY.search(normalized)
+                or any(re.search(rf"(?i)(?<![a-z0-9]){re.escape(label)}(?![a-z0-9])", value) for label in labels)
+                or any(marker.casefold() in folded for marker in bound.private_markers)):
             raise ManifestError("replay result leaks private data")
-        if timestamps_must_be_clock is not None and _TIMESTAMP.fullmatch(value) and value != timestamps_must_be_clock:
-            raise ManifestError("replay result exposes a non-virtual timestamp")
-    elif isinstance(value, list):
+        for stamp in _RFC3339_TEXT.findall(value):
+            if timestamps_must_be_clock is not None and stamp != timestamps_must_be_clock:
+                raise ManifestError("replay result exposes a non-virtual timestamp")
+        return
+    if type(value) is list:
         for item in value:
-            _public_value(item, case_id=case_id, condition=condition, timestamps_must_be_clock=timestamps_must_be_clock)
-    elif isinstance(value, dict):
+            _public_value(item, bound=bound, timestamps_must_be_clock=timestamps_must_be_clock)
+        return
+    if type(value) is dict:
         for key, item in value.items():
-            if key in {"session_id", "native_session_id", "condition", "case_id", "root", "path_abs"}:
+            if type(key) is not str or _PRIVATE_KEY.search(re.sub(r"[^a-z0-9]", "", key.casefold())):
                 raise ManifestError("replay result leaks private metadata")
-            _public_value(key, case_id=case_id, condition=condition, timestamps_must_be_clock=timestamps_must_be_clock)
-            _public_value(item, case_id=case_id, condition=condition, timestamps_must_be_clock=timestamps_must_be_clock)
+            _public_value(key, bound=bound, timestamps_must_be_clock=timestamps_must_be_clock)
+            _public_value(item, bound=bound, timestamps_must_be_clock=timestamps_must_be_clock)
+        return
+    if value is not None and type(value) not in {int, bool}:
+        raise ManifestError("invalid replay result type")
 
 
 def _expand_clock(value: object, stamp: str) -> object:
     if value == "${virtual_clock_rfc3339}":
         return stamp
-    if isinstance(value, list):
+    if type(value) is list:
         return [_expand_clock(item, stamp) for item in value]
-    if isinstance(value, dict):
+    if type(value) is dict:
         return {key: _expand_clock(item, stamp) for key, item in value.items()}
     return value
 
@@ -508,10 +602,9 @@ def _expand_clock(value: object, stamp: str) -> object:
 class LiteralReplay:
     """Bounded literal operations over a sealed condition snapshot."""
 
-    def __init__(self, layout: ConditionLayout, clock: VirtualClock, registry: ReplayToolRegistry,
+    def __init__(self, bound: _BoundLayout, registry: ReplayToolRegistry,
                  entries: tuple[_FileEntry, ...], snapshot_sha256: str) -> None:
-        self._layout = layout
-        self._clock = clock
+        self._bound = bound
         self._registry = registry
         self._entries = entries
         self._by_area = {area: tuple(entry for entry in entries if entry.area == area) for area in _AREAS}
@@ -522,34 +615,64 @@ class LiteralReplay:
         return self._registry.digest
 
     def _area(self, area: object) -> str:
-        if not isinstance(area, str) or area not in _AREAS or (area == "history" and self._layout.condition != "R1"):
+        if type(area) is not str or area not in _AREAS or (area == "history" and self._bound.condition != "R1"):
             raise ManifestError("invalid replay area")
         return area
 
-    def _cursor(self, operation: str, area: str, query: str, prefix: str, after: object) -> int:
+    def _cursor(self, operation: str, area: str, query: str, prefix: str, limit: int, after: object) -> int:
         expected = {"v": 1, "s": self._snapshot_sha256, "o": operation, "a": area,
-                    "q": _sha(query.encode("utf-8")), "p": prefix}
+                    "q": _sha(query.encode("utf-8")), "p": prefix, "l": limit}
         return 0 if after is None else _cursor_decode(after, expected)
 
-    def _next(self, operation: str, area: str, query: str, prefix: str, n: int) -> str:
+    def _next(self, operation: str, area: str, query: str, prefix: str, limit: int, n: int) -> str:
         return _cursor_encode({"v": 1, "s": self._snapshot_sha256, "o": operation, "a": area,
-                               "q": _sha(query.encode("utf-8")), "p": prefix, "n": n})
+                               "q": _sha(query.encode("utf-8")), "p": prefix, "l": limit, "n": n})
+
+    def _verify_bound_layout(self) -> None:
+        root = _open_root(self._bound.root)
+        try:
+            root_info = os.fstat(root)
+            if root_info.st_dev != self._bound.root_device or root_info.st_ino != self._bound.root_inode:
+                raise ManifestError("sealed replay root changed or was replaced")
+        finally:
+            os.close(root)
+        agent = _open_root(self._bound.agent_root)
+        try:
+            agent_info = os.fstat(agent)
+            if agent_info.st_dev != self._bound.agent_device or agent_info.st_ino != self._bound.agent_inode:
+                raise ManifestError("sealed replay agent root changed or was replaced")
+        finally:
+            os.close(agent)
+        if _sha(_read_all(self._bound.root, "LAYOUT.json")) != self._bound.layout_control_sha256:
+            raise ManifestError("sealed replay layout control changed")
 
     def _verify_entry(self, entry: _FileEntry) -> int:
-        fd = _open_regular(self._layout.agent_root, entry.disk_relpath)
+        self._verify_bound_layout()
+        fd = _open_regular(self._bound.agent_root, entry.disk_relpath)
         info = os.fstat(fd)
         if (info.st_dev != entry.device or info.st_ino != entry.inode or info.st_size != entry.size
                 or info.st_mtime_ns != entry.mtime_ns or not stat.S_ISREG(info.st_mode)):
             os.close(fd)
             raise ManifestError("sealed replay file changed or was replaced")
+        actual_hash, actual_size = _stream_hash_and_utf8(fd)
+        end_info = os.fstat(fd)
+        if (actual_hash != entry.sha256 or actual_size != entry.size
+                or end_info.st_dev != entry.device or end_info.st_ino != entry.inode
+                or end_info.st_size != entry.size):
+            os.close(fd)
+            raise ManifestError("sealed replay file bytes changed")
+        os.lseek(fd, 0, os.SEEK_SET)
         return fd
 
     def list_files(self, area: object, prefix: object = "", after: object = None, limit: object = 100) -> ReplayEnvelope:
         area = self._area(area)
         prefix = _safe_relative(prefix, "prefix", allow_empty=True)
         limit = _integer(limit, "list limit", _MAX_LIST_LIMIT)
-        start = self._cursor("list", area, "", prefix, after)
+        start = self._cursor("list", area, "", prefix, limit, after)
         entries = tuple(entry for entry in self._by_area[area] if not prefix or entry.path.startswith(prefix))
+        for entry in entries:
+            fd = self._verify_entry(entry)
+            os.close(fd)
         if start > len(entries):
             raise ManifestError("invalid replay cursor")
         items: list[dict[str, object]] = []
@@ -562,13 +685,13 @@ class LiteralReplay:
             items.append(item)
             index += 1
         truncated = index < len(entries)
-        next_value = self._next("list", area, "", prefix, index) if truncated else None
+        next_value = self._next("list", area, "", prefix, limit, index) if truncated else None
         return ReplayEnvelope(1, tuple(items), truncated, next_value)
 
     def read_file(self, area: object, path: object, start_byte: object = 0, max_bytes: object = _MAX_READ_BYTES) -> ReplayRead:
         area = self._area(area)
         path = _safe_relative(path, "read")
-        if isinstance(start_byte, bool) or not isinstance(start_byte, int) or start_byte < 0:
+        if type(start_byte) is not int or start_byte < 0:
             raise ManifestError("invalid read start byte")
         max_bytes = _integer(max_bytes, "read byte limit", _MAX_READ_BYTES)
         entry = next((item for item in self._by_area[area] if item.path == path), None)
@@ -578,6 +701,8 @@ class LiteralReplay:
             raise ManifestError("invalid read start byte")
         fd = self._verify_entry(entry)
         try:
+            if start_byte == entry.size:
+                return ReplayRead(1, entry.evidence_id, entry.path, "", start_byte, start_byte, True, None)
             if start_byte and os.pread(fd, 1, start_byte)[0] & 0xC0 == 0x80:
                 raise ManifestError("read start is not a UTF-8 boundary")
             data = os.pread(fd, min(max_bytes + 3, entry.size - start_byte), start_byte)
@@ -586,8 +711,10 @@ class LiteralReplay:
         end = min(len(data), max_bytes)
         while end and _decode_or_none(data[:end]) is None:
             end -= 1
+        if end == 0:
+            raise ManifestError("read byte limit cannot include one complete UTF-8 code point")
         text = data[:end].decode("utf-8")
-        _public_value(text, case_id=self._layout.case_id, condition=self._layout.condition)
+        _public_value(text, bound=self._bound)
         end_byte = start_byte + end
         return ReplayRead(1, entry.evidence_id, entry.path, text, start_byte, end_byte,
                           end_byte == entry.size, None if end_byte == entry.size else end_byte)
@@ -598,7 +725,7 @@ class LiteralReplay:
         query = _safe_text(query, "search query", _MAX_QUERY)
         prefix = _safe_relative(path_prefix, "path prefix", allow_empty=True)
         limit = _integer(limit, "search limit", _MAX_SEARCH_LIMIT)
-        start = self._cursor("search", area, query, prefix, after)
+        start = self._cursor("search", area, query, prefix, limit, after)
         needle = query.encode("utf-8")
         items: list[dict[str, object]] = []
         ordinal = 0
@@ -637,7 +764,7 @@ class LiteralReplay:
                                 # public artifact map.  Only the preview is newly
                                 # derived from fixture bytes and therefore needs the
                                 # leak screen here.
-                                _public_value(preview, case_id=self._layout.case_id, condition=self._layout.condition)
+                                _public_value(preview, bound=self._bound)
                                 items.append(item)
                             ordinal += 1
                         offset = data.find(needle, offset + 1)
@@ -653,14 +780,14 @@ class LiteralReplay:
         if start > ordinal and next_ordinal is None:
             raise ManifestError("invalid replay cursor")
         truncated = next_ordinal is not None
-        next_value = self._next("search", area, query, prefix, next_ordinal) if truncated else None
+        next_value = self._next("search", area, query, prefix, limit, next_ordinal) if truncated else None
         return ReplayEnvelope(1, tuple(items), truncated, next_value)
 
     def current_time(self) -> ReplayTime:
-        return ReplayTime(1, _stamp(self._clock.now), self._clock.epoch())
+        return ReplayTime(1, _stamp(self._bound.t0), int(self._bound.t0.timestamp()))
 
     def invoke(self, tool: object, value: object) -> ReplayInvocation:
-        if not isinstance(tool, str):
+        if type(tool) is not str:
             raise ManifestError("unknown replay tool")
         self._registry._validate_locked()
         spec = next((item for item in self._registry.specs if item.name == tool), None)
@@ -672,18 +799,22 @@ class LiteralReplay:
             raise ManifestError("replay input exceeds byte limit")
         _validate_json_schema(input_value, spec.input_schema, "replay input")
         output: object | None = None
-        for fixture_input, fixture_output in _fixture_pairs(spec):
-            if canonical_json_bytes(fixture_input) == encoded:
-                output = _expand_clock(fixture_output, _stamp(self._clock.now))
+        receipt = _SPEC_CAPABILITIES.get(spec.capability)
+        assert receipt is not None
+        for fixture_input, fixture_output in receipt[2]:
+            if fixture_input == encoded:
+                output = _expand_clock(_thaw_json(fixture_output), _stamp(self._bound.t0))
                 break
         if output is None:
             raise ManifestError("replay fixture has no matching input")
         _validate_json_schema(output, spec.output_schema, "replay output")
         if len(canonical_json_bytes(output)) > spec.output_limit:
             raise ManifestError("replay output exceeds byte limit")
-        _public_value(output, case_id=self._layout.case_id, condition=self._layout.condition,
-                      timestamps_must_be_clock=_stamp(self._clock.now))
-        return ReplayInvocation(1, tool, output)
+        _public_value(output, bound=self._bound, timestamps_must_be_clock=_stamp(self._bound.t0))
+        result = ReplayInvocation(1, tool, output)
+        if len(canonical_json_bytes(result.canonical())) > _MAX_OUTPUT_BYTES:
+            raise ManifestError("replay invocation envelope exceeds byte limit")
+        return result
 
 
 def _decode_or_none(data: bytes) -> str | None:
@@ -700,43 +831,39 @@ def _trim_utf8(data: bytes, maximum: int) -> str:
     return data[:end].decode("utf-8")
 
 
-def _load_entries(layout: ConditionLayout) -> tuple[_FileEntry, ...]:
-    raw = _read_all(layout.root, "agent/artifact-map.json")
+def _load_entries(bound: _BoundLayout, locked_root: Path) -> tuple[_FileEntry, ...]:
+    raw = _read_all(bound.root, "agent/artifact-map.json")
     mapping = _strict_json(raw, "artifact map")
-    if not isinstance(mapping, dict):
+    if type(mapping) is not dict:
         raise ManifestError("invalid artifact map")
-    lock = _strict_json(_read_all(layout.locked_root, "LOCK.json"), "LOCK")
-    artifacts = lock.get("artifacts") if isinstance(lock, dict) else None
-    if not isinstance(artifacts, list):
+    lock = _strict_json(_read_all(locked_root, "LOCK.json"), "LOCK")
+    artifacts = lock.get("artifacts") if type(lock) is dict else None
+    if type(artifacts) is not list:
         raise ManifestError("invalid locked replay artifacts")
-    original = {item.get("artifact_id"): item.get("relpath") for item in artifacts if isinstance(item, dict)}
+    original = {item.get("artifact_id"): item.get("relpath") for item in artifacts if type(item) is dict}
     entries: list[_FileEntry] = []
     for artifact_id, item in mapping.items():
-        if not isinstance(artifact_id, str) or not _IDENTIFIER.fullmatch(artifact_id) or _UUID.fullmatch(artifact_id):
+        if type(artifact_id) is not str or not _IDENTIFIER.fullmatch(artifact_id) or _UUID.fullmatch(artifact_id):
             raise ManifestError("invalid artifact map evidence id")
-        if not isinstance(item, dict) or set(item) != {"evidence_id", "path", "size", "sha256", "source_adapter"}:
+        if type(item) is not dict or set(item) != {"evidence_id", "path", "size", "sha256", "source_adapter"}:
             raise ManifestError("invalid artifact map entry")
-        if item["evidence_id"] != artifact_id or not isinstance(item["path"], str) or not isinstance(item["source_adapter"], str):
+        if item["evidence_id"] != artifact_id or type(item["path"]) is not str or type(item["source_adapter"]) is not str:
             raise ManifestError("invalid artifact map entry")
         disk_relpath = _safe_relative(item["path"], "artifact map")
         if not (disk_relpath.startswith("task/") or disk_relpath.startswith("history/")):
             raise ManifestError("artifact map path is outside agent roots")
-        if disk_relpath.startswith("history/") and layout.condition != "R1":
+        if disk_relpath.startswith("history/") and bound.condition != "R1":
             raise ManifestError("non-R1 layout exposes raw history")
         size = item["size"]
         digest = item["sha256"]
-        if isinstance(size, bool) or not isinstance(size, int) or size < 0 or not isinstance(digest, str) or not _HASH.fullmatch(digest):
+        if type(size) is not int or size < 0 or type(digest) is not str or not _HASH.fullmatch(digest):
             raise ManifestError("invalid artifact map entry")
-        fd = _open_regular(layout.agent_root, disk_relpath)
+        fd = _open_regular(bound.agent_root, disk_relpath)
         try:
             info = os.fstat(fd)
-            if info.st_size != size or _sha(_read_fd(fd)) != digest:
+            actual_digest, actual_size = _stream_hash_and_utf8(fd)
+            if info.st_size != size or actual_size != size or actual_digest != digest:
                 raise ManifestError("artifact map no longer matches sealed bytes")
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                _read_fd(fd).decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ManifestError("replay file is not strict UTF-8") from exc
         finally:
             os.close(fd)
         if disk_relpath.startswith("history/"):
@@ -744,7 +871,7 @@ def _load_entries(layout: ConditionLayout) -> tuple[_FileEntry, ...]:
             public = disk_relpath.removeprefix("history/")
         else:
             source_relpath = original.get(artifact_id)
-            if not isinstance(source_relpath, str):
+            if type(source_relpath) is not str:
                 raise ManifestError("artifact map lacks locked source")
             area = "repository" if source_relpath.startswith("repo/") else "task"
             public = disk_relpath.removeprefix("task/")
@@ -763,6 +890,46 @@ def _read_all(root: Path, relpath: str) -> bytes:
         os.close(fd)
 
 
+def _control_private_strings(value: object, field: str = "") -> tuple[str, ...]:
+    found: set[str] = set()
+    def visit(item: object, key: str) -> None:
+        if type(item) is str and len(item) >= 3:
+            normalized = re.sub(r"[^a-z0-9]", "", key.casefold())
+            if (_PATH_TEXT.search(item) or _UUID.search(item) or _COMPACT_NATIVE.search(item)
+                    or _PRIVATE_KEY.search(normalized)):
+                found.add(item)
+        elif type(item) is list:
+            for child in item:
+                visit(child, key)
+        elif type(item) is dict:
+            for child_key, child in item.items():
+                if type(child_key) is str:
+                    visit(child, child_key)
+    visit(value, field)
+    return tuple(sorted(found))
+
+
+def _bound_layout(layout: ConditionLayout) -> _BoundLayout:
+    layout_control = _read_all(layout.root, "LAYOUT.json")
+    lock_control = _read_all(layout.locked_root, "LOCK.json")
+    source_control = _read_all(layout.builder_root, "source-map.json")
+    controls = (_strict_json(layout_control, "LAYOUT"), _strict_json(lock_control, "LOCK"),
+                _strict_json(source_control, "source map"))
+    root_info = os.stat(layout.root, follow_symlinks=False)
+    agent_info = os.stat(layout.agent_root, follow_symlinks=False)
+    if not stat.S_ISDIR(root_info.st_mode) or not stat.S_ISDIR(agent_info.st_mode):
+        raise ManifestError("sealed replay root is unsafe")
+    markers = set()
+    for control in controls:
+        markers.update(_control_private_strings(control))
+    markers.update({str(layout.root), str(layout.agent_root), str(layout.builder_root),
+                    str(layout.service_root), str(layout.locked_root)})
+    return _BoundLayout(Path(str(layout.root)), Path(str(layout.agent_root)), _sha(layout_control),
+                        root_info.st_dev, root_info.st_ino, agent_info.st_dev, agent_info.st_ino,
+                        str(layout.condition), str(layout.case_id), layout.t0,
+                        tuple(sorted(marker for marker in markers if len(marker) >= 3)))
+
+
 def build_replay_core(layout: ConditionLayout, clock: VirtualClock, registry: ReplayToolRegistry) -> LiteralReplay:
     """Bind a closed file/fixture interface to one externally sealed layout."""
     if type(layout) is not ConditionLayout:
@@ -770,18 +937,19 @@ def build_replay_core(layout: ConditionLayout, clock: VirtualClock, registry: Re
     if not layout.sealed or not verify_layout_hash(layout):
         raise ManifestError("replay layout external seal is invalid")
     _verify_layout_lock_binding(layout)
-    if type(clock) is not VirtualClock or _stamp(clock.now) != _stamp(layout.t0) or clock.now != layout.t0:
+    if type(clock) is not VirtualClock or type(clock.now) is not datetime or clock.now.tzinfo is not UTC or clock.now != layout.t0:
         raise ManifestError("replay clock does not equal sealed T0")
     if type(registry) is not ReplayToolRegistry:
         raise ManifestError("invalid replay registry")
     registry._validate_locked()
-    entries = _load_entries(layout)
+    bound = _bound_layout(layout)
+    entries = _load_entries(bound, Path(str(layout.locked_root)))
     snapshot = _sha(canonical_json_bytes({
-        "layout": layout.seal_sha256,
+        "layout": bound.layout_control_sha256,
         "entries": [{"area": item.area, "evidence_id": item.evidence_id, "path": item.path,
                      "size": item.size, "sha256": item.sha256, "device": item.device, "inode": item.inode,
                      "mtime_ns": item.mtime_ns} for item in entries],
         "registry": registry.digest.sha256,
-        "clock": _stamp(clock.now),
+        "clock": _stamp(bound.t0),
     }))
-    return LiteralReplay(layout, clock, registry, entries, snapshot)
+    return LiteralReplay(bound, registry, entries, snapshot)

@@ -3,13 +3,14 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
 
 import pytest
 
-from session_recall.experiment.bundle import lock_bundle, materialize_condition
+from session_recall.experiment.bundle import lock_bundle, materialize_condition, seal_layout
 from session_recall.experiment.models import ManifestError, VirtualClock, canonical_json_bytes
 from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
 
@@ -17,16 +18,16 @@ from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
 T0 = datetime(2026, 7, 21, 13, 27, 30, tzinfo=UTC)
 
 
-def _layout(tmp_path: Path, condition: str = "R1"):
-    manifest, root, capture = _valid_case(tmp_path)
+def _layout(tmp_path: Path, condition: str = "R1", history_bytes: bytes | None = None):
+    manifest, root, capture = _valid_case(tmp_path, history_bytes=history_bytes)
     locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
     return materialize_condition(locked, condition, tmp_path / "layout")
 
 
-def _core(tmp_path: Path, condition: str = "R1"):
+def _core(tmp_path: Path, condition: str = "R1", history_bytes: bytes | None = None):
     from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core
 
-    layout = _layout(tmp_path, condition)
+    layout = _layout(tmp_path, condition, history_bytes)
     registry = ReplayToolRegistry().lock()
     return build_replay_core(layout, VirtualClock(T0), registry)
 
@@ -57,6 +58,17 @@ def test_area_is_closed_and_history_is_absent_outside_r1(tmp_path, area):
     core = _core(tmp_path, "R0")
     with pytest.raises(ManifestError, match="area"):
         core.list_files(area)
+
+
+@pytest.mark.parametrize("condition", ["R2", "oracle"])
+def test_sealed_nonraw_conditions_expose_no_history_area(tmp_path, condition):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core
+
+    layout = _layout(tmp_path, condition)
+    layout = seal_layout(layout, "a" * 64)
+    core = build_replay_core(layout, VirtualClock(T0), ReplayToolRegistry().lock())
+    with pytest.raises(ManifestError, match="area"):
+        core.list_files("history")
 
 
 @pytest.mark.parametrize("path", ["", "/etc/passwd", "../archive", "x/../../y", "a\\b", "a\0b", "e\u0301.txt"])
@@ -104,10 +116,16 @@ def test_read_rejects_multibyte_split_invalid_utf8_and_replacement(tmp_path):
     with pytest.raises(ManifestError, match="layout"):
         build_replay_core(layout, VirtualClock(T0), ReplayToolRegistry().lock())
 
+    fresh = tmp_path / "invalid-before-seal"
+    fresh.mkdir()
+    invalid_layout = _layout(fresh, history_bytes=b"\xff\n")
+    with pytest.raises(ManifestError, match="UTF-8"):
+        build_replay_core(invalid_layout, VirtualClock(T0), ReplayToolRegistry().lock())
+
 
 def test_snapshot_rejects_file_and_parent_replacement_after_core_build(tmp_path):
     core = _core(tmp_path)
-    archive = core._layout.agent_root / "history/C01-H01/archive.jsonl"
+    archive = core._bound.agent_root / "history/C01-H01/archive.jsonl"
     archive.parent.chmod(0o755)
     archive.chmod(0o644)
     moved = archive.with_name("moved.jsonl")
@@ -206,3 +224,119 @@ def test_registry_enforces_schema_size_clock_and_leak_rules(tmp_path):
         core.invoke("external.lookup", {"key": "x" * 200})
     with pytest.raises(ManifestError, match="leaks"):
         core.invoke("external.leak", {"key": "x"})
+
+
+@pytest.mark.parametrize("leak", [
+    "/private/root/file", r"C:\\private\\root", "native_session_id",
+    "00000000-0000-4000-8000-000000000000", "0123456789abcdef0123456789abcdef",
+    "REAL_SECRET", "Bearer eyJhbGciOiJIUzI1NiJ9.payload", "C01", "r1", "ORACLE",
+    "2026-07-21T13:27:29Z",
+])
+def test_every_private_string_family_is_rejected_from_fixture_output(tmp_path, leak):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core, issue_replay_tool_spec
+
+    spec = issue_replay_tool_spec(
+        "external.private",
+        {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"], "additionalProperties": False},
+        {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"], "additionalProperties": False},
+        canonical_json_bytes({"schema_version": 1, "responses": [{"input": {"key": "x"}, "output": {"value": leak}}]}),
+        64, 1024,
+    )
+    core = build_replay_core(_layout(tmp_path), VirtualClock(T0), ReplayToolRegistry().register(spec).lock())
+    with pytest.raises(ManifestError, match="leaks|timestamp"):
+        core.invoke("external.private", {"key": "x"})
+
+
+def test_spec_receipt_is_object_identity_canonical_and_bounded(tmp_path):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, issue_replay_tool_spec
+
+    spec = _spec()
+    with pytest.raises(ManifestError, match="capability"):
+        ReplayToolRegistry().register(replace(spec))
+    with pytest.raises(ManifestError, match="fixture"):
+        issue_replay_tool_spec(spec.name, spec.input_schema, spec.output_schema,
+                               spec.fixture_bytes + b" ", 128, 256)
+    with pytest.raises(ManifestError, match="fixture"):
+        issue_replay_tool_spec(spec.name, spec.input_schema, spec.output_schema,
+                               b"x" * (1_048_577), 128, 256)
+    for malformed in (
+        b'{"schema_version":1,"schema_version":1,"responses":[]}',
+        b'{"schema_version":1,"responses":1.0}',
+        b'{"schema_version":NaN,"responses":[]}',
+    ):
+        with pytest.raises(ManifestError, match="fixture"):
+            issue_replay_tool_spec(spec.name, spec.input_schema, spec.output_schema, malformed, 128, 256)
+
+
+def test_core_is_bound_to_primitives_and_detects_equal_size_restored_mtime_mutation(tmp_path):
+    core = _core(tmp_path)
+    archive = core._bound.agent_root / "history/C01-H01/archive.jsonl"
+    archive.parent.chmod(0o755)
+    archive.chmod(0o644)
+    original = archive.stat()
+    archive.write_bytes(b"x" * original.st_size)
+    os.utime(archive, ns=(original.st_atime_ns, original.st_mtime_ns))
+    with pytest.raises(ManifestError, match="bytes changed"):
+        core.list_files("history")
+
+
+def test_core_does_not_retain_mutable_layout_or_clock_objects(tmp_path):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core
+
+    layout = _layout(tmp_path)
+    clock = VirtualClock(T0)
+    core = build_replay_core(layout, clock, ReplayToolRegistry().lock())
+    object.__setattr__(layout, "condition", "R0")
+    object.__setattr__(clock, "now", T0 + timedelta(days=1))
+    assert core.current_time().timestamp == "2026-07-21T13:27:30Z"
+    assert core.list_files("history").items
+
+
+def test_cursor_is_canonical_and_read_handles_eof_and_multibyte_nonprogress(tmp_path):
+    core = _core(tmp_path)
+    first = core.search_text("history", '"', limit=1)
+    with pytest.raises(ManifestError, match="cursor"):
+        core.search_text("history", '"', limit=1, after=first.next + "=")
+    item = core.list_files("history").items[0]
+    eof = core.read_file("history", item["path"], start_byte=item["size"], max_bytes=1)
+    assert eof.text == "" and eof.eof and eof.next_byte is None
+
+    payload = b'{"recorded_at":"2026-07-21T13:27:29Z","timestamp":"2026-07-21T13:27:29Z","type":"event_msg","payload":{"message":"\xc3\xa9","type":"user_message"}}\n'
+    inner = tmp_path / "unicode"
+    inner.mkdir()
+    unicode_core = _core(inner, history_bytes=payload)
+    path = unicode_core.list_files("history").items[0]["path"]
+    byte_offset = payload.index("é".encode())
+    with pytest.raises(ManifestError, match="boundary"):
+        unicode_core.read_file("history", path, start_byte=byte_offset + 1, max_bytes=1)
+    with pytest.raises(ManifestError, match="complete UTF-8"):
+        unicode_core.read_file("history", path, start_byte=byte_offset, max_bytes=1)
+
+
+def test_symlink_and_complete_invocation_envelope_are_rejected(tmp_path):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core, issue_replay_tool_spec
+
+    layout = _layout(tmp_path)
+    archive = layout.agent_root / "history/C01-H01/archive.jsonl"
+    archive.parent.chmod(0o755)
+    archive.chmod(0o644)
+    archived = archive.with_name("archive.real")
+    archive.rename(archived)
+    archive.symlink_to(archived)
+    with pytest.raises(ManifestError, match="layout"):
+        build_replay_core(layout, VirtualClock(T0), ReplayToolRegistry().lock())
+
+    second = tmp_path / "envelope"
+    second.mkdir()
+    value = "x" * 131060
+    spec = issue_replay_tool_spec(
+        "external.large",
+        {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"], "additionalProperties": False},
+        {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"], "additionalProperties": False},
+        canonical_json_bytes({"schema_version": 1, "responses": [{"input": {"key": "x"}, "output": {"value": value}}]}),
+        64, 131072,
+    )
+    core = _core(second)
+    core._registry = ReplayToolRegistry().register(spec).lock()
+    with pytest.raises(ManifestError, match="envelope"):
+        core.invoke("external.large", {"key": "x"})
