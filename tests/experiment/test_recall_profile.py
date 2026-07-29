@@ -286,6 +286,29 @@ def test_embedding_preflight_is_cache_only_and_loopback_pinned(tmp_path):
         build_frozen_profile(r2, RecallProfileSettings(TEST_COMMIT, embedding_preflight=receipt), _Embedder(), _Reranker(), lineage)
 
 
+def test_preflight_receipts_bind_object_identity_and_socketless_endpoint(tmp_path):
+    r2, lineage = _r2(tmp_path)
+    registered = _Embedder()
+    receipt = register_in_process_embedding_backend(registered)
+
+    class EqualButDistinct(_Embedder):
+        def __eq__(self, other):
+            return True
+
+    distinct = EqualButDistinct()
+    with pytest.raises(ManifestError):
+        build_frozen_profile(r2, RecallProfileSettings(TEST_COMMIT, embedding_preflight=receipt), distinct, _Reranker(), lineage)
+    registered.endpoint = "http://127.0.0.1:11434"
+    with pytest.raises(ManifestError):
+        build_frozen_profile(r2, RecallProfileSettings(TEST_COMMIT, embedding_preflight=receipt), registered, _Reranker(), lineage)
+    forged = replace(receipt, backend_identity=id(distinct))
+    with pytest.raises(ManifestError):
+        build_frozen_profile(r2, RecallProfileSettings(TEST_COMMIT, embedding_preflight=forged), registered, _Reranker(), lineage)
+    forged_fp = replace(receipt, fingerprint_digest=_sha(b"forged"))
+    with pytest.raises(ManifestError):
+        build_frozen_profile(r2, RecallProfileSettings(TEST_COMMIT, embedding_preflight=forged_fp), registered, _Reranker(), lineage)
+
+
 def test_identical_profiles_have_path_independent_db_hashes(tmp_path):
     left, left_lineage = _r2(tmp_path / "left")
     right, right_lineage = _r2(tmp_path / "right")

@@ -282,8 +282,12 @@ def _require_preflight(embedder: EmbeddingBackend, settings: RecallProfileSettin
     if type(receipt) is not EmbeddingPreflight:
         raise ManifestError("embedding backend lacks evaluator-issued preflight")
     registered = _PREFLIGHT_CAPABILITIES.get(receipt.capability)
-    expected = (embedder, embedder.fingerprint.digest, receipt.endpoint, receipt.cache_sha256)
-    if registered is None or registered[:4] != expected:
+    if (registered is None or registered[0] is not embedder
+            or receipt.backend_identity != id(embedder)
+            or receipt.fingerprint_digest != embedder.fingerprint.digest
+            or registered[1] != receipt.fingerprint_digest
+            or registered[2] != receipt.endpoint
+            or registered[3] != receipt.cache_sha256):
         raise ManifestError("embedding preflight capability is not evaluator-issued")
     cache_path = registered[4]
     if cache_path is not None:
@@ -291,6 +295,8 @@ def _require_preflight(embedder: EmbeddingBackend, settings: RecallProfileSettin
                 or cache_path.is_symlink() or sha256_path(cache_path) != receipt.cache_sha256
                 or receipt.cache_sha256 != embedder.fingerprint.model_digest):
             raise ManifestError("embedding preflight receipt changed after registration")
+    elif _backend_endpoint(embedder) is not None:
+        raise ManifestError("socketless embedding backend endpoint changed after registration")
 
 
 class ExperimentBuildStore(Store):
