@@ -25,6 +25,7 @@ import stat
 import threading
 import time
 from typing import Any, Callable
+import weakref
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
@@ -60,7 +61,7 @@ _PATH = __import__("re").compile(r"(?:^|[\s\"'=(])(?:/[^\s\"']+|[A-Za-z]:\\[^\s\
 _MAX_TEXT = 240
 _MAX_QUERY = 4096
 _MAX_LIMIT = 100
-_HANDLE_CAPS: dict[str, tuple["ReplayServiceHandle", "_ServiceState"]] = {}
+_HANDLE_CAPS: dict[str, tuple[weakref.ReferenceType["ReplayServiceHandle"], "_ServiceState"]] = {}
 _SINK_CAPS: dict[str, tuple["ReplayTraceSink", int, int]] = {}
 _RERANKER_CAPS: dict[str, tuple[object, str]] = {}
 
@@ -707,33 +708,69 @@ class ReplayServiceHandle:
         self.tool_schema_sha256, self.registry_digest = state.schema_sha256, state.registry_digest
         self.transport_versions = dict(state.transport_versions)
         self._stopped = False
-        _HANDLE_CAPS[self._capability] = (self, state)
+        _HANDLE_CAPS[self._capability] = (weakref.ref(self), state)
+        self._finalizer = weakref.finalize(self, _abandon_replay_service, self._capability)
 
     def _state(self) -> _ServiceState:
         receipt = _HANDLE_CAPS.get(getattr(self, "_capability", None))
-        if receipt is None or receipt[0] is not self or self._stopped:
+        if receipt is None or receipt[0]() is not self or self._stopped:
             raise ManifestError("replay service handle is not live")
-        return receipt[1]
+        state = receipt[1]
+        if (self.url != state.url or self.port != state.port or self.ready is not state.ready
+                or self.tool_schema_sha256 != state.schema_sha256 or self.registry_digest != state.registry_digest
+                or self.transport_versions != state.transport_versions):
+            raise ManifestError("replay service handle mirror changed")
+        return state
 
     def __enter__(self) -> "ReplayServiceHandle": self._state(); return self
     def __exit__(self, *_: object) -> bool: self.stop(); return False
 
     def stop(self) -> None:
-        cap = getattr(self, "_capability", None); receipt = _HANDLE_CAPS.pop(cap, None) if type(cap) is str else None
+        cap = getattr(self, "_capability", None)
+        if type(cap) is not str:
+            raise ManifestError("replay service handle is not evaluator-issued")
+        receipt = _HANDLE_CAPS.get(cap)
         if receipt is None:
             if self._stopped: return
             raise ManifestError("replay service handle is not evaluator-issued")
-        self._stopped = True; state = receipt[1]; state.server.should_exit = True
-        state.thread.join(timeout=5)
-        if state.thread.is_alive(): raise ManifestError("replay service did not stop within bound")
-        try: state.sock.close()
-        except OSError: pass
-        try: state.core.close()
-        finally: state.sink.close()
-        if state.profile is not None and not verify_profile_hash(state.profile):
-            raise ManifestError("sealed profile changed while service ran")
-        if not verify_layout_hash(state.layout):
-            raise ManifestError("sealed layout changed while service ran")
+        if receipt[0]() is not self:
+            raise ManifestError("replay service handle is not evaluator-issued")
+        _stop_replay_service(cap, self)
+        self._stopped = True
+        self._finalizer.detach()
+
+
+def _stop_replay_service(capability: str, handle: ReplayServiceHandle | None = None) -> None:
+    """Stop only after join succeeds; a timed-out caller may safely retry."""
+    receipt = _HANDLE_CAPS.get(capability)
+    if receipt is None or (handle is not None and receipt[0]() is not handle):
+        raise ManifestError("replay service handle is not evaluator-issued")
+    state = receipt[1]
+    state.server.should_exit = True
+    state.thread.join(timeout=5)
+    if state.thread.is_alive():
+        raise ManifestError("replay service did not stop within bound")
+    cleanup_error: BaseException | None = None
+    for closer in (state.sock.close, state.core.close, state.sink.close):
+        try:
+            closer()
+        except BaseException as exc:
+            cleanup_error = cleanup_error or exc
+    _HANDLE_CAPS.pop(capability, None)
+    if cleanup_error is not None:
+        raise ManifestError("replay service cleanup failed") from cleanup_error
+    if state.profile is not None and not verify_profile_hash(state.profile):
+        raise ManifestError("sealed profile changed while service ran")
+    if not verify_layout_hash(state.layout):
+        raise ManifestError("sealed layout changed while service ran")
+
+
+def _abandon_replay_service(capability: str) -> None:
+    """Best-effort finalizer; never keep the handle alive or leak failures."""
+    try:
+        _stop_replay_service(capability)
+    except BaseException:
+        pass
 
 
 def _catalog_hash(tools: list[object]) -> str:
@@ -869,18 +906,22 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
                          query_reranker_or_none: object | None, replay_registry: ReplayToolRegistry,
                          trace_sink: ReplayTraceSink, *, host: str = "127.0.0.1", port: int = 0,
                          query_reranker_receipt: object = None, transport_receipt: object = None) -> ReplayServiceHandle:
-    if host != "127.0.0.1" or type(port) is not int or port < 0 or port > 65535:
+    if type(host) is not str or host != "127.0.0.1" or type(port) is not int or port < 0 or port > 65535:
         raise ManifestError("replay service accepts only numeric IPv4 loopback and an exact port")
     if type(layout) is not ConditionLayout or type(clock) is not VirtualClock or clock.now != layout.t0 or type(replay_registry) is not ReplayToolRegistry or type(trace_sink) is not ReplayTraceSink:
         raise ManifestError("invalid replay service configuration")
     replay_registry._validate_locked()
     receipt_schema_hash = _require_transport_receipt(replay_registry, layout.condition, transport_receipt)
-    core = build_replay_core(layout, clock, replay_registry)
+    # The evaluator trace is part of the experiment contract.  Refuse a dead
+    # descriptor before creating core snapshots or a listening socket.
+    trace_sink._fd()
+    core: LiteralReplay | None = None
     store: ExperimentQueryStore | None = None
     sock: socket.socket | None = None
     server: uvicorn.Server | None = None
     thread: threading.Thread | None = None
     try:
+        core = build_replay_core(layout, clock, replay_registry)
         delay_ms = 0
         make_tools: Callable[[], tuple[object | None, ExperimentQueryStore | None]]
         if layout.condition in {"R0", "R1"}:
@@ -928,6 +969,7 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
                     "registry_digest": replay_registry.digest.sha256,
                     "transport_schema_sha256": receipt_schema_hash,
                 }
+                assert core is not None
                 mcp, catalog_hash = _create_app(core, local_tools, trace_sink, delay_ms, identity)
                 local_server = uvicorn.Server(uvicorn.Config(mcp.streamable_http_app(), host=host, port=actual_port, log_level="critical", access_log=False))
                 bootstrap.update({"server": local_server, "store": local_store, "catalog": catalog_hash})
@@ -949,16 +991,26 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
         url = f"http://127.0.0.1:{actual_port}/mcp"; _run_async(_ready(url, catalog_hash))
         versions = {"mcp": _package_version("mcp"), "uvicorn": _package_version("uvicorn"),
                     "fastmcp": "mcp.server.fastmcp@" + _package_version("mcp")}
+        assert core is not None
         state = _ServiceState(layout, profile_or_none, clock, replay_registry.digest.sha256, catalog_hash, url, actual_port, server, sock, thread, core, store, trace_sink, True, versions)
         return ReplayServiceHandle(state)
-    except BaseException:
+    except BaseException as exc:
         if server is not None: server.should_exit = True
         if thread is not None: thread.join(timeout=5)
         if sock is not None:
             try: sock.close()
             except OSError: pass
-        core.close()
-        raise
+        try:
+            if core is not None:
+                core.close()
+        finally:
+            try:
+                trace_sink.close()
+            except BaseException:
+                pass
+        if isinstance(exc, ManifestError):
+            raise
+        raise ManifestError("replay service startup failed") from exc
 
 
 def write_mcp_config(service: ReplayServiceHandle, destination: Path) -> None:
@@ -969,21 +1021,47 @@ def write_mcp_config(service: ReplayServiceHandle, destination: Path) -> None:
     parent = destination.parent
     if not parent.is_dir() or parent.is_symlink(): raise ManifestError("MCP config parent is unsafe")
     data = f'[mcp_servers.replay]\nurl = "{state.url}"\n'.encode("utf-8")
+    created = False
+    fd_parent: int | None = None
+    fd: int | None = None
     try:
         fd_parent = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            fd = os.open(destination.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd_parent)
+        parent_identity = os.fstat(fd_parent)
+        current = os.stat(parent, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (parent_identity.st_dev, parent_identity.st_ino):
+            raise ManifestError("MCP config parent changed")
+        fd = os.open(destination.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd_parent)
+        created = True
+        os.fchmod(fd, 0o600)
+        offset = 0
+        while offset < len(data):
+            written = os.write(fd, data[offset:])
+            if type(written) is not int or written <= 0:
+                raise OSError("partial config write")
+            offset += written
+        os.fsync(fd)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+            raise ManifestError("MCP config mode is unsafe")
+        current = os.stat(parent, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (parent_identity.st_dev, parent_identity.st_ino):
+            raise ManifestError("MCP config parent changed")
+        os.fsync(fd_parent)
+    except (OSError, ManifestError) as exc:
+        if fd is not None:
+            try: os.close(fd)
+            except OSError: pass
+            fd = None
+        if created and fd_parent is not None:
             try:
-                os.fchmod(fd, 0o600)
-                offset = 0
-                while offset < len(data):
-                    written = os.write(fd, data[offset:])
-                    if type(written) is not int or written <= 0:
-                        raise OSError("partial config write")
-                    offset += written
-                os.fsync(fd)
-                if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600: raise ManifestError("MCP config mode is unsafe")
-            finally: os.close(fd)
-            os.fsync(fd_parent)
-        finally: os.close(fd_parent)
-    except OSError as exc: raise ManifestError("unable to write safe MCP config") from exc
+                os.unlink(destination.name, dir_fd=fd_parent)
+                os.fsync(fd_parent)
+            except OSError:
+                pass
+        if isinstance(exc, ManifestError):
+            raise
+        raise ManifestError("unable to write safe MCP config") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if fd_parent is not None:
+            os.close(fd_parent)

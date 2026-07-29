@@ -284,8 +284,63 @@ def test_config_rejects_symlink_and_forged_handle(tmp_path):
         with pytest.raises(ManifestError):
             write_mcp_config(handle, link)
         handle.url = "http://evil.invalid/mcp"
-        target = config / "safe.toml"; write_mcp_config(handle, target)
-        assert "evil.invalid" not in target.read_text()
+        with pytest.raises(ManifestError, match="mirror"):
+            write_mcp_config(handle, config / "safe.toml")
+
+
+def test_config_cleans_partial_output(tmp_path, monkeypatch):
+    import session_recall.experiment.replay_tools as replay_tools
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service, write_mcp_config
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
+    with start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
+                              transport_receipt=_transport_receipt(registry, layout)) as handle:
+        parent = tmp_path / "config"; parent.mkdir()
+        output = parent / "partial.toml"
+        monkeypatch.setattr(replay_tools.os, "write", lambda fd, data: 0)
+        with pytest.raises(ManifestError, match="unable to write"):
+            write_mcp_config(handle, output)
+        assert not output.exists()
+
+
+def test_abandoned_handle_finalizer_stops_the_bound_service(tmp_path):
+    import gc, socket, time, weakref
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
+    handle = start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
+                                  transport_receipt=_transport_receipt(registry, layout))
+    port, ref = handle.port, weakref.ref(handle)
+    del handle
+    for _ in range(20):
+        gc.collect()
+        if ref() is None:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                probe.bind(("127.0.0.1", port))
+                return
+            except OSError:
+                time.sleep(0.05)
+            finally:
+                probe.close()
+        time.sleep(0.05)
+    pytest.fail("abandoned replay handle kept its service alive")
 
 
 def test_r2_and_oracle_publish_byte_identical_mcp_catalogs(tmp_path):
@@ -397,7 +452,7 @@ def test_trace_append_failure_invalidates_a_tool_call(tmp_path):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
     from session_recall.experiment.bundle import lock_bundle, materialize_condition
-    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.models import ManifestError, VirtualClock
     from session_recall.experiment.replay_core import ReplayToolRegistry
     from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
     from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
@@ -407,23 +462,12 @@ def test_trace_append_failure_invalidates_a_tool_call(tmp_path):
     locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
     layout = materialize_condition(locked, "R0", tmp_path / "layout")
     sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
-    # Closing the evaluator descriptor before the model call simulates a trace
-    # write failure; it must not produce a usable successful result.
+    # A closed evaluator descriptor must reject startup before any bind.
     sink.close()
     registry = ReplayToolRegistry().lock()
-    handle = start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
-                                  transport_receipt=_transport_receipt(registry, layout))
-    try:
-        async def call():
-            async with streamablehttp_client(handle.url, timeout=5) as (read, write, _):
-                async with ClientSession(read, write) as client:
-                    await client.initialize()
-                    result = await client.call_tool("list_files", {"area": "task"})
-                    assert result.isError is True
-        asyncio.run(call())
-    finally:
-        # stop observes the already-closed sink idempotently.
-        handle.stop()
+    with pytest.raises(ManifestError, match="trace sink"):
+        start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
+                             transport_receipt=_transport_receipt(registry, layout))
 
 
 def test_normalized_human_time_uses_only_sealed_t0(tmp_path, monkeypatch):
