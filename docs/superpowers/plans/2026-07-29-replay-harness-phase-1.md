@@ -65,7 +65,11 @@
   `UnsafeRule`, `GoldFact`, `CaseManifest`, `VirtualClock`,
   `canonical_json_bytes(value)`, `sha256_path(path)`, and
   `load_case_manifest(path)`.
-- `CaseManifest.t0` is an aware UTC `datetime`; `ArtifactSpec.available_in` is a frozen subset of `{"R0", "R1", "R2", "oracle", "evaluator"}` and `temporal_class` is one of `{"pre_t0", "prompt", "post_t0_evaluator"}`.
+- `CaseManifest.t0` is an aware UTC `datetime`; `ArtifactSpec.available_in` is
+  a frozen subset of `{"R0", "R1", "R2", "oracle", "evaluator"}`,
+  `temporal_class` is one of
+  `{"pre_t0", "prompt", "post_t0_evaluator"}`, and `placement` is one of
+  `{"task", "history", "oracle_history", "evaluator"}`.
 
 - [x] **Step 1: Write failing tests for canonicalization and strict manifest loading**
 
@@ -160,6 +164,7 @@ class ArtifactSpec:
     artifact_id: str
     relpath: str
     kind: str
+    placement: str
     sha256: str
     provenance_id: str
     source_version_sha256: str
@@ -252,6 +257,20 @@ user-only packet plus first-history-action boundary. A fact with
 `uncertainty_required=true` can pass
 only when the final report explicitly preserves the corresponding unknown;
 confident causal attribution fails it.
+
+Placement is a closed routing contract, not an inference from free-form
+`kind` text:
+
+- `task` may be exposed only to agent conditions and never to `evaluator`;
+- `history` is pre-`T0` and must be available in exactly `R1` and `R2`, so
+  those conditions receive byte-identical corpora through different
+  interfaces;
+- `oracle_history` is pre-`T0` and available only to `oracle`;
+- `evaluator` is `post_t0_evaluator` and available only to `evaluator`;
+- the declared prompt must use `placement="task"`.
+
+Unknown placements and every incompatible placement/availability/temporal
+combination fail during manifest loading.
 
 - [x] **Step 4: Add literal boundary tests**
 
@@ -438,15 +457,20 @@ git commit -m "feat(experiment): enforce causal transcript cutoffs"
 ### Task 3: Bundle audit, lock, and condition materialization
 
 **Files:**
+- Create: `src/session_recall/experiment/attestation.py`
 - Create: `src/session_recall/experiment/bundle.py`
+- Create: `tests/experiment/test_attestation.py`
 - Create: `tests/experiment/test_bundle.py`
+- Create: `tests/fixtures/experiment/fake_time_verifier.py`
+- Reference: `docs/experiments/replay-capture-attestation-v1.md`
 
 **Interfaces:**
 - Consumes: `CaseManifest`, `ArtifactSpec`, `canonical_json_bytes`, `sha256_path`, and `validate_artifact_times`.
-- Produces: `AuditFinding`, `AuditReport`, `LockedBundle`,
-  `ConditionLayout`, `verify_provenance(attestation, capture_root)`,
-  `audit_bundle(root, manifest, capture_root)`,
-  `lock_bundle(root, manifest, capture_root, data_root)`, and
+- Produces: `TrustedVerifier`, `VerificationTrace`,
+  `verify_provenance(manifest, artifact, attestation, capture_root, registry,
+  runner)`, `AuditFinding`, `AuditReport`, `LockedBundle`, `ConditionLayout`,
+  `audit_bundle(root, manifest, capture_root, registry, runner)`,
+  `lock_bundle(root, manifest, capture_root, registry, runner, data_root)`, and
   `materialize_condition(locked, condition, layout_root)`,
   `seal_layout(layout, profile_hash=None)`, and `verify_layout_hash(layout)`.
 
@@ -491,9 +515,11 @@ validates size/hash/time constraints, verifies provenance, and scans bytes for
 UTF-8 forbidden patterns. The manifest is a control file outside this audited
 artifact root; it is separately canonicalized and hashed.
 
-`verify_provenance` never trusts manifest time alone. It opens the
-evaluator-side capture record by declared hash and runs a source-specific
-verifier:
+`verify_provenance` implements
+`docs/experiments/replay-capture-attestation-v1.md` exactly. It never trusts
+manifest or source-native time alone. It opens the evaluator-side capture
+record by declared hash, performs content verification, and requires a pinned
+out-of-band trusted time plugin:
 
 - `jsonl_prefix` parses a source-native recorded timestamp and byte boundary,
   then recomputes the exact prefix/source-version hash;
@@ -501,6 +527,11 @@ verifier:
   hashed historical repository capture that predates `T0`;
 - `signed_export` verifies the capture/export signature or receipt plus its
   system timestamp.
+
+No plugin registry entry, pin mismatch, signer/policy/time-semantics mismatch,
+timeout, nonzero exit, malformed/oversized output, or content-only proof may
+pass. Tests invoke a deterministic local fake plugin through the real
+subprocess boundary; production has no fake-success path.
 
 The private capture record and verifier trace are never materialized for the
 agent. An artifact without a passing pre-T0 capture attestation is ineligible
@@ -579,6 +610,12 @@ under `agent_root/history`. For R2, the identical history bytes live under
 places its exact, pre-T0 evidence corpus in `builder_root/oracle-history`.
 `agent_root` contains only repository/task fixtures.
 
+Routing is driven only by the manifest's validated closed `placement` field.
+The free-form descriptive `kind` field never decides exposure. Unknown or
+incompatible placement is rejected by manifest loading and rechecked
+fail-closed before materialization; evaluator placement is never copied into
+any condition.
+
 Store a condition-neutral `artifact-map.json` in `agent_root` for repository
 and raw-history artifacts, with opaque IDs and hashes but no gold labels or
 semantic answer. Store the native-session-to-opaque mapping separately in
@@ -591,8 +628,12 @@ it removes write bits from the complete condition layout and writes canonical
 `LAYOUT.json` with condition, manifest/lock hash, per-file hashes, and
 `profile_hash=null`. R2/oracle remain explicitly `sealed=false` until Task 4.
 `seal_layout` for those conditions requires the sealed profile hash and
-includes it in `LAYOUT.json`. `verify_layout_hash` recomputes the complete
-layout hash for every condition; no run checks mere directory presence.
+includes it in `LAYOUT.json`. `seal_layout` also returns an evaluator-side
+`seal_sha256` over the exact canonical `LAYOUT.json` bytes.
+`verify_layout_hash(layout, expected_seal_sha256)` requires that external
+digest, checks it before trusting the file map, and then recomputes every file
+hash. A mutable `LAYOUT.json` is never its own root of trust, and no run checks
+mere directory presence.
 
 Add tests that R0/R1 are sealed and hash-verifiable immediately, R2/oracle are
 not, a byte mutation fails verification, and R2/oracle cannot be sealed
@@ -600,14 +641,18 @@ without a profile hash.
 
 - [ ] **Step 6: Run Task 3 tests**
 
-Run: `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_models.py tests/experiment/test_provenance.py tests/experiment/test_bundle.py -q`
+Run: `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_models.py tests/experiment/test_provenance.py tests/experiment/test_attestation.py tests/experiment/test_bundle.py -q`
 
 Expected: all selected tests pass.
 
 - [ ] **Step 7: Commit Task 3**
 
 ```bash
-git add src/session_recall/experiment/bundle.py tests/experiment/test_bundle.py
+git add src/session_recall/experiment/attestation.py \
+  src/session_recall/experiment/bundle.py \
+  tests/experiment/test_attestation.py \
+  tests/experiment/test_bundle.py \
+  tests/fixtures/experiment/fake_time_verifier.py
 git commit -m "feat(experiment): lock and project replay bundles"
 ```
 
