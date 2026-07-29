@@ -181,9 +181,8 @@ def test_normalized_wrapper_rejects_unknown_native_mapping_and_degraded_embedder
             def embed_query(self, query):
                 raise RuntimeError("backend is unavailable")
         broken = Broken()
-        degraded = NormalizedRecallTools(frozen, store, VirtualClock(T0), broken)
-        with pytest.raises(ManifestError, match="degraded"):
-            degraded.search("prior context")
+        with pytest.raises(ManifestError, match="preflight"):
+            NormalizedRecallTools(frozen, store, VirtualClock(T0), broken)
     finally:
         store.close()
 
@@ -293,7 +292,7 @@ def test_fixed_additive_delay_and_trace_separates_compute_from_delay(tmp_path):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
                     assert (await client.call_tool("search", {"query": "prior context"})).isError is False
-                    assert (await client.call_tool("search", {"query": ""})).isError is False
+                    assert (await client.call_tool("search", {"query": ""})).isError is True
         asyncio.run(calls())
     rows = [json.loads(line) for line in trace_path.read_text().splitlines() if '"tool":"search"' in line]
     assert len(rows) == 2 and {row["ok"] for row in rows} == {True, False}
@@ -399,3 +398,31 @@ def test_startup_bind_failure_closes_the_core_and_fifo_config_is_rejected(tmp_pa
         fifo = destination / "replay.toml"; os.mkfifo(fifo)
         with pytest.raises(ManifestError):
             write_mcp_config(handle, fifo)
+
+
+def test_malformed_mcp_arguments_are_guarded_delayed_traced_and_never_echoed(tmp_path):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+    import asyncio
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    trace = tmp_path / "evaluator" / "trace.jsonl"
+    sink = ReplayTraceSink(trace, forbidden_roots=(layout.root,))
+    with start_replay_service(layout, None, VirtualClock(T0), None, None, ReplayToolRegistry().lock(), sink) as service:
+        async def call():
+            async with streamablehttp_client(service.url, timeout=5) as (read, write, _):
+                async with ClientSession(read, write) as client:
+                    await client.initialize()
+                    result = await client.call_tool("list_files", {"area": 1, "leak": "/private/secret"})
+                    assert result.isError is True
+                    assert "/private/secret" not in result.content[0].text
+                    assert "input_value" not in result.content[0].text
+        asyncio.run(call())
+    assert "/private/secret" not in trace.read_text()

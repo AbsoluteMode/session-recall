@@ -29,6 +29,9 @@ from typing import Any, Callable
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.utilities.func_metadata import ArgModelBase
+from mcp.types import CallToolResult, TextContent
+from pydantic import ConfigDict
 import uvicorn
 
 from session_recall.models import Anchor, Turn
@@ -42,6 +45,7 @@ from .recall_profile import (
     ExperimentQueryStore,
     FrozenRecallProfile,
     RerankerFingerprint,
+    _require_preflight,
     open_query_only_profile,
     verify_profile_hash,
 )
@@ -58,6 +62,20 @@ _MAX_QUERY = 4096
 _MAX_LIMIT = 100
 _HANDLE_CAPS: dict[str, tuple["ReplayServiceHandle", "_ServiceState"]] = {}
 _SINK_CAPS: dict[str, tuple["ReplayTraceSink", int, int]] = {}
+
+
+class _PermissiveMcpArguments(ArgModelBase):
+    """Do not let Pydantic render untrusted arguments in MCP errors.
+
+    Exact validation is performed inside ``guarded`` after the SDK hands the
+    complete mapping to the tool.  In particular, extra/missing/type-invalid
+    arguments take the same traced/delayed error path as a backend failure.
+    """
+    model_config = ConfigDict(extra="allow")
+
+    def model_dump_one_level(self) -> dict[str, Any]:
+        return dict(self.__pydantic_extra__ or {})
+
 
 
 def _package_version(name: str) -> str:
@@ -99,10 +117,9 @@ def _safe_text(value: object, label: str, maximum: int = _MAX_QUERY) -> str:
 def _safe_public_text(value: object, label: str, *, maximum: int = _MAX_TEXT) -> str:
     if type(value) is not str or "\0" in value:
         raise ManifestError(f"invalid {label}")
-    value = value[:maximum]
     if _UUID.search(value) or _PATH.search(value) or _PRIVATE.search(value):
         raise ManifestError("normalized replay result leaks private data")
-    return value
+    return value[:maximum]
 
 
 def _validate_public(value: object) -> None:
@@ -346,6 +363,7 @@ class NormalizedRecallTools:
         fingerprint = getattr(query_embedder, "fingerprint", None)
         if type(fingerprint) is not EmbeddingFingerprint or fingerprint != profile.embedding_fingerprint:
             raise ManifestError("R2 query embedder fingerprint mismatch")
+        _require_preflight(query_embedder, profile.settings)
         if profile.reranker_fingerprint.backend_kind == "none":
             if query_reranker is not None:
                 raise ManifestError("R2 none reranker must not receive a backend")
@@ -630,40 +648,73 @@ def _create_app(core: LiteralReplay, tools: object | None, sink: ReplayTraceSink
     def guarded(name: str, fn: Callable[..., object], *args: object, **kwargs: object) -> object:
         start = time.monotonic_ns(); native: dict[str, object] = {}; ok = False
         try:
-            result = fn(*args, **kwargs); _validate_public(result); ok = True; return result
+            result = fn(*args, **kwargs); _validate_public(result); ok = True
+            public = {"result": result}
+            return CallToolResult(content=[TextContent(type="text", text=_canonical(public, "MCP result").decode("utf-8"))],
+                                  structuredContent=public, isError=False)
         except Exception as exc:
-            native = {"error_class": type(exc).__name__}; return {"ok": False, "error": "invalid replay call"}
+            native = {"error_class": type(exc).__name__}; public = {"error": "invalid replay call"}
+            return CallToolResult(content=[TextContent(type="text", text=_canonical(public, "MCP error").decode("utf-8"))],
+                                  structuredContent=public, isError=True)
         finally:
             end_compute = time.monotonic_ns(); total = _sleep_additive(start, delay_ms); end = time.monotonic_ns()
             try:
-                public_bytes = len(_canonical(locals().get("result", {"ok": False, "error": "invalid replay call"}), "trace public result"))
+                public_bytes = len(_canonical(locals().get("result", {"error": "invalid replay call"}), "trace public result"))
                 items = len(result) if type(locals().get("result")) is list else 1
             except Exception:
                 public_bytes, items = 0, 0
             sink.append({"start_ns": start, "end_ns": end, "compute_ns": end_compute-start,
                          "delay_ns": max(0, total-(end_compute-start)), "tool": name, "ok": ok,
                          "public_bytes": public_bytes, "items": items, "native": native})
+    def exact(arguments: dict[str, object], allowed: set[str], required: set[str]) -> dict[str, object]:
+        if type(arguments) is not dict or set(arguments) - allowed or required - set(arguments):
+            raise ManifestError("invalid replay tool arguments")
+        return arguments
+    def configure(name: str, schema: dict[str, object]) -> None:
+        registered = app._tool_manager._tools[name]
+        registered.fn_metadata.arg_model = _PermissiveMcpArguments
+        # ``Tool.output_schema`` is a cached display property.  Keep FastMCP's
+        # unstructured result conversion (so it cannot emit validation details),
+        # while publishing the exact public output envelope in list-tools.
+        registered.__dict__["output_schema"] = {"anyOf": [{"type": "object"}, {"type": "array"}]}
+        registered.parameters = schema
     @app.tool(name="list_files", description="List sealed replay files.")
-    def list_files(area: str, prefix: str = "", after: str | None = None, limit: int = 100) -> dict[str, object]: return guarded("list_files", lambda: core.list_files(area, prefix, after, limit).canonical())
+    def list_files(**arguments: Any) -> dict[str, object]: return guarded("list_files", lambda: core.list_files(**exact(arguments, {"area", "prefix", "after", "limit"}, {"area"})).canonical())
     @app.tool(name="read_file", description="Read a sealed replay file.")
-    def read_file(area: str, path: str, start_byte: int = 0, max_bytes: int = 32768) -> dict[str, object]: return guarded("read_file", lambda: core.read_file(area, path, start_byte, max_bytes).canonical())
+    def read_file(**arguments: Any) -> dict[str, object]: return guarded("read_file", lambda: core.read_file(**exact(arguments, {"area", "path", "start_byte", "max_bytes"}, {"area", "path"})).canonical())
     @app.tool(name="literal_search", description="Literal search over an allowed replay area.")
-    def literal_search(area: str, query: str, path_prefix: str = "", after: str | None = None, limit: int = 50) -> dict[str, object]: return guarded("literal_search", lambda: core.search_text(area, query, path_prefix, after, limit).canonical())
+    def literal_search(**arguments: Any) -> dict[str, object]: return guarded("literal_search", lambda: core.search_text(**exact(arguments, {"area", "query", "path_prefix", "after", "limit"}, {"area", "query"})).canonical())
     @app.tool(name="current_time", description="Read the sealed replay time.")
-    def current_time() -> dict[str, object]: return guarded("current_time", lambda: core.current_time().canonical())
+    def current_time(**arguments: Any) -> dict[str, object]: return guarded("current_time", lambda: (exact(arguments, set(), set()), core.current_time().canonical())[1])
     @app.tool(name="replay_invoke", description="Run one sealed declarative replay fixture.")
-    def replay_invoke(name: str, input: dict[str, object]) -> dict[str, object]: return guarded("replay_invoke", lambda: core.invoke(name, input).canonical())
+    def replay_invoke(**arguments: Any) -> dict[str, object]: return guarded("replay_invoke", lambda: core.invoke(**exact(arguments, {"name", "input"}, {"name", "input"})).canonical())
     if tools is not None:
         @app.tool(name="search", description="Search sealed pre-prompt session evidence.")
-        def search(query: str, limit: int = 10) -> object: return guarded("search", tools.search, query, limit)
+        def search(**arguments: Any) -> object: return guarded("search", lambda: tools.search(**exact(arguments, {"query", "limit"}, {"query"})))
         @app.tool(name="expand", description="Expand an opaque evidence cursor.")
-        def expand(cursor: str, before: int = 2, after: int = 2) -> object: return guarded("expand", tools.expand, cursor, before, after)
+        def expand(**arguments: Any) -> object: return guarded("expand", lambda: tools.expand(**exact(arguments, {"cursor", "before", "after"}, {"cursor"})))
         @app.tool(name="step", description="Step from an opaque evidence cursor.")
-        def step(cursor: str, direction: str, count: int = 1) -> object: return guarded("step", tools.step, cursor, direction, count)
+        def step(**arguments: Any) -> object: return guarded("step", lambda: tools.step(**exact(arguments, {"cursor", "direction", "count"}, {"cursor", "direction"})))
         @app.tool(name="grep", description="Literal grep over sealed session evidence.")
-        def grep(query: str, limit: int = 10) -> object: return guarded("grep", tools.grep, query, limit)
+        def grep(**arguments: Any) -> object: return guarded("grep", lambda: tools.grep(**exact(arguments, {"query", "limit"}, {"query"})))
         @app.tool(name="recent_sessions", description="List opaque recent session references.")
-        def recent_sessions(limit: int = 10) -> object: return guarded("recent_sessions", tools.recent_sessions, limit)
+        def recent_sessions(**arguments: Any) -> object: return guarded("recent_sessions", lambda: tools.recent_sessions(**exact(arguments, {"limit"}, set())))
+    # Override FastMCP's broad ``**kwargs`` schema only after replacing its
+    # argument model.  The SDK therefore advertises exact contracts but never
+    # gets to format raw invalid input before ``guarded`` sees it.
+    configure("list_files", {"type":"object","properties":{"area":{"type":"string"},"prefix":{"type":"string"},"after":{"type":["string","null"]},"limit":{"type":"integer"}},"required":["area"],"additionalProperties":False})
+    configure("read_file", {"type":"object","properties":{"area":{"type":"string"},"path":{"type":"string"},"start_byte":{"type":"integer"},"max_bytes":{"type":"integer"}},"required":["area","path"],"additionalProperties":False})
+    configure("literal_search", {"type":"object","properties":{"area":{"type":"string"},"query":{"type":"string"},"path_prefix":{"type":"string"},"after":{"type":["string","null"]},"limit":{"type":"integer"}},"required":["area","query"],"additionalProperties":False})
+    configure("current_time", {"type":"object","properties":{},"additionalProperties":False})
+    configure("replay_invoke", {"type":"object","properties":{"name":{"type":"string"},"input":{"type":"object"}},"required":["name","input"],"additionalProperties":False})
+    if tools is not None:
+        for name, schema in {
+            "search":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"],"additionalProperties":False},
+            "expand":{"type":"object","properties":{"cursor":{"type":"string"},"before":{"type":"integer"},"after":{"type":"integer"}},"required":["cursor"],"additionalProperties":False},
+            "step":{"type":"object","properties":{"cursor":{"type":"string"},"direction":{"enum":["next","prev"]},"count":{"type":"integer"}},"required":["cursor","direction"],"additionalProperties":False},
+            "grep":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"],"additionalProperties":False},
+            "recent_sessions":{"type":"object","properties":{"limit":{"type":"integer"}},"additionalProperties":False},
+        }.items(): configure(name, schema)
     catalog = _run_async(app.list_tools())
     return app, _catalog_hash(catalog)
 
@@ -699,6 +750,9 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
             make_tools = lambda: (None, None)
         elif layout.condition == "R2":
             if type(profile_or_none) is not FrozenRecallProfile or profile_or_none.layout is not layout: raise ManifestError("R2 profile does not match layout")
+            if type(getattr(query_embedder_or_none, "fingerprint", None)) is not EmbeddingFingerprint:
+                raise ManifestError("R2 query embedder is malformed")
+            _require_preflight(query_embedder_or_none, profile_or_none.settings)
             def make_tools() -> tuple[object, ExperimentQueryStore]:
                 opened = open_query_only_profile(profile_or_none, query_embedder_or_none)
                 return NormalizedRecallTools(profile_or_none, opened, clock, query_embedder_or_none, query_reranker_or_none), opened
