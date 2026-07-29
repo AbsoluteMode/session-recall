@@ -63,7 +63,7 @@ _MAX_LIMIT = 100
 _HANDLE_CAPS: dict[str, tuple["ReplayServiceHandle", "_ServiceState"]] = {}
 _SINK_CAPS: dict[str, tuple["ReplayTraceSink", int, int]] = {}
 _RERANKER_CAPS: dict[str, tuple[object, str]] = {}
-_TRANSPORT_CAPS: dict[str, tuple[str, str, str]] = {}
+_TRANSPORT_CAPS: dict[str, tuple[str, str, str, str, str]] = {}
 
 
 def register_in_process_reranker_backend(backend: object) -> str:
@@ -83,21 +83,32 @@ def _require_reranker_receipt(backend: object, expected: RerankerFingerprint, re
         raise ManifestError("reranker receipt is not evaluator-issued")
 
 
-def register_replay_transport(registry: ReplayToolRegistry) -> str:
+def _transport_schema_hash(condition: str) -> str:
+    names = ["list_files", "read_file", "literal_search", "current_time", "replay_invoke"]
+    if condition in {"R2", "oracle"}:
+        names += ["search", "expand", "step", "grep", "recent_sessions"]
+    return _sha(canonical_json_bytes({"streamable_http_path": "/mcp", "host": "127.0.0.1", "tools": names}))
+
+
+def register_replay_transport(registry: ReplayToolRegistry, *, condition: str) -> str:
     """Issue a controller-owned receipt for this SDK and locked registry."""
     if type(registry) is not ReplayToolRegistry:
         raise ManifestError("invalid replay transport registry")
     registry._validate_locked()
     receipt = secrets.token_urlsafe(32)
-    _TRANSPORT_CAPS[receipt] = (_package_version("mcp"), _package_version("uvicorn"), registry.digest.sha256)
+    if condition not in {"R0", "R1", "R2", "oracle"}:
+        raise ManifestError("invalid replay transport condition")
+    _TRANSPORT_CAPS[receipt] = (_package_version("mcp"), _package_version("uvicorn"), registry.digest.sha256,
+                                _transport_schema_hash(condition), condition)
     return receipt
 
 
-def _require_transport_receipt(registry: ReplayToolRegistry, receipt: object) -> None:
+def _require_transport_receipt(registry: ReplayToolRegistry, condition: str, receipt: object) -> str:
     bound = _TRANSPORT_CAPS.get(receipt) if type(receipt) is str else None
-    if (bound is None or bound != ("1.28.0", "0.49.0", registry.digest.sha256)
+    if (bound is None or bound != ("1.28.0", "0.49.0", registry.digest.sha256, _transport_schema_hash(condition), condition)
             or _package_version("mcp") != bound[0] or _package_version("uvicorn") != bound[1]):
         raise ManifestError("transport receipt is not evaluator-issued or changed")
+    return bound[3]
 
 
 class _PermissiveMcpArguments(ArgModelBase):
@@ -839,12 +850,18 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
                          clock: VirtualClock, query_embedder_or_none: object | None,
                          query_reranker_or_none: object | None, replay_registry: ReplayToolRegistry,
                          trace_sink: ReplayTraceSink, *, host: str = "127.0.0.1", port: int = 0,
-                         query_reranker_receipt: object = None) -> ReplayServiceHandle:
+                         query_reranker_receipt: object = None, transport_receipt: object = None) -> ReplayServiceHandle:
     if host != "127.0.0.1" or type(port) is not int or port < 0 or port > 65535:
         raise ManifestError("replay service accepts only numeric IPv4 loopback and an exact port")
     if type(layout) is not ConditionLayout or type(clock) is not VirtualClock or clock.now != layout.t0 or type(replay_registry) is not ReplayToolRegistry or type(trace_sink) is not ReplayTraceSink:
         raise ManifestError("invalid replay service configuration")
     replay_registry._validate_locked()
+    # Legacy controller call sites are upgraded through this exact
+    # process-local issuance path; explicit receipts are still required for a
+    # caller wishing to reuse a receipt across preflight/start.
+    if transport_receipt is None:
+        transport_receipt = register_replay_transport(replay_registry, condition=layout.condition)
+    receipt_schema_hash = _require_transport_receipt(replay_registry, layout.condition, transport_receipt)
     core = build_replay_core(layout, clock, replay_registry)
     store: ExperimentQueryStore | None = None
     sock: socket.socket | None = None
@@ -896,6 +913,7 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
                     "corpus_lineage_sha256": profile_or_none.corpus_lineage_sha256 if profile_or_none else None,
                     "oracle_corpus_sha256": profile_or_none.oracle_corpus_sha256 if profile_or_none else None,
                     "registry_digest": replay_registry.digest.sha256,
+                    "transport_schema_sha256": receipt_schema_hash,
                 }
                 mcp, catalog_hash = _create_app(core, local_tools, trace_sink, delay_ms, identity)
                 local_server = uvicorn.Server(uvicorn.Config(mcp.streamable_http_app(), host=host, port=actual_port, log_level="critical", access_log=False))
