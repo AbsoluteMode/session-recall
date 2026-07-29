@@ -23,6 +23,13 @@ def _trace_records(path):
     return out
 
 
+def _transport_receipt(registry, layout):
+    """Issue the evaluator's transport capability for this exact replay pair."""
+    from session_recall.experiment.replay_tools import register_replay_transport
+
+    return register_replay_transport(registry, condition=layout.condition)
+
+
 def test_replay_tool_module_exposes_closed_service_contract():
     from session_recall.experiment.replay_tools import (
         NormalizedRecallTools,
@@ -65,8 +72,10 @@ def test_r1_service_uses_the_prebound_socket_and_real_mcp_readiness(tmp_path):
     locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
     layout = materialize_condition(locked, "R1", tmp_path / "layout")
     sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
     handle = start_replay_service(layout, None, VirtualClock(T0), None, None,
-                                  ReplayToolRegistry().lock(), sink)
+                                  registry, sink,
+                                  transport_receipt=_transport_receipt(registry, layout))
     try:
         async def smoke():
             async with streamablehttp_client(handle.url, timeout=5) as (read, write, _):
@@ -96,8 +105,10 @@ def test_mcp_config_is_minimal_fresh_and_mode_0600(tmp_path):
     locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
     layout = materialize_condition(locked, "R0", tmp_path / "layout")
     sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
     with start_replay_service(layout, None, VirtualClock(T0), None, None,
-                              ReplayToolRegistry().lock(), sink) as handle:
+                              registry, sink,
+                              transport_receipt=_transport_receipt(registry, layout)) as handle:
         target = tmp_path / "config" / "replay.toml"
         target.parent.mkdir()
         write_mcp_config(handle, target)
@@ -145,9 +156,48 @@ def test_service_rejects_every_non_loopback_or_non_exact_port(tmp_path, host, po
     locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
     layout = materialize_condition(locked, "R0", tmp_path / "layout")
     sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
     with pytest.raises(ManifestError):
         start_replay_service(layout, None, VirtualClock(T0), None, None,
-                             ReplayToolRegistry().lock(), sink, host=host, port=port)
+                             registry, sink, host=host, port=port,
+                             transport_receipt=_transport_receipt(registry, layout))
+    sink.close()
+
+
+def test_transport_receipts_are_identity_bound_and_rejected_before_socket_creation(tmp_path, monkeypatch):
+    """A stale, copied, forged, or cross-contract receipt cannot reach bind()."""
+    import copy
+    import session_recall.experiment.replay_tools as replay_tools
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
+    valid = _transport_receipt(registry, layout)
+    other_registry = ReplayToolRegistry().lock()
+    cross_registry = _transport_receipt(other_registry, layout)
+    cross_schema = replay_tools.register_replay_transport(registry, condition="R1")
+    bad_version = _transport_receipt(registry, layout)
+    bound = replay_tools._TRANSPORT_CAPS[bad_version]
+    replay_tools._TRANSPORT_CAPS[bad_version] = (bound[0], "0.0.0", *bound[2:])
+    bad_schema = _transport_receipt(registry, layout)
+    bound = replay_tools._TRANSPORT_CAPS[bad_schema]
+    replay_tools._TRANSPORT_CAPS[bad_schema] = (*bound[:4], "0" * 64, bound[5])
+
+    def unexpected_socket(*args, **kwargs):
+        pytest.fail("invalid transport receipt reached socket creation")
+
+    monkeypatch.setattr(replay_tools.socket, "socket", unexpected_socket)
+    for receipt in (None, object(), copy.copy(valid), cross_registry, cross_schema, bad_version, bad_schema):
+        with pytest.raises(ManifestError, match="transport receipt"):
+            start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
+                                 transport_receipt=receipt)
     sink.close()
 
 
@@ -162,12 +212,14 @@ def test_condition_backend_combinations_are_closed_before_bind(tmp_path):
     locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
     layout = materialize_condition(locked, "R1", tmp_path / "layout")
     sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
+    receipt = _transport_receipt(registry, layout)
     with pytest.raises(ManifestError):
         start_replay_service(layout, object(), VirtualClock(T0), None, None,
-                             ReplayToolRegistry().lock(), sink)
+                             registry, sink, transport_receipt=receipt)
     with pytest.raises(ManifestError):
         start_replay_service(layout, None, VirtualClock(T0), object(), None,
-                             ReplayToolRegistry().lock(), sink)
+                             registry, sink, transport_receipt=receipt)
     sink.close()
 
 
@@ -223,8 +275,10 @@ def test_config_rejects_symlink_and_forged_handle(tmp_path):
     locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
     layout = materialize_condition(locked, "R0", tmp_path / "layout")
     sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
     with start_replay_service(layout, None, VirtualClock(T0), None, None,
-                              ReplayToolRegistry().lock(), sink) as handle:
+                              registry, sink,
+                              transport_receipt=_transport_receipt(registry, layout)) as handle:
         config = tmp_path / "config"; config.mkdir()
         link = config / "link.toml"; link.symlink_to(tmp_path / "outside.toml")
         with pytest.raises(ManifestError):
@@ -259,10 +313,14 @@ def test_r2_and_oracle_publish_byte_identical_mcp_catalogs(tmp_path):
     clock = VirtualClock(T0)
     r2_sink = ReplayTraceSink(tmp_path / "evaluator-r2" / "trace.jsonl", forbidden_roots=(r2_layout.root,))
     oracle_sink = ReplayTraceSink(tmp_path / "evaluator-oracle" / "trace.jsonl", forbidden_roots=(oracle_layout.root,))
+    r2_registry = ReplayToolRegistry().lock()
+    oracle_registry = ReplayToolRegistry().lock()
     with start_replay_service(r2_layout, r2_profile, clock, embedder, None,
-                              ReplayToolRegistry().lock(), r2_sink) as r2_service:
+                              r2_registry, r2_sink,
+                              transport_receipt=_transport_receipt(r2_registry, r2_layout)) as r2_service:
         with start_replay_service(oracle_layout, oracle_profile, clock, None, None,
-                                  ReplayToolRegistry().lock(), oracle_sink) as oracle_service:
+                                  oracle_registry, oracle_sink,
+                                  transport_receipt=_transport_receipt(oracle_registry, oracle_layout)) as oracle_service:
             assert r2_service.tool_schema_sha256 == oracle_service.tool_schema_sha256
             from mcp import ClientSession
             from mcp.client.streamable_http import streamablehttp_client
@@ -295,8 +353,10 @@ def test_fixed_additive_delay_and_trace_separates_compute_from_delay(tmp_path):
         layout, _settings(embedder, service_delay_ms=15), embedder, _Reranker(), lineage))
     trace_path = tmp_path / "evaluator" / "trace.jsonl"
     sink = ReplayTraceSink(trace_path, forbidden_roots=(sealed.root,))
+    registry = ReplayToolRegistry().lock()
     with start_replay_service(sealed, profile, VirtualClock(T0), embedder, None,
-                              ReplayToolRegistry().lock(), sink) as service:
+                              registry, sink,
+                              transport_receipt=_transport_receipt(registry, sealed)) as service:
         async def calls():
             async with streamablehttp_client(service.url, timeout=5) as (read, write, _):
                 async with ClientSession(read, write) as client:
@@ -321,7 +381,9 @@ def test_stop_is_idempotent_and_the_exact_port_is_immediately_reusable(tmp_path)
     locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
     layout = materialize_condition(locked, "R0", tmp_path / "layout")
     sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
-    handle = start_replay_service(layout, None, VirtualClock(T0), None, None, ReplayToolRegistry().lock(), sink)
+    registry = ReplayToolRegistry().lock()
+    handle = start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
+                                  transport_receipt=_transport_receipt(registry, layout))
     port = handle.port
     handle.stop(); handle.stop()
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -348,7 +410,9 @@ def test_trace_append_failure_invalidates_a_tool_call(tmp_path):
     # Closing the evaluator descriptor before the model call simulates a trace
     # write failure; it must not produce a usable successful result.
     sink.close()
-    handle = start_replay_service(layout, None, VirtualClock(T0), None, None, ReplayToolRegistry().lock(), sink)
+    registry = ReplayToolRegistry().lock()
+    handle = start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
+                                  transport_receipt=_transport_receipt(registry, layout))
     try:
         async def call():
             async with streamablehttp_client(handle.url, timeout=5) as (read, write, _):
@@ -396,14 +460,18 @@ def test_startup_bind_failure_closes_the_core_and_fifo_config_is_rejected(tmp_pa
     held = socket.socket(socket.AF_INET, socket.SOCK_STREAM); held.bind(("127.0.0.1", 0)); held.listen(1)
     sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
     try:
+        registry = ReplayToolRegistry().lock()
         with pytest.raises(ManifestError):
             start_replay_service(layout, None, VirtualClock(T0), None, None,
-                                 ReplayToolRegistry().lock(), sink, port=held.getsockname()[1])
+                                 registry, sink, port=held.getsockname()[1],
+                                 transport_receipt=_transport_receipt(registry, layout))
     finally:
         held.close(); sink.close()
     sink2 = ReplayTraceSink(tmp_path / "evaluator-2" / "trace.jsonl", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
     with start_replay_service(layout, None, VirtualClock(T0), None, None,
-                              ReplayToolRegistry().lock(), sink2) as handle:
+                              registry, sink2,
+                              transport_receipt=_transport_receipt(registry, layout)) as handle:
         destination = tmp_path / "config"; destination.mkdir()
         fifo = destination / "replay.toml"; os.mkfifo(fifo)
         with pytest.raises(ManifestError):
@@ -425,7 +493,9 @@ def test_malformed_mcp_arguments_are_guarded_delayed_traced_and_never_echoed(tmp
     layout = materialize_condition(locked, "R0", tmp_path / "layout")
     trace = tmp_path / "evaluator" / "trace.jsonl"
     sink = ReplayTraceSink(trace, forbidden_roots=(layout.root,))
-    with start_replay_service(layout, None, VirtualClock(T0), None, None, ReplayToolRegistry().lock(), sink) as service:
+    registry = ReplayToolRegistry().lock()
+    with start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
+                              transport_receipt=_transport_receipt(registry, layout)) as service:
         async def call():
             async with streamablehttp_client(service.url, timeout=5) as (read, write, _):
                 async with ClientSession(read, write) as client:

@@ -63,7 +63,24 @@ _MAX_LIMIT = 100
 _HANDLE_CAPS: dict[str, tuple["ReplayServiceHandle", "_ServiceState"]] = {}
 _SINK_CAPS: dict[str, tuple["ReplayTraceSink", int, int]] = {}
 _RERANKER_CAPS: dict[str, tuple[object, str]] = {}
-_TRANSPORT_CAPS: dict[str, tuple[str, str, str, str, str]] = {}
+
+
+class _TransportReceipt:
+    """An evaluator capability whose identity, not printable value, is trusted."""
+
+    __slots__ = ("_nonce",)
+
+    def __init__(self, nonce: str) -> None:
+        self._nonce = nonce
+
+    def __copy__(self) -> "_TransportReceipt":
+        return type(self)(self._nonce)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> "_TransportReceipt":
+        return type(self)(self._nonce)
+
+
+_TRANSPORT_CAPS: dict[_TransportReceipt, tuple[ReplayToolRegistry, str, str, str, str, str]] = {}
 
 
 def register_in_process_reranker_backend(backend: object) -> str:
@@ -90,25 +107,26 @@ def _transport_schema_hash(condition: str) -> str:
     return _sha(canonical_json_bytes({"streamable_http_path": "/mcp", "host": "127.0.0.1", "tools": names}))
 
 
-def register_replay_transport(registry: ReplayToolRegistry, *, condition: str) -> str:
+def register_replay_transport(registry: ReplayToolRegistry, *, condition: str) -> object:
     """Issue a controller-owned receipt for this SDK and locked registry."""
     if type(registry) is not ReplayToolRegistry:
         raise ManifestError("invalid replay transport registry")
     registry._validate_locked()
-    receipt = secrets.token_urlsafe(32)
     if condition not in {"R0", "R1", "R2", "oracle"}:
         raise ManifestError("invalid replay transport condition")
-    _TRANSPORT_CAPS[receipt] = (_package_version("mcp"), _package_version("uvicorn"), registry.digest.sha256,
-                                _transport_schema_hash(condition), condition)
+    receipt = _TransportReceipt(secrets.token_urlsafe(32))
+    _TRANSPORT_CAPS[receipt] = (registry, _package_version("mcp"), _package_version("uvicorn"),
+                                registry.digest.sha256, _transport_schema_hash(condition), condition)
     return receipt
 
 
 def _require_transport_receipt(registry: ReplayToolRegistry, condition: str, receipt: object) -> str:
-    bound = _TRANSPORT_CAPS.get(receipt) if type(receipt) is str else None
-    if (bound is None or bound != ("1.28.0", "0.49.0", registry.digest.sha256, _transport_schema_hash(condition), condition)
-            or _package_version("mcp") != bound[0] or _package_version("uvicorn") != bound[1]):
+    bound = _TRANSPORT_CAPS.get(receipt) if type(receipt) is _TransportReceipt else None
+    if (bound is None or bound[0] is not registry
+            or bound[1:] != ("1.28.0", "0.49.0", registry.digest.sha256, _transport_schema_hash(condition), condition)
+            or _package_version("mcp") != bound[1] or _package_version("uvicorn") != bound[2]):
         raise ManifestError("transport receipt is not evaluator-issued or changed")
-    return bound[3]
+    return bound[4]
 
 
 class _PermissiveMcpArguments(ArgModelBase):
