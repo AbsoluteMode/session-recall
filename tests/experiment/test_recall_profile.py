@@ -147,6 +147,28 @@ def test_profile_and_layout_external_seals_detect_bytes_and_modes(tmp_path):
     assert not verify_layout_hash(layout)
 
 
+@pytest.mark.parametrize("target", ["db", "corpus", "membership", "profile"])
+def test_frozen_profile_rejects_each_control_member_mode_mutation(tmp_path, target):
+    r2, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    frozen, _ = seal_profile(build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage))
+    path = {"db": frozen.db_path, "membership": frozen.service_root / "MEMBERSHIP.json",
+            "profile": frozen.service_root / "PROFILE.json",
+            "corpus": next(frozen.service_root.glob("corpus/codex-sessions/*/session.jsonl"))}[target]
+    path.chmod(0o600)
+    assert not verify_profile_hash(frozen)
+
+
+def test_frozen_profile_rejects_profile_control_bytes(tmp_path):
+    r2, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    frozen, _ = seal_profile(build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage))
+    control = frozen.service_root / "PROFILE.json"
+    control.chmod(0o600)
+    control.write_bytes(control.read_bytes() + b" ")
+    assert not verify_profile_hash(frozen)
+
+
 def test_external_db_and_forged_profile_settings_cannot_be_verified_or_served(tmp_path):
     r2, lineage = _r2(tmp_path)
     embedder = _Embedder()
@@ -287,6 +309,28 @@ def test_seal_rejects_every_profile_member_mutation(tmp_path, mutation):
         finally:
             db.close()
     with pytest.raises((ManifestError, OSError, ValueError)):
+        seal_profile(built)
+
+
+@pytest.mark.parametrize("table", ["vec_chunks", "fts_chunks"])
+def test_seal_rejects_orphan_index_rows(tmp_path, table):
+    r2, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    built = build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage)
+    from session_recall.store import sqlite3
+    import sqlite_vec
+    db = sqlite3.connect(str(built.db_path))
+    try:
+        db.enable_load_extension(True); sqlite_vec.load(db); db.enable_load_extension(False)
+        if table == "vec_chunks":
+            db.execute("INSERT INTO vec_chunks(chunk_id, embedding) VALUES (?, ?)",
+                       (999, sqlite_vec.serialize_float32([0.0, 0.0])))
+        else:
+            db.execute("INSERT INTO fts_chunks(text, chunk_id) VALUES (?, ?)", ("orphan", 999))
+        db.commit()
+    finally:
+        db.close()
+    with pytest.raises(ManifestError):
         seal_profile(built)
 
 
