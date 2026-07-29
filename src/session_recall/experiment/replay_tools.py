@@ -851,7 +851,14 @@ def write_mcp_config(service: ReplayServiceHandle, destination: Path) -> None:
         try:
             fd = os.open(destination.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd_parent)
             try:
-                os.write(fd, data); os.fsync(fd)
+                os.fchmod(fd, 0o600)
+                offset = 0
+                while offset < len(data):
+                    written = os.write(fd, data[offset:])
+                    if type(written) is not int or written <= 0:
+                        raise OSError("partial config write")
+                    offset += written
+                os.fsync(fd)
                 if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600: raise ManifestError("MCP config mode is unsafe")
             finally: os.close(fd)
             os.fsync(fd_parent)
