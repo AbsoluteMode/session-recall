@@ -168,6 +168,15 @@ def _strict_json(path: Path, label: str) -> object:
         raise ManifestError(f"invalid {label}") from exc
 
 
+def _oracle_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    value: dict[str, object] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate oracle key")
+        value[key] = item
+    return value
+
+
 class ReplayTraceSink:
     """Evaluator-owned append-only canonical JSONL trace descriptor.
 
@@ -200,7 +209,7 @@ class ReplayTraceSink:
         try:
             parent_fd = os.open(parent_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_APPEND,
                              0o600, dir_fd=parent_fd)
             finally:
                 os.close(parent_fd)
@@ -236,9 +245,15 @@ class ReplayTraceSink:
             raise ManifestError("invalid replay trace timing")
         if type(event["tool"]) is not str or type(event["ok"]) is not bool or type(event["native"]) is not dict:
             raise ManifestError("invalid replay trace event")
-        data = _canonical(event, "replay trace") + b"\n"
+        payload = _canonical(event, "replay trace")
+        data = len(payload).to_bytes(8, "big") + payload
         try:
-            os.write(self._fd(), data)
+            offset = 0
+            while offset < len(data):
+                written = os.write(self._fd(), data[offset:])
+                if type(written) is not int or written <= 0:
+                    raise OSError("partial trace write")
+                offset += written
             os.fsync(self._fd())
         except OSError as exc:
             raise ManifestError("trace append failed") from exc
@@ -481,36 +496,41 @@ class OracleExactTools:
         except Exception as exc:
             raise ManifestError("oracle exact source map is unavailable") from exc
         records: list[dict[str, object]] = []
+        seen: set[tuple[str, str]] = set()
         for path, evidence, digest in rows:
             if type(path) is not str or type(evidence) is not str or type(digest) is not str or not _HASH.fullmatch(digest):
                 raise ManifestError("malformed oracle exact source")
-            source = "codex" if "/codex-" in path else "claude"
             try:
-                data = Path(path).read_text(encoding="utf-8")
+                data = Path(path).read_bytes()
             except OSError as exc:
                 raise ManifestError("oracle exact source changed") from exc
-            if _sha(data.encode("utf-8")) != digest:
+            if _sha(data) != digest or not data.endswith(b"\n"):
                 raise ManifestError("oracle exact source hash changed")
             for ordinal, line in enumerate(data.splitlines()):
                 if not line:
                     continue
                 try:
-                    value = json.loads(line)
-                except json.JSONDecodeError as exc:
+                    value = json.loads(line.decode("utf-8"), object_pairs_hook=lambda pairs: _oracle_object(pairs))
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                     raise ManifestError("oracle exact source is malformed") from exc
-                if type(value) is not dict:
-                    continue
-                text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                # The exact corpus is pre-T0 by profile construction.  The public
-                # cursor is opaque and HMAC-authenticated, never a native id.
-                cursor = self._cursor(evidence, ordinal)
-                occurred = int(self.clock.now.timestamp())
-                records.append({"evidence_id": evidence, "cursor": cursor, "source": source,
-                                "role": "assistant" if 'assistant' in text else "user", "snippet": _safe_public_text(text, "oracle snippet"),
-                                "occurred_at": _stamp(datetime.fromtimestamp(occurred, UTC)),
-                                "when_human": humanize_ts(occurred, occurred), "score": 1.0,
-                                "_raw": text})
-        return tuple(records)
+                required = {"schema_version", "evidence_id", "cursor", "session_ref", "source", "role", "content", "occurred_at", "turn_index"}
+                if type(value) is not dict or set(value) != required or value["schema_version"] != 1 or value["evidence_id"] != evidence:
+                    raise ManifestError("oracle exact record schema is invalid")
+                if (value["source"] not in {"claude", "codex"} or value["role"] not in {"user", "assistant", "tool"}
+                        or any(type(value[name]) is not str or not value[name] for name in ("cursor", "session_ref", "content", "occurred_at"))
+                        or type(value["turn_index"]) is not int or value["turn_index"] < 0):
+                    raise ManifestError("oracle exact record types are invalid")
+                try: occurred = datetime.fromisoformat(value["occurred_at"].replace("Z", "+00:00"))
+                except ValueError as exc: raise ManifestError("oracle exact time is invalid") from exc
+                if occurred.tzinfo is None or occurred.astimezone(UTC) >= self.clock.now or (value["evidence_id"], value["cursor"]) in seen:
+                    raise ManifestError("oracle exact record is post-T0 or ambiguous")
+                seen.add((value["evidence_id"], value["cursor"]))
+                records.append({"evidence_id": evidence, "cursor": value["cursor"], "session_ref": value["session_ref"],
+                                "source": value["source"], "role": value["role"], "snippet": _safe_public_text(value["content"], "oracle content"),
+                                "occurred_at": _stamp(occurred.astimezone(UTC)),
+                                "when_human": humanize_ts(int(occurred.timestamp()), int(self.clock.now.timestamp())), "score": 1.0,
+                                "_content": value["content"], "_ordinal": ordinal, "_turn_index": value["turn_index"]})
+        return tuple(sorted(records, key=lambda item: (item["occurred_at"], item["session_ref"], item["turn_index"] if "turn_index" in item else 0)))
 
     def _cursor(self, evidence: str, ordinal: int) -> str:
         payload = f"{evidence}:{ordinal}".encode("utf-8")
@@ -518,7 +538,7 @@ class OracleExactTools:
 
     @staticmethod
     def _public(record: dict[str, object]) -> dict[str, object]:
-        return {key: value for key, value in record.items() if key != "_raw"}
+        return {key: value for key, value in record.items() if not key.startswith("_") and key != "session_ref"}
 
     def _find(self, cursor: object) -> dict[str, object]:
         if type(cursor) is not str:
@@ -531,7 +551,7 @@ class OracleExactTools:
     def search(self, query: object, limit: object = 10) -> list[dict[str, object]]:
         query = _safe_text(query, "search query")
         limit = _exact_int(limit, "search limit", minimum=1, maximum=_MAX_LIMIT)
-        return [self._public(item) for item in self._records if query in item["_raw"]][:limit]
+        return [self._public(item) for item in self._records if query in item["_content"]][:limit]
 
     def grep(self, query: object, limit: object = 10) -> list[dict[str, object]]:
         return self.search(query, limit)
@@ -551,7 +571,7 @@ class OracleExactTools:
         limit = _exact_int(limit, "recent-session limit", minimum=1, maximum=_MAX_LIMIT)
         out: list[dict[str, object]] = []
         for item in self._records[:limit]:
-            out.append({"session_ref": "s_" + item["cursor"], "source": item["source"], "turns": 1,
+            out.append({"session_ref": item["session_ref"], "source": item["source"], "turns": 1,
                         "occurred_at": item["occurred_at"], "when_human": item["when_human"], "label": item["snippet"]})
         return out
 
@@ -645,14 +665,19 @@ def _run_async(coro: object) -> object:
 def _create_app(core: LiteralReplay, tools: object | None, sink: ReplayTraceSink, delay_ms: int) -> tuple[FastMCP, str]:
     app = FastMCP("session-recall-replay", streamable_http_path="/mcp", host="127.0.0.1", port=0,
                   log_level="ERROR", stateless_http=True)
+    invalid = False
     def guarded(name: str, fn: Callable[..., object], *args: object, **kwargs: object) -> object:
+        nonlocal invalid
         start = time.monotonic_ns(); native: dict[str, object] = {}; ok = False
         try:
+            if invalid:
+                raise ManifestError("replay service is invalid")
             result = fn(*args, **kwargs); _validate_public(result); ok = True
             public = {"result": result}
             return CallToolResult(content=[TextContent(type="text", text=_canonical(public, "MCP result").decode("utf-8"))],
                                   structuredContent=public, isError=False)
         except Exception as exc:
+            invalid = True
             native = {"error_class": type(exc).__name__}; public = {"error": "invalid replay call"}
             return CallToolResult(content=[TextContent(type="text", text=_canonical(public, "MCP error").decode("utf-8"))],
                                   structuredContent=public, isError=True)
@@ -663,9 +688,13 @@ def _create_app(core: LiteralReplay, tools: object | None, sink: ReplayTraceSink
                 items = len(result) if type(locals().get("result")) is list else 1
             except Exception:
                 public_bytes, items = 0, 0
-            sink.append({"start_ns": start, "end_ns": end, "compute_ns": end_compute-start,
-                         "delay_ns": max(0, total-(end_compute-start)), "tool": name, "ok": ok,
-                         "public_bytes": public_bytes, "items": items, "native": native})
+            try:
+                sink.append({"start_ns": start, "end_ns": end, "compute_ns": end_compute-start,
+                             "delay_ns": max(0, total-(end_compute-start)), "tool": name, "ok": ok,
+                             "public_bytes": public_bytes, "items": items, "native": native})
+            except Exception:
+                invalid = True
+                raise ManifestError("replay trace append invalidated service")
     def exact(arguments: dict[str, object], allowed: set[str], required: set[str]) -> dict[str, object]:
         if type(arguments) is not dict or set(arguments) - allowed or required - set(arguments):
             raise ManifestError("invalid replay tool arguments")

@@ -14,6 +14,15 @@ import pytest
 T0 = datetime(2026, 7, 21, 13, 27, 30, tzinfo=UTC)
 
 
+def _trace_records(path):
+    data = path.read_bytes(); cursor = 0; out = []
+    while cursor < len(data):
+        size = int.from_bytes(data[cursor:cursor + 8], "big"); cursor += 8
+        out.append(__import__("json").loads(data[cursor:cursor + size])); cursor += size
+    assert cursor == len(data)
+    return out
+
+
 def test_replay_tool_module_exposes_closed_service_contract():
     from session_recall.experiment.replay_tools import (
         NormalizedRecallTools,
@@ -294,7 +303,7 @@ def test_fixed_additive_delay_and_trace_separates_compute_from_delay(tmp_path):
                     assert (await client.call_tool("search", {"query": "prior context"})).isError is False
                     assert (await client.call_tool("search", {"query": ""})).isError is True
         asyncio.run(calls())
-    rows = [json.loads(line) for line in trace_path.read_text().splitlines() if '"tool":"search"' in line]
+    rows = [row for row in _trace_records(trace_path) if row["tool"] == "search"]
     assert len(rows) == 2 and {row["ok"] for row in rows} == {True, False}
     assert all(row["delay_ns"] >= 10_000_000 and row["compute_ns"] >= 0 for row in rows)
 
@@ -425,4 +434,4 @@ def test_malformed_mcp_arguments_are_guarded_delayed_traced_and_never_echoed(tmp
                     assert "/private/secret" not in result.content[0].text
                     assert "input_value" not in result.content[0].text
         asyncio.run(call())
-    assert "/private/secret" not in trace.read_text()
+    assert b"/private/secret" not in trace.read_bytes()

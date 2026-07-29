@@ -81,7 +81,12 @@ def _valid_case(tmp_path: Path, history_bytes: bytes | None = None) -> tuple[Cas
             (history_bytes or b'{"recorded_at":"2026-07-21T13:27:29Z","timestamp":"2026-07-21T13:27:29Z","type":"event_msg","payload":{"message":"prior context","type":"user_message"}}\n')
             if source_adapter == "codex-jsonl-v1"
             else (canonical_json_bytes({"schema_version": 1, "turns": [{"role": "user", "source_record_sha256": _sha(target_prompt_record[:-1]), "content": "target request"}]})
-                  if source_adapter == "prompt-packet-v1" else canonical_json_bytes({"artifact": artifact_id}))
+                  if source_adapter == "prompt-packet-v1" else (
+                      canonical_json_bytes({"schema_version": 1, "evidence_id": artifact_id,
+                                            "cursor": "C01-R000001", "session_ref": "opaque-session-1",
+                                            "source": "codex", "role": "user", "content": "prior context",
+                                            "occurred_at": "2026-07-21T13:27:29Z", "turn_index": 1}) + b"\n"
+                      if source_adapter == "oracle-exact-v1" else canonical_json_bytes({"artifact": artifact_id})))
         )
         destination = root / relpath
         destination.parent.mkdir(parents=True, exist_ok=True)
