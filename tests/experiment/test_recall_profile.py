@@ -210,6 +210,55 @@ def test_seal_rejects_service_corpus_replacement_after_build(tmp_path):
         seal_profile(built)
 
 
+def test_seal_rejects_extra_membership_entry(tmp_path):
+    r2, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    built = build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage)
+    membership = built.service_root / "MEMBERSHIP.json"
+    import json
+    payload = json.loads(membership.read_text())
+    payload["chunks"].append({"chunk_id": 999, "content_sha256": _sha(b"bogus"),
+                              "evidence_id": "C01-H01", "cursor": "C01-R000001",
+                              "source_record_sha256": [_sha(b"bogus-record")]})
+    membership.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+    with pytest.raises(ManifestError):
+        seal_profile(built)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_seal_rejects_nonfinite_post_index_vector(tmp_path, value):
+    r2, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    built = build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage)
+    from session_recall.store import sqlite3
+    import sqlite_vec
+    db = sqlite3.connect(str(built.db_path))
+    try:
+        db.enable_load_extension(True); sqlite_vec.load(db); db.enable_load_extension(False)
+        db.execute("UPDATE vec_chunks SET embedding = ? WHERE chunk_id = 1",
+                   (sqlite_vec.serialize_float32([value, 0.0]),))
+        db.commit()
+    finally:
+        db.close()
+    with pytest.raises(ManifestError):
+        seal_profile(built)
+
+
+def test_seal_rejects_post_index_schema_mutation(tmp_path):
+    r2, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    built = build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage)
+    from session_recall.store import sqlite3
+    db = sqlite3.connect(str(built.db_path))
+    try:
+        db.execute("CREATE TABLE forged_schema(x TEXT)")
+        db.commit()
+    finally:
+        db.close()
+    with pytest.raises(ManifestError):
+        seal_profile(built)
+
+
 def test_embedding_preflight_is_cache_only_and_loopback_pinned(tmp_path):
     embedder = _Embedder()
     r2, lineage = _r2(tmp_path / "build")
@@ -275,6 +324,14 @@ def test_build_normalizes_malformed_r2_inputs_to_manifest_error(tmp_path, value)
     r2, lineage = _r2(tmp_path)
     with pytest.raises(ManifestError):
         build_frozen_profile(r2, RecallProfileSettings(TEST_COMMIT), value, value, lineage)
+
+
+@pytest.mark.parametrize("lineage", [object(), "bad", 1])
+def test_build_normalizes_malformed_lineage_to_manifest_error(tmp_path, lineage):
+    r2, _ = _r2(tmp_path)
+    embedder = _Embedder()
+    with pytest.raises(ManifestError):
+        build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage)
 
 
 @pytest.mark.parametrize("mutation", ["membership", "auxiliary", "database", "corpus", "mode", "vec_orphan", "fts_orphan"])
