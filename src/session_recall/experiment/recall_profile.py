@@ -31,7 +31,7 @@ from ..index import index_corpus
 from ..models import Chunk
 from ..scope import project_label
 from ..store import Store, _COLS, _INT_COLS, sqlite3
-from ..transcripts import codex_file_header, iter_transcript_events
+from ..transcripts import _codex_role_and_type, _render_claude, _render_codex, codex_file_header
 from .bundle import ConditionLayout, _verify_layout_lock_binding, seal_layout, verify_layout_hash
 from .lineage import CorpusLineageProof, SourceRecord, VerifiedCorpusLineage, verify_corpus_lineage
 from .models import ManifestError, canonical_json_bytes, sha256_path
@@ -502,7 +502,8 @@ def _copy_service_corpus(layout: ConditionLayout, service_root: Path,
     oracle_root = service_root / "corpus" / "oracle-exact"
     for entry in sources:
         source = layout.root / entry["condition_relpath"]
-        if not source.is_file() or source.is_symlink() or _sha(source.read_bytes()) != entry["sha256"]:
+        source_bytes = _read_snapshot_file(source)
+        if _sha(source_bytes) != entry["sha256"]:
             raise ManifestError("service source is not an admitted exact artifact")
         if oracle:
             target = oracle_root / entry["artifact_id"] / "evidence.jsonl"
@@ -513,8 +514,8 @@ def _copy_service_corpus(layout: ConditionLayout, service_root: Path,
         else:
             raise ManifestError("R2 source adapter is not indexable")
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
-        if _sha(target.read_bytes()) != entry["sha256"]:
+        target.write_bytes(source_bytes)
+        if _sha(_read_snapshot_file(target)) != entry["sha256"]:
             raise ManifestError("service corpus copy changed")
         _relative_below(service_root, target)
         mapping[str(target)] = entry
@@ -617,7 +618,7 @@ def _verify_service_lineage(proof: CorpusLineageProof, mapping: dict[str, dict[s
             raise ManifestError("service source declaration differs from lineage")
         candidate = (service_root / _safe_relpath(path, "service corpus path")
                      if service_root is not None else Path(path))
-        raw = candidate.read_bytes()
+        raw = _read_snapshot_file(candidate)
         if len(raw) != source.byte_size or _sha(raw) != source.artifact_sha256:
             raise ManifestError("service corpus bytes differ from lineage")
         header = canonical_json_bytes({"artifact_id": source.artifact_id,
@@ -636,6 +637,78 @@ def _verify_service_lineage(proof: CorpusLineageProof, mapping: dict[str, dict[s
             digest.update(segment)
     if digest.hexdigest() != proof.corpus_lineage_sha256:
         raise ManifestError("service corpus lineage digest mismatch")
+
+
+def _read_snapshot_file(path: Path) -> bytes:
+    """Read a regular service member through an O_NOFOLLOW descriptor.
+
+    Profile construction must verify and consume the same inode, never reopen a
+    pathname after a hash check.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ManifestError("service corpus member is unsafe")
+            blocks: list[bytes] = []
+            while block := os.read(fd, 1024 * 1024):
+                blocks.append(block)
+            return b"".join(blocks)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ManifestError("service corpus member changed") from exc
+
+
+def _sealed_native_events(raw: bytes, source: str, t0: datetime) -> list[dict[str, object]]:
+    """Classify every exact lineage record without reopening its path.
+
+    Non-turn envelopes are retained as sealed, non-navigable lineage members.
+    Only records with actual normalized content receive private native identity
+    and public content binding.
+    """
+    if not raw.endswith(b"\n"):
+        raise ManifestError("service corpus JSONL is incomplete")
+    output: list[dict[str, object]] = []
+    sid = "session"
+    offset = 0
+    for turn_index, line in enumerate(raw.splitlines(keepends=True)):
+        try:
+            value = _strict_json(line[:-1], "service lineage record")
+        except ManifestError:
+            raise
+        if not isinstance(value, dict):
+            raise ManifestError("service lineage record is not an object")
+        stamp = value.get("timestamp")
+        if not isinstance(stamp, str):
+            raise ManifestError("service lineage record lacks timestamp")
+        try:
+            occurred = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ManifestError("service lineage record has invalid timestamp") from exc
+        if occurred.tzinfo is None or occurred.utcoffset() != UTC.utcoffset(occurred) or occurred >= t0:
+            raise ManifestError("service lineage record is post-T0")
+        if source == "codex":
+            payload = value.get("payload") if isinstance(value.get("payload"), dict) else {}
+            if value.get("type") == "session_meta" and isinstance(payload.get("id"), str) and payload["id"]:
+                sid = payload["id"]
+            role, _kind = _codex_role_and_type(value)
+            content = _render_codex(value)
+            uuid = f"codex:{sid}:{offset}"
+        else:
+            message = value.get("message") if isinstance(value.get("message"), dict) else {}
+            role = message.get("role") if isinstance(message.get("role"), str) else str(value.get("type") or "")
+            content = _render_claude(value)
+            sid = str(value.get("sessionId") or sid)
+            uuid = str(value.get("uuid") or f"claude:{sid}:{offset}")
+        if role in {"user", "assistant", "tool"} and isinstance(content, str) and content:
+            output.append({"navigable": True, "source": source, "session_id": sid, "uuid": uuid,
+                           "role": role, "content": content, "content_sha256": _sha(content.encode("utf-8")),
+                           "occurred_at": _stamp(occurred), "turn_index": turn_index})
+        else:
+            output.append({"navigable": False})
+        offset += len(line)
+    return output
 
 
 def _membership(db_path: Path, mapping: dict[str, dict[str, str]],
@@ -867,21 +940,29 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
             # Task3.5 proof record set as a separately sealed service member so
             # replay wrappers can account for raw-only transcript records too.
             native_lineage: list[dict[str, object]] = []
-            for record in proof.records:
+            by_artifact_native: dict[str, dict[int, dict[str, object]]] = {}
+            for artifact_id, records_for_artifact in records.items():
                 path = next((layout.service_root / relpath for relpath, item in relative_mapping.items()
-                             if item["artifact_id"] == record.artifact_id), None)
-                if path is None:
+                             if item["artifact_id"] == artifact_id), None)
+                entry = next((item for item in relative_mapping.values() if item["artifact_id"] == artifact_id), None)
+                if path is None or entry is None:
                     raise ManifestError("complete lineage service source is absent")
-                source = "claude" if record.source_adapter == "claude-jsonl-v1" else "codex"
-                event = next((item for item in iter_transcript_events(path, source=source)
-                              if item.byte_offset == record.byte_offset and item.byte_len == record.byte_length), None)
-                if event is None or event.ts >= int(layout.t0.timestamp()):
-                    raise ManifestError("complete lineage native record is absent or post-T0")
-                native_lineage.append({**record.canonical(), "native": {
-                    "source": event.source, "session_id": event.session_id, "uuid": event.uuid,
-                    "role": event.role, "content": event.content, "occurred_at": event.timestamp,
-                    "turn_index": event.turn_index,
-                }})
+                source = "claude" if entry["source_adapter"] == "claude-jsonl-v1" else "codex"
+                raw = _read_snapshot_file(path)
+                observed = _sealed_native_events(raw, source, layout.t0)
+                offsets: dict[int, dict[str, object]] = {}
+                position = 0
+                for line, item in zip(raw.splitlines(keepends=True), observed, strict=True):
+                    offsets[position] = item
+                    position += len(line)
+                if {record.byte_offset for record in records_for_artifact} != set(offsets):
+                    raise ManifestError("complete lineage service record offsets changed")
+                by_artifact_native[artifact_id] = offsets
+            for record in proof.records:
+                native = by_artifact_native.get(record.artifact_id, {}).get(record.byte_offset)
+                if native is None:
+                    raise ManifestError("complete lineage native record is absent")
+                native_lineage.append({**record.canonical(), "native": native})
             (layout.service_root / "LINEAGE.json").write_bytes(canonical_json_bytes({
                 "schema_version": 1,
                 "corpus_lineage_sha256": proof.corpus_lineage_sha256,

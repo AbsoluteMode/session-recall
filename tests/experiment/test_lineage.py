@@ -96,6 +96,17 @@ def test_corpus_lineage_rejects_t0_or_later_records(tmp_path, record):
         build_corpus_lineage(r1, r2)
 
 
+def test_lineage_compares_fractional_rfc3339_instants_exactly():
+    exact_t0 = datetime(2026, 7, 21, 13, 27, 30, 291000, tzinfo=UTC)
+    before = json.loads(_record("before", "2026-07-21T13:27:30.100Z"))
+    equal = json.loads(_record("equal", "2026-07-21T13:27:30.291Z"))
+    after = json.loads(_record("after", "2026-07-21T13:27:30.292Z"))
+    _validate_record("codex-jsonl-v1", before, exact_t0)
+    for record in (equal, after):
+        with pytest.raises(ManifestError, match="before T0"):
+            _validate_record("codex-jsonl-v1", record, exact_t0)
+
+
 def test_lineage_proof_needs_its_external_digest_and_cannot_leak_paths(tmp_path):
     _, r1, r2 = _layouts(tmp_path)
     proof, digest = build_corpus_lineage(r1, r2)

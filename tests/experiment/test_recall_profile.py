@@ -4,13 +4,14 @@ from dataclasses import replace
 import hashlib
 import os
 from pathlib import Path
+from datetime import UTC, datetime
 
 import pytest
 
 from session_recall.embed import FakeEmbedder
 from session_recall.experiment.bundle import lock_bundle, materialize_condition, verify_layout_hash
 from session_recall.experiment.lineage import build_corpus_lineage, verify_corpus_lineage
-from session_recall.experiment.models import ManifestError
+from session_recall.experiment.models import ManifestError, canonical_json_bytes
 from session_recall.experiment.recall_profile import (
     NONE_RERANKER,
     EmbeddingFingerprint,
@@ -115,6 +116,25 @@ def test_r2_profile_is_self_contained_then_sealed_query_only(tmp_path):
             query.commit()
     finally:
         query.close()
+
+
+def test_complete_codex_lineage_keeps_metadata_sealed_and_fractional_turns_navigable():
+    """Native Codex envelopes are complete lineage, not forced fake turns."""
+    from session_recall.experiment.recall_profile import _sealed_native_events
+
+    t0 = datetime(2026, 7, 21, 13, 27, 30, 291000, tzinfo=UTC)
+    rows = [
+        {"timestamp": "2026-07-21T13:27:30.000Z", "type": "session_meta", "payload": {"id": "codex-session"}},
+        {"timestamp": "2026-07-21T13:27:30.001Z", "type": "turn_context", "payload": {"turn_id": "t1"}},
+        {"timestamp": "2026-07-21T13:27:30.002Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+        {"timestamp": "2026-07-21T13:27:30.003Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 7}}}},
+        {"timestamp": "2026-07-21T13:27:30.100Z", "type": "event_msg", "payload": {"type": "user_message", "message": "exact pre-T0 content"}},
+    ]
+    raw = b"".join(canonical_json_bytes(row) + b"\n" for row in rows)
+    events = _sealed_native_events(raw, "codex", t0)
+    assert [item["navigable"] for item in events] == [False, False, False, False, True]
+    assert events[-1]["occurred_at"] == "2026-07-21T13:27:30.100000Z"
+    assert events[-1]["content"] == "exact pre-T0 content"
 
 
 def test_build_rejects_wrong_condition_or_lineage_and_oracle_never_calls_indexer(tmp_path):

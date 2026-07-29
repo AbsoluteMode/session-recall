@@ -424,6 +424,83 @@ def test_fixed_additive_delay_and_trace_separates_compute_from_delay(tmp_path):
     assert all(row["delay_ns"] >= 10_000_000 and row["compute_ns"] >= 0 for row in rows)
 
 
+def test_slow_compute_receives_the_full_additive_delay_after_work(tmp_path, monkeypatch):
+    """110ms of work plus 20ms policy delay must take roughly 130ms."""
+    import asyncio, time
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.recall_profile import build_frozen_profile, seal_profile
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    import session_recall.experiment.replay_tools as module
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
+    from tests.experiment.test_recall_profile import _Embedder, _Reranker, _r2, _settings
+
+    layout, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    profile, sealed = seal_profile(build_frozen_profile(
+        layout, _settings(embedder, service_delay_ms=20), embedder, _Reranker(), lineage))
+    original = module.NormalizedRecallTools.search
+    def slow(self, *args, **kwargs):
+        time.sleep(.110)
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(module.NormalizedRecallTools, "search", slow)
+    trace = tmp_path / "evaluator" / "trace.bin"
+    sink = ReplayTraceSink(trace, forbidden_roots=(sealed.root,))
+    registry = ReplayToolRegistry().lock()
+    with start_replay_service(sealed, profile, VirtualClock(T0), embedder, None, registry, sink,
+                              transport_receipt=_transport_receipt(registry, sealed)) as service:
+        async def call():
+            async with streamablehttp_client(service.url, timeout=5) as (read, write, _):
+                async with ClientSession(read, write) as client:
+                    await client.initialize()
+                    assert (await client.call_tool("search", {"query": "prior context"})).isError is False
+        asyncio.run(call())
+    row = [item for item in _trace_records(trace) if item["tool"] == "search"][-1]
+    assert row["compute_ns"] >= 100_000_000
+    assert row["enforced_delay_ns"] >= 15_000_000
+    assert row["end_ns"] - row["start_ns"] >= 125_000_000
+
+
+def test_normalized_wrapper_rejects_forged_content_for_a_genuine_native_id(tmp_path, monkeypatch):
+    from session_recall.models import Anchor
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.recall_profile import build_frozen_profile, open_query_only_profile, seal_profile
+    from session_recall.experiment.replay_tools import NormalizedRecallTools
+    from tests.experiment.test_recall_profile import _Embedder, _Reranker, _r2, _settings
+
+    layout, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    profile, _ = seal_profile(build_frozen_profile(layout, _settings(embedder), embedder, _Reranker(), lineage))
+    store = open_query_only_profile(profile, embedder)
+    try:
+        wrapper = NormalizedRecallTools(profile, store, VirtualClock(T0), embedder)
+        evidence, cursor, role, occurred, _content = next(iter(wrapper._map._native.values()))
+        source, sid, uuid = next(iter(wrapper._map._native))
+        forged = Anchor(session_id=sid, uuid=uuid, role=role, snippet="forged non-substring",
+                        score=1.0, project="", when=int(occurred.timestamp()), source=source)
+        with pytest.raises(ManifestError, match="sealed-content"):
+            wrapper._item(forged)
+    finally:
+        store.close()
+
+
+def test_trace_sink_concurrent_frames_remain_parseable(tmp_path):
+    import threading
+    from session_recall.experiment.replay_tools import ReplayTraceSink
+
+    trace = tmp_path / "evaluator" / "trace.bin"
+    sink = ReplayTraceSink(trace)
+    event = {"start_ns": 1, "end_ns": 1, "compute_ns": 0, "delay_ns": 0, "enforced_delay_ns": 0,
+             "tool": "x", "ok": True, "valid": True, "error_class": None,
+             "public_bytes": 0, "items": 0, "native": {}}
+    threads = [threading.Thread(target=lambda: sink.append(event)) for _ in range(12)]
+    for thread in threads: thread.start()
+    for thread in threads: thread.join()
+    sink.close()
+    assert len(_trace_records(trace)) == 12
+
+
 def test_stop_is_idempotent_and_the_exact_port_is_immediately_reusable(tmp_path):
     from session_recall.experiment.bundle import lock_bundle, materialize_condition
     from session_recall.experiment.models import VirtualClock
