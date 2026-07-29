@@ -314,7 +314,7 @@ git commit -m "feat(experiment): add strict replay manifests"
 - Produces: `CutReport`, `parse_rfc3339(value)`, `validate_artifact_times(spec, t0)`, and `cut_jsonl(source, destination, *, t0, timestamp_pointer, recorded_pointer)`.
 - `CutReport` contains `included`, `excluded`, `source_sha256`, `output_sha256`, `first_recorded_time`, and `last_recorded_time`.
 
-- [ ] **Step 1: Write a failing streamed-cut test**
+- [x] **Step 1: Write a failing streamed-cut test**
 
 ```python
 def test_cut_jsonl_excludes_target_prompt_and_future_records(tmp_path):
@@ -340,13 +340,13 @@ def test_cut_jsonl_excludes_target_prompt_and_future_records(tmp_path):
     assert (report.included, report.excluded) == (1, 2)
 ```
 
-- [ ] **Step 2: Run the provenance tests and verify RED**
+- [x] **Step 2: Run the provenance tests and verify RED**
 
 Run: `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_provenance.py -q`
 
 Expected: import fails because `provenance.py` does not exist.
 
-- [ ] **Step 3: Implement streamed fail-closed cutting**
+- [x] **Step 3: Implement streamed fail-closed cutting**
 
 Implement line-by-line binary reading. For every nonblank line:
 
@@ -368,7 +368,7 @@ else:
 
 Missing pointers, naive timestamps, invalid timestamps, retroactively recorded pre-`T0` events (`valid_time < T0 <= recorded_time`), and non-monotonic recorded time are errors or exclusions exactly as asserted by tests. Never copy a record solely because the source file mtime is old.
 
-- [ ] **Step 4: Add causal leakage tests**
+- [x] **Step 4: Add causal leakage tests**
 
 ```python
 def test_cut_rejects_backdated_record_created_after_t0(tmp_path):
@@ -420,13 +420,13 @@ def test_validate_artifact_times_requires_both_times_before_t0():
         validate_artifact_times(spec, t0)
 ```
 
-- [ ] **Step 5: Run Task 2 tests and the existing transcript tests**
+- [x] **Step 5: Run Task 2 tests and the existing transcript tests**
 
 Run: `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_provenance.py tests/test_transcripts.py -q`
 
 Expected: all selected tests pass.
 
-- [ ] **Step 6: Commit Task 2**
+- [x] **Step 6: Commit Task 2**
 
 ```bash
 git add src/session_recall/experiment/provenance.py \
