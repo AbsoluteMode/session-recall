@@ -4,7 +4,7 @@
 
 **Goal:** Build the fail-closed harness that turns sanitized historical inputs into immutable causal replay bundles, materializes the three experiment conditions plus the oracle positive control, runs pinned Codex agents at fixed deadlines, and emits auditable structured reports without touching production.
 
-**Architecture:** Add a `session_recall.experiment` package with small modules for typed manifests, temporal provenance, bundle locking, sealed Recall profiles, a condition-neutral replay-tools service, agent execution, and condition-masked scoring. Native Codex shell/web/apps/plugins are disabled: all repository reads, literal `rg`/`jq` history inspection, record/replay external facts, and clock access pass through the replay service. R2 adds the frozen Session Recall tools; oracle adds the same retrieval-shaped interface over an exact pre-T0 evidence corpus. All private source mappings and generated runs live outside the Git tree; the repository contains only code, public schemas, synthetic tests, and human documentation. This plan is Phase A: it creates the reusable harness. Phase B will encode C01–C05 with the already reconstructed Luna ledgers, and Phase C will execute oracle plus randomized cohorts and analyze results.
+**Architecture:** Add a `session_recall.experiment` package with small modules for typed manifests, temporal provenance, bundle locking, sealed Recall profiles, a condition-neutral replay-tools service, agent execution, and condition-masked scoring. Native Codex shell/web/apps/plugins are disabled: all repository reads, locked list/read/literal-search history inspection, record/replay external facts, and clock access pass through the replay service. R2 adds the frozen Session Recall tools; oracle adds the same retrieval-shaped interface over an exact pre-T0 evidence corpus. All private source mappings and generated runs live outside the Git tree; the repository contains only code, public schemas, synthetic tests, and human documentation. This plan is Phase A: it creates the reusable harness. Phase B will encode C01–C05 with the already reconstructed Luna ledgers, and Phase C will execute oracle plus randomized cohorts and analyze results.
 
 **Tech Stack:** Python 3.11+, standard-library dataclasses/JSON/hashlib/pathlib/subprocess, existing Session Recall indexing/retrieval code, FastMCP streamable HTTP, Codex CLI 0.144.1+, pytest.
 
@@ -21,7 +21,7 @@
   clarifications available before the first history lookup/action. Original
   assistant turns, tools, results, and every other target-session event at or
   after `T0` are excluded from all history conditions.
-- `R0` receives no history, `R1` receives the physically truncated raw corpus through literal replay `rg`/`jq`, and `R2` receives the identical corpus only through a sealed Session Recall service. `oracle` receives exact pre-T0 evidence through the same retrieval-shaped wrapper and latency envelope.
+- `R0` receives no history, `R1` receives the physically truncated raw corpus through locked list/read/literal-search operations, and `R2` receives the identical corpus only through a sealed Session Recall service. `oracle` receives exact pre-T0 evidence through the same retrieval-shaped wrapper and latency envelope.
 - Private provenance, raw transcripts, generated indexes, model events, reports, and ledgers live below an explicit data root outside the repository.
 - Bundle file sets are allowlisted and hashed; symlinks, path traversal,
   undeclared files, post-`T0` records, unverifiable provenance attestations,
@@ -42,6 +42,7 @@
 - `src/session_recall/experiment/models.py` — manifest/ledger dataclasses, strict JSON loading, canonical bytes, and hashes.
 - `src/session_recall/experiment/provenance.py` — RFC 3339 parsing, dual-time validation, and streamed JSONL causal cuts.
 - `src/session_recall/experiment/bundle.py` — allowlist audit, immutable bundle lock, and R0/R1/R2/oracle filesystem materialization.
+- `src/session_recall/experiment/lineage.py` — stable evidence/source-record mapping and path-independent R1/R2 corpus-lineage proofs.
 - `src/session_recall/experiment/recall_profile.py` — writable profile build, immutable sealing, query-only Session Recall serving, and opaque evidence normalization.
 - `src/session_recall/experiment/replay_tools.py` — virtual clock plus allowlisted repository/raw-history/record-replay MCP tools.
 - `src/session_recall/experiment/runner.py` — pinned Codex command construction, isolation preflight, deadline controller, event capture, and report probe.
@@ -656,6 +657,144 @@ git add src/session_recall/experiment/attestation.py \
 git commit -m "feat(experiment): lock and project replay bundles"
 ```
 
+### Task 3.5: Seal source adapters, causal identity, and R1/R2 corpus lineage
+
+**Files:**
+- Modify: `src/session_recall/experiment/models.py`
+- Modify: `src/session_recall/experiment/bundle.py`
+- Create: `src/session_recall/experiment/lineage.py`
+- Modify: `tests/experiment/test_models.py`
+- Modify: `tests/experiment/test_bundle.py`
+- Create: `tests/experiment/test_lineage.py`
+
+**Interfaces:**
+- Extends `ArtifactSpec` with a required closed `source_adapter` value:
+  `opaque-file-v1`, `prompt-packet-v1`, `claude-jsonl-v1`,
+  `codex-jsonl-v1`, `oracle-exact-v1`, or `evaluator-private-v1`.
+  Placement/adapter combinations are validated while loading the manifest:
+  `history` accepts only the Claude/Codex JSONL adapters,
+  `oracle_history` accepts only `oracle-exact-v1`, and no descriptive `kind`
+  value is used for routing.
+- Extends `LockedBundle` and `ConditionLayout` with externally carried
+  `case_id`, canonical UTC `t0`, and `prompt_sha256`. The same fields are
+  written into `LOCK.json` and `LAYOUT.json` and therefore covered by their
+  evaluator-side external seals.
+- Produces `MaterializedHistorySource`, `SourceRecord`,
+  `CorpusLineageProof`, and `VerifiedCorpusLineage`, plus
+  `build_corpus_lineage(r1_layout, r2_layout) ->
+  (CorpusLineageProof, proof_sha256)` and
+  `verify_corpus_lineage(proof, expected_proof_sha256) ->
+  VerifiedCorpusLineage`.
+- Uses the manifest artifact ID itself as the public opaque evidence ID
+  (`C01-H01`, not a condition-local counter such as `evidence-002`). A
+  source-record cursor is deterministic within the case (`C01-R000042`).
+
+- [ ] **Step 1: Write failing adapter and sealed-causal-identity tests**
+
+Add manifest tests that reject a history artifact without a source adapter,
+an unknown adapter, a Claude/Codex adapter on a non-history placement, and an
+oracle adapter outside `oracle_history`.
+
+Add bundle tests asserting:
+
+```python
+assert r1.case_id == r2.case_id == manifest.case_id
+assert r1.t0 == r2.t0 == manifest.t0
+assert r1.prompt_sha256 == r2.prompt_sha256 == prompt.sha256
+assert json.loads((r1.agent_root / "artifact-map.json").read_bytes())["C01-H01"]
+```
+
+Also assert that `LOCK.json` and `LAYOUT.json` contain those exact fields, a
+mutation of any field fails external-seal verification, and the R1/R2 private
+source maps name the same artifact IDs, adapters, and hashes while pointing to
+their condition-local paths.
+
+- [ ] **Step 2: Write failing corpus-lineage tests**
+
+`build_corpus_lineage` accepts one sealed R1 layout and one unsealed R2 layout
+from the same locked bundle. It rejects different case IDs, lock/manifest
+hashes, `T0`, prompt hashes, source sets, adapters, artifact hashes, or exact
+record bytes.
+
+`corpus-lineage-v1` is path-independent and deterministic:
+
+1. sort admitted history sources by `artifact_id`;
+2. hash a domain separator and a length-prefixed canonical header containing
+   `artifact_id`, `source_adapter`, and `artifact_sha256`;
+3. in source order, hash every length-prefixed exact JSONL record including
+   its terminating LF;
+4. assign deterministic record cursors and record exact byte offset, byte
+   length, and SHA-256 in the proof.
+
+The test proves that different R1/R2 mount paths produce the same digest,
+while a byte change, source reorder, adapter mismatch, target-prompt artifact,
+or record at/after `T0` is rejected. The proof contains no absolute path,
+native session ID, UUID, capture path, or evaluator content.
+
+- [ ] **Step 3: Implement the sealed source-map handoff**
+
+Precompute stable artifact evidence IDs once from the locked manifest. Write a
+private canonical `source-map.json` below every `builder_root` with only:
+
+```json
+{
+  "schema_version": 1,
+  "case_id": "C01",
+  "t0": "2026-07-21T13:27:30Z",
+  "prompt_sha256": "64-lowercase-hex",
+  "sources": [{
+    "artifact_id": "C01-H01",
+    "evidence_id": "C01-H01",
+    "source_adapter": "codex-jsonl-v1",
+    "sha256": "64-lowercase-hex",
+    "condition_relpath": "history/C01-H01/session.jsonl"
+  }]
+}
+```
+
+The R1 agent-facing artifact map may expose the evidence ID, relative path,
+size, and hash, but never native references. R2 keeps the equivalent source
+map private in its builder root. No counter derived from whichever artifacts
+happen to be visible in one condition may choose the evidence ID.
+
+Propagate `case_id`, `t0`, and `prompt_sha256` through the locked and
+materialized dataclasses and seals. `VirtualClock` remains an input value, but
+Task 4 must reject it unless it equals the sealed `T0`.
+
+- [ ] **Step 4: Implement and verify `CorpusLineageProof`**
+
+Parse records with the declared closed adapter, rechecking strict JSONL,
+source-native time, and the pre-`T0` boundary. Compare the R1 and R2 source
+sets and exact record sequence before returning a frozen proof with
+`corpus_lineage_sha256`.
+
+Canonical proof bytes are hashed once and the expected proof digest is kept
+evaluator-side; verification never trusts a digest stored inside the proof.
+The proof establishes equality of already admitted bytes; it does not create
+independent time provenance. An artifact still needs the passing Task 3
+capture attestation. A later reconstruction or otherwise observational case
+does not become causal merely because it has a source adapter, `T0`, or
+matching lineage hashes.
+
+- [ ] **Step 5: Run Task 3.5 tests**
+
+Run:
+`PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_models.py tests/experiment/test_bundle.py tests/experiment/test_lineage.py -q`
+
+Expected: all selected tests pass.
+
+- [ ] **Step 6: Commit Task 3.5**
+
+```bash
+git add src/session_recall/experiment/models.py \
+  src/session_recall/experiment/bundle.py \
+  src/session_recall/experiment/lineage.py \
+  tests/experiment/test_models.py \
+  tests/experiment/test_bundle.py \
+  tests/experiment/test_lineage.py
+git commit -m "feat(experiment): seal replay corpus lineage"
+```
+
 ### Task 4: Sealed Session Recall/oracle profiles and condition-neutral replay service
 
 **Files:**
@@ -667,95 +806,100 @@ git commit -m "feat(experiment): lock and project replay bundles"
 - Modify: `tests/test_index.py`
 
 **Interfaces:**
-- Consumes: `ConditionLayout` from Task 3 and the existing `Store`,
-  `index_corpus`, `Recall`, and time-formatting code.
-- Produces: `EmbeddingBackend`, `CorpusRoots`, `Indexer`,
+- Consumes: the Task 3.5 `ConditionLayout` and `VerifiedCorpusLineage`, plus
+  the existing `Store`, `index_corpus`, `Recall`, and time-formatting code.
+- Produces: `EmbeddingFingerprint`, `RerankerFingerprint`,
+  `EmbeddingBackend`, `RerankerBackend`, `CorpusRoots`, `Indexer`,
   `ExperimentBuildStore`, `ExperimentQueryStore`, `FrozenRecallProfile`,
+  `BuiltRecallProfile`, `ChunkMembership`, `ReplayToolRegistry`,
+  `ReplayTraceSink`, `ReplayServiceHandle`,
   `production_index_adapter(store, embedder, roots)`,
   `build_frozen_profile(layout, settings, embedder_or_none,
+  reranker_or_none, verified_lineage_or_none,
   indexer=production_index_adapter)`,
-  `seal_profile(profile)`, `open_query_only_profile(profile)`,
+  `seal_profile(profile) -> (FrozenRecallProfile, ConditionLayout)`,
+  `open_query_only_profile(profile, query_embedder_or_none)`,
   `start_replay_service(layout, profile_or_none, clock,
-  query_embedder_or_none, host, port)`,
+  query_embedder_or_none, query_reranker_or_none, replay_registry, trace_sink,
+  host="127.0.0.1", port=0)`,
   `write_mcp_config(service, destination)`, and
   `verify_profile_hash(profile)`.
-- `FrozenRecallProfile` records condition, corpus hash, index hash, extractor
-  signatures, embedding-backend fingerprint and physical vector dimension,
-  Session Recall Git commit, `ingestion_enabled=False`, sealed filesystem mode,
-  and the injected `VirtualClock`.
+- `BuiltRecallProfile` is writable and cannot be served.
+  `FrozenRecallProfile` records condition, `T0`, corpus-lineage, index and
+  membership hashes, extractor signatures, typed embedding/reranker
+  fingerprints, physical vector dimension, Session Recall Git commit,
+  SQLite/sqlite-vec versions, locked query limits and additive service delay,
+  `ingestion_enabled=False`, and the external profile seal.
 
-- [ ] **Step 1: Write a failing profile-build contract test**
+- [ ] **Step 1: Write failing backend, strict-index, and build-contract tests**
+
+Define typed, canonical fingerprints:
 
 ```python
-def test_profile_builder_uses_only_r2_builder_history(tmp_path, r2_layout):
-    calls = []
+@dataclass(frozen=True)
+class EmbeddingFingerprint:
+    backend_kind: str
+    model_digest: str
+    dimension: int
+    document_parameters_sha256: str
+    query_parameters_sha256: str
+    protocol: str
 
-    def fake_indexer(store, embedder, roots):
-        calls.append((store, embedder, roots))
-        store.db.execute(
-            "INSERT INTO indexed_files(path, sig, source) VALUES (?, ?, ?)",
-            ("fixture.jsonl", "sig", "codex"),
-        )
-        store.db.commit()
-
-    embedder = DeterministicTestEmbedder()
-    profile = build_frozen_profile(
-        r2_layout,
-        FrozenRecallSettings(embed_preset="deterministic-test", session_recall_commit="abc123"),
-        embedder=embedder,
-        indexer=fake_indexer,
-    )
-
-    assert len(calls) == 1
-    assert calls[0][1] is embedder
-    assert calls[0][2].claude_projects.is_relative_to(r2_layout.builder_root)
-    assert all(
-        path.is_relative_to(r2_layout.builder_root)
-        for path in calls[0][2].codex_dirs
-    )
-    assert str(r2_layout.builder_root) not in profile.public_metadata
-    assert profile.ingestion_enabled is False
-    assert not profile.sealed
+@dataclass(frozen=True)
+class RerankerFingerprint:
+    backend_kind: str
+    model_digest: str | None
+    parameters_sha256: str
 ```
 
-Write a separate oracle test with `embedder=None` and an indexer spy that raises
-if called. It builds a non-vector exact-evidence index, exposes the same
-search/expand result shape and fixed service delay as R2, and never creates a
-vec table. R0/R1 reject profile construction.
+The fingerprint digest is SHA-256 of canonical JSON, never a caller-supplied
+free-form label. Every returned vector must have the declared dimension and
+only finite numbers. The locked profile uses an explicit reranker fingerprint;
+`none` is a real fingerprint, not an omitted value.
 
-`EmbeddingBackend` is injected. Unit/smoke/oracle-layout tests use a
-deterministic in-process embedder with no socket or download capability.
-Phase-B real R2 fixtures may select the experiment's pinned loopback Ollama
-backend only after a read-only preflight proves the exact model digest is
-already installed; the builder may contact that one loopback endpoint but may
-not pull a model or reach a public network. Missing cache/digest blocks the
-profile build. The sealed profile records backend kind, model digest,
-dimension, and query parameters. `start_replay_service` requires a query-time
-backend with the identical fingerprint; mismatch blocks serving. Oracle exact
-retrieval uses a separate non-embedding implementation and rejects any
-embedder argument.
+Write a test in which `build_frozen_profile` receives an R2 layout and its
+matching `VerifiedCorpusLineage`, copies the already-cut sources into their final
+paths below a fresh writable `service_root`, and passes only those paths to
+the injected `Indexer`. Assert that no `CorpusRoots` path points at
+`builder_root`, the builder can be renamed after construction, public metadata
+contains no absolute path, and the returned `BuiltRecallProfile` is unsealed
+and cannot be opened or served.
 
-The service combination is strict: R0/R1 require both profile and query
-embedder to be `None`; R2 requires a sealed profile plus the matching
-query-time embedder; oracle requires a sealed exact profile and a `None`
-embedder. Every other combination fails before binding a port.
+Write adapter tests proving that `production_index_adapter` calls:
 
-`Indexer` has exactly
-`(ExperimentBuildStore, EmbeddingBackend, CorpusRoots) -> int`.
-`production_index_adapter` is the only adapter to the existing API and calls
-`index_corpus(store, embedder, roots.claude_projects, roots.codex_dirs,
-embed_fingerprint=embedder.fingerprint)`. Task 4 adds that keyword-only
-override to `index_corpus` and threads it through file signatures/reuse checks;
-its default remains the current config-derived fingerprint, so production
-callers are unchanged. A regression test proves both the explicit experiment
-fingerprint and the unchanged default path.
-`ExperimentBuildStore` subclasses the existing query/write behavior but
-creates and validates `vec_chunks` using the explicit backend dimension,
-never module-global `EMBED_DIM`. `ExperimentQueryStore` opens the sealed DB
-read-only, parses the physical `FLOAT[N]` schema, and requires `N` to match the
-profile/query-backend dimension. Existing production `Store` and CLI behavior
-remain unchanged. Add adapter-signature, physical-dimension mismatch, and
-oracle-indexer-not-called tests.
+```python
+index_corpus(
+    store,
+    embedder,
+    roots.claude_projects,
+    roots.codex_dirs,
+    embed_fingerprint=embedder.fingerprint.digest,
+    strict=True,
+)
+```
+
+Task 4 adds keyword-only `embed_fingerprint: str | None = None` and
+`strict: bool = False` to `index_corpus`. The default preserves production
+fingerprints and best-effort per-file behavior. `strict=True` finishes the
+current file rollback, then raises if any selected file failed or if the final
+`indexed_files` set does not equal the admitted primary source set. A
+regression test covers the explicit experiment path and the unchanged
+production default.
+
+`ExperimentBuildStore` creates and validates `vec_chunks` with the explicit
+fingerprint dimension rather than module-global `EMBED_DIM`, rejects short,
+long, `NaN`, or infinite vectors, and uses deterministic experiment file
+signatures. Existing production `Store` and CLI behavior remain unchanged.
+
+Write separate oracle tests with `embedder=None` and an indexer spy that raises
+if called. Oracle creates `oracle-exact-v1`, never creates a vec table, and
+rejects any embedding or reranker other than the explicit `none`
+fingerprints. R0/R1 reject profile construction.
+
+Unit tests use a deterministic in-process backend with no socket capability.
+Phase-B R2 may use only a pinned loopback backend after a read-only preflight
+proves the exact model digest is already installed; it may not pull a model or
+follow a redirect to a public endpoint. Missing cache/digest blocks the build.
 
 - [ ] **Step 2: Run profile tests and verify RED**
 
@@ -763,65 +907,241 @@ Run: `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest test
 
 Expected: import fails because `recall_profile.py` does not exist.
 
-- [ ] **Step 3: Implement frozen profile construction**
+- [ ] **Step 3: Implement self-contained build and chunk-membership proofs**
 
-The builder/sealer lifecycle is:
+`build_frozen_profile` requires an unsealed R2 or oracle layout and an absent
+`service_root`. R2 requires its matching verified R1/R2 lineage. Oracle requires
+`verified_lineage_or_none=None` and derives a separate `oracle_corpus_sha256` from its
+sealed exact source map; an oracle corpus is never claimed to be the R1/R2
+corpus. The builder validates case, lock, manifest, `T0`, prompt, source-set,
+adapter, and applicable corpus hashes before writing. On any failure it
+removes the incomplete service root.
 
-1. requires an R2 or oracle layout;
-2. creates an isolated `XDG_DATA_HOME`, Claude root, and Codex home below writable `builder_root`;
-3. copies already-cut history into the source-specific layouts declared by the
-   artifact map;
-4. for R2, opens `ExperimentBuildStore(explicit_dim=embedder.dimension)` and
-   calls `Indexer(store, embedder, CorpusRoots)`; for oracle, writes the
-   deterministic exact index without a vector store or indexer call. Neither
-   branch invokes the production CLI or `make_embedder()`;
-5. hashes the completed database and corpus;
-6. copies the complete profile to a fresh `service_root`, writes
-   `PROFILE.json`, fsyncs it, then recursively removes write bits;
-7. opens SQLite with `file:...?...mode=ro&immutable=1` and `PRAGMA
-   query_only=ON`; the experiment-specific query-only adapter never invokes
-   `Store._schema`, `index_corpus`, commits, or background ingestion;
-8. passes the sealed profile hash to `seal_layout`, then verifies both
-   profile/layout hashes immediately after sealing and after the service stops.
+The builder lifecycle is:
 
-- [ ] **Step 4: Add replay-service, clock, and evidence-normalization tests**
+1. create the final, still-writable `service_root` and isolated corpus
+   directories below it;
+2. copy exact admitted bytes from `builder_root` into source-specific final
+   locations: Claude project directories, Codex session directories, or the
+   oracle exact corpus;
+3. recompute `corpus_lineage_sha256` over the service copy;
+4. for R2, open `ExperimentBuildStore(explicit_dim=...)` and call the strict
+   `Indexer`; for oracle, write a deterministic non-vector exact index without
+   invoking `Indexer`, production CLI, `make_embedder()`, or a reranker;
+5. close the write connection, checkpoint to a single main DB file, and reject
+   any `-wal`, `-shm`, or `-journal` file;
+6. build `MEMBERSHIP.json` and verify it against the closed database and the
+   exact service corpus;
+7. run SQLite `quick_check`, hash the DB, corpus, membership, and build
+   metadata, then return an unsealed `BuiltRecallProfile`.
 
-The condition-neutral replay MCP exposes:
+The database must be self-contained: every `chunks.file_path` and
+`indexed_files.path` resolves below `service_root`, never `builder_root`.
+`expand`, `step`, and `grep` must still work after the builder root becomes
+unavailable.
 
-- `list_files`, `read_file`, and `search_text`; `search_text` implements a fixed,
-  literal subset of `rg`/`jq` without a shell and rejects paths outside
-  `agent_root`;
-- `current_time`, which returns exactly manifest `T0`;
-- allowlisted record/replay external tools whose timestamps also come from the
-  same `VirtualClock`;
-- for R2/oracle only, Recall-shaped `search`, `expand`, `step`, `grep`, and
-  `recent_sessions`.
+Each sealed membership entry contains `chunk_id`, content hash, public
+evidence ID, opaque record cursor, and one or more source-record hashes. The
+build rejects unless:
 
-Native Recall `(source, session_id, uuid)` references are normalized in the
-wrapper through the sealed private mapping to deterministic opaque `Cxx-*`
-evidence IDs. Native references remain only in evaluator-side service traces.
-Unknown or multiply mapped references fail closed. R1 agents learn opaque IDs
-from the neutral artifact map beside each raw history file.
+- every `chunks.id` has membership and every membership chunk exists;
+- the sets of `chunks.id`, `vec_chunks.chunk_id`, and
+  `fts_chunks.chunk_id` are identical for R2;
+- every chunk byte range is covered by an admitted pre-`T0` record from the
+  lineage proof;
+- every indexed file maps to one admitted source with the declared adapter;
+- no prompt, task, evaluator, unknown-time, `T0`, or post-`T0` record appears;
+- one native `(source, session_id, uuid)` never maps to multiple public
+  cursors.
 
-Test that `write_mcp_config` emits only a loopback streamable-HTTP URL and no
-filesystem path, secret, condition label, or native session ID; that
-`when_human` and recent-session labels are computed with `T0`, not
-`time.time()`; that an attempted host-time, shell, network, parent-path, or
-mutation request is rejected; that a query embedder fingerprint mismatch is
-rejected before serving; that oracle starts without an embedder; and that
-`verify_profile_hash` fails after a single-byte index mutation.
+An admitted tool-only record may produce no chunk. It remains part of corpus
+lineage and may be reachable through literal `grep`.
 
-Add an async smoke test using a tiny deterministic `Recall` fixture and
-`FastMCP.run(transport="streamable-http")`; it must bind loopback only, use the
-same fixed per-call latency for R2 and oracle, and stop cleanly.
+- [ ] **Step 4: Implement profile sealing and query-only SQLite**
 
-- [ ] **Step 5: Run Task 4 plus existing index/server tests**
+`seal_profile` accepts only a complete unsealed build with no open writer. It
+writes canonical `PROFILE.json` containing hashes and non-path metadata,
+fsyncs the files and containing directories, recursively removes write bits,
+and computes an evaluator-side external `profile_sha256` over the canonical
+relative-path/type/mode/content inventory, including `PROFILE.json`. The
+profile file never contains or authenticates its own digest.
 
-Run: `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_recall_profile.py tests/experiment/test_replay_tools.py tests/test_index.py tests/test_server.py -q`
+It then calls `seal_layout(layout, profile_sha256)`, returns both the frozen
+profile and the new sealed layout value, and immediately verifies both
+external roots of trust. Re-sealing, a missing membership table, an open WAL,
+or a nonfresh/incomplete service root fails.
 
-Expected: all selected tests pass.
+`ExperimentQueryStore` does not call the production `Store` constructor. It:
 
-- [ ] **Step 6: Commit Task 4**
+- URI-quotes the exact DB path and opens it with
+  `uri=True`, `mode=ro&immutable=1`;
+- loads only the pinned sqlite-vec extension, then disables extension loading;
+- sets and verifies `PRAGMA query_only=ON`;
+- never calls `_schema`, commit, indexing, pruning, or background ingestion;
+- parses physical `FLOAT[N]` from the sealed schema and requires `N` to match
+  both profile and query backend;
+- closes without commit and creates no auxiliary file.
+
+Tests attempt `INSERT`, `CREATE TABLE`, commit, schema migration, and a
+dimension-mismatched query backend; all fail. A single-byte mutation of DB,
+corpus, membership, `PROFILE.json`, or file mode fails external profile/layout
+verification even if an internal JSON hash map is rewritten.
+
+- [ ] **Step 5: Lock the `literal-raw-v1` file API**
+
+All conditions receive no-shell repository/task file tools. Only R1 may select
+the `history` area:
+
+```text
+list_files(area, prefix="", after=null, limit=100)
+read_file(area, path, start_byte=0, max_bytes=32768)
+search_text(area, query, path_prefix="", after=null, limit=50)
+```
+
+`area` is a closed enum. R0/R2/oracle expose only `task` and `repository`; R1
+also exposes `history`. Inputs are NFC POSIX relative paths. Reject absolute
+paths, empty/dot/dot-dot components, backslashes, NULs, symlinks, nonregular
+files, invalid limits, and any resolved path outside the selected allowlisted
+root.
+
+`list_files` sorts by relative path and returns evidence ID, relative path,
+exact size, and SHA-256. `read_file` returns strict UTF-8 text plus exact
+`start_byte`, `end_byte`, `eof`, and `next_byte`; it rejects a start offset
+inside a multibyte code point. `search_text` performs case-sensitive literal
+UTF-8 matching without regex, glob expansion, subprocess, shell, or
+locale-dependent behavior. It sorts by `(path, byte_offset)` and returns
+bounded matches with evidence ID, byte offset, one-based line number, and a
+bounded preview. Every result envelope has `schema_version`, `items`,
+`truncated`, and `next`.
+
+Tests cover regex metacharacters as literals, stable pagination, long JSONL
+records, Unicode byte boundaries, total-output caps, invalid UTF-8,
+path traversal, symlinks/FIFOs, and a poisoned subprocess function proving
+that the implementation never invokes `rg`, `jq`, or a shell. The v1
+treatment is documented as list/read/literal-search; no unspecified `jq`
+semantics are claimed.
+
+- [ ] **Step 6: Add normalized Recall/oracle, clock, and parity tests**
+
+R2 and oracle expose exactly the same tool names, descriptions, input schemas,
+and output schemas: `search`, `expand`, `step`, `grep`, and
+`recent_sessions`. Their implementation engines differ, but the catalog hash
+must be identical.
+
+Search/grep items use this public shape:
+
+```json
+{
+  "evidence_id": "C01-H01",
+  "cursor": "C01-R000042",
+  "source": "codex",
+  "role": "assistant",
+  "snippet": "bounded text",
+  "occurred_at": "2026-07-21T13:20:00Z",
+  "when_human": "2026-07-21 13:20 UTC (7m ago)",
+  "score": 0.91
+}
+```
+
+`expand` and `step` accept only the opaque cursor and return normalized turns;
+`recent_sessions` returns an opaque `session_ref`. Model-visible responses and
+errors contain no native session ID, UUID, absolute path, builder/service root,
+or raw `Turn.raw`. Native references live only in the evaluator trace.
+Unknown or multiply mapped references are rejected during profile build and
+again fail closed at the wrapper boundary.
+
+`oracle-exact-v1` serves locked oracle records in deterministic order, ignores
+semantic ranking, never calls an embedder/indexer/reranker, and creates no vec
+table. Its navigation and literal grep use the same opaque record cursors as
+its search results. Both engines enforce the same fixed *additive* delay on
+every success and error; total compute latency is still measured separately.
+
+`current_time` returns sealed `T0` exactly. Service start rejects a
+`VirtualClock` not equal to layout/profile `T0`. `when_human`,
+recent-session labels, and allowlisted record/replay fixture timestamps all
+use that clock, never `time.time()`. Host monotonic time is permitted only for
+evaluator-side duration and delay measurements.
+
+The service combination is strict before binding:
+
+- R0/R1 require no profile, embedder, or reranker;
+- R2 requires a sealed verified R2 profile and an identical typed query
+  embedding/reranker fingerprint;
+- oracle requires a sealed verified exact profile and no embedder;
+- a query embedding failure, dimension error, or production Recall
+  `degraded` fallback marks the call/run invalid rather than silently changing
+  R2 into FTS-only retrieval.
+
+- [ ] **Step 7: Implement the loopback MCP lifecycle and evaluator traces**
+
+`ReplayToolRegistry` is a prelocked registry of pure record/replay handlers and
+their JSON-schema/fixture hashes. It cannot add shell, mutation, host-clock,
+credential, production, or arbitrary-network tools. The same registry digest
+is required across R0/R1/R2 for one case.
+
+`ReplayTraceSink` is an evaluator-only append sink supplied by the controller.
+It records monotonic start/stop, enforced delay, byte counts, normalized public
+items, and private native provenance. It is not below any agent, builder, or
+service root and is never returned through MCP.
+
+`start_replay_service` returns a context-manageable `ReplayServiceHandle` with
+the exact URL, tool-schema hash, bound port, readiness state, and bounded
+`stop()` operation. It:
+
+1. verifies layout/profile/backend/clock/registry before opening a socket;
+2. accepts only the numeric IPv4 loopback host `127.0.0.1` and rejects
+   hostnames, wildcard, unspecified, or public addresses;
+3. binds the socket itself, including `port=0`, then passes that already-bound
+   socket to the ASGI/Uvicorn server so there is no free-port race;
+4. reports ready only after a real MCP initialize/list-tools exchange;
+5. stops with a fixed timeout, closes the query store without commit, and
+   verifies profile/layout hashes and absence of SQLite auxiliary files again.
+
+Use one new `FastMCP` instance per service; never mutate the production global
+server. The FastMCP/MCP SDK version and transport settings are locked in
+profile/preflight metadata because the project-wide lower bound alone does not
+fix streamable-HTTP behavior.
+
+`write_mcp_config` accepts only a ready handle and a fresh destination, writes
+mode `0600`, fsyncs it, and emits exactly:
+
+```toml
+[mcp_servers.replay]
+url = "http://127.0.0.1:PORT/mcp"
+```
+
+It emits no filesystem path, secret, header, condition label, case label, or
+native ID. Task 5 may render the equivalent single CLI override from the same
+handle; the handle URL is the sole authoritative endpoint value.
+
+Add an async real-transport smoke test for initialize, list-tools, one file
+call, one R2 call, graceful stop, and immediate port reuse. Add rejected-bind,
+wrong-condition/backend, config-leak, trace-isolation, fixed-additive-delay,
+and post-stop hash-verification tests.
+
+- [ ] **Step 8: Run Task 4 plus broad production regressions**
+
+Run:
+
+```bash
+PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest \
+  tests/experiment/test_recall_profile.py \
+  tests/experiment/test_replay_tools.py \
+  tests/experiment/test_lineage.py \
+  tests/test_index.py \
+  tests/test_store.py \
+  tests/test_retrieve.py \
+  tests/test_server.py \
+  tests/test_embed.py \
+  tests/test_transcripts.py -q
+```
+
+Expected: all selected tests pass. The experiment implementation is POSIX-only
+unless a separately tested platform adapter exists; record OS, architecture,
+Python, SQLite, sqlite-vec, MCP SDK, and filesystem behavior in the sealed
+profile. Do not claim Windows support from chmod-only tests.
+
+- [ ] **Step 9: Commit Task 4**
 
 ```bash
 git add src/session_recall/experiment/recall_profile.py \
@@ -1298,7 +1618,8 @@ git commit -m "feat(experiment): score context readiness"
 **Interfaces:**
 - Consumes all Task 1–6 interfaces.
 - Produces console script `session-recall-experiment` with `audit`, `lock`,
-  `materialize`, `build-profile`, `seal-profile`, `preflight`, and `run`.
+  `materialize`, `prove-lineage`, `build-profile`, `seal-profile`,
+  `preflight`, and `run`.
 
 - [ ] **Step 1: Write failing CLI behavior tests**
 
@@ -1320,11 +1641,13 @@ def test_audit_command_prints_machine_readable_result(tmp_path, synthetic_case, 
 ```
 
 Add tests that unsafe data roots inside the repository are rejected, failed
-audits exit nonzero, `build-profile` accepts only an existing R2/oracle
-materialized builder root, `seal-profile` accepts only a successful build,
-R2/oracle `run` requires a sealed verified profile, and every `run` refuses an
-unverified preflight or nonempty `result_root`. The existing `layout_root` is
-never mistaken for the result destination.
+audits exit nonzero, `prove-lineage` requires sealed R1 and matching unsealed
+R2 layouts and writes its proof and separate external seal only to an
+evaluator data root, R2 `build-profile` requires and verifies both files,
+oracle `build-profile` rejects them, `seal-profile` accepts only a successful
+build, R2/oracle `run` requires a sealed verified profile, and every `run`
+refuses an unverified preflight or nonempty `result_root`. The existing
+`layout_root` is never mistaken for the result destination.
 
 - [ ] **Step 2: Run CLI tests and verify RED**
 
@@ -1349,10 +1672,12 @@ Every command prints one canonical JSON result to stdout and diagnostics to stde
 
 The smoke test builds a hand-written C99 bundle, cuts a three-line transcript,
 audits and locks it, materializes R0/R1/R2/oracle, builds and seals R2/oracle
-with a deterministic in-process embedder, verifies condition file sets and
-opaque-reference normalization, checks the virtual clock, runs a local fake
-agent at all three deadlines, masks the report, and scores it ready. It never
-invokes a model API or non-loopback network.
+with a deterministic in-process embedder, constructs and verifies the R1/R2
+lineage proof, verifies condition file sets, chunk membership/no-orphan
+invariants, query-only profile access, and opaque-reference normalization,
+checks the virtual clock, runs a local fake agent at all three deadlines,
+masks the report, and scores it ready. It never invokes a model API or
+non-loopback network.
 
 - [ ] **Step 5: Write operator documentation**
 
@@ -1372,21 +1697,34 @@ session-recall-experiment lock \
 
 session-recall-experiment materialize \
   --locked /safe/experiment-data/locked/C01 \
+  --condition R1 \
+  --layout-root /safe/experiment-data/layouts/C01-R1
+
+session-recall-experiment materialize \
+  --locked /safe/experiment-data/locked/C01 \
   --condition R2 \
-  --layout-root /safe/experiment-data/layouts/trial-opaque-id
+  --layout-root /safe/experiment-data/layouts/C01-R2
+
+session-recall-experiment prove-lineage \
+  --r1-layout-root /safe/experiment-data/layouts/C01-R1 \
+  --r2-layout-root /safe/experiment-data/layouts/C01-R2 \
+  --proof-output /safe/experiment-data/proofs/C01-lineage.json \
+  --seal-output /safe/experiment-data/proofs/C01-lineage.sha256
 
 session-recall-experiment build-profile \
-  --layout-root /safe/experiment-data/layouts/trial-opaque-id \
+  --layout-root /safe/experiment-data/layouts/C01-R2 \
+  --lineage-proof /safe/experiment-data/proofs/C01-lineage.json \
+  --lineage-seal /safe/experiment-data/proofs/C01-lineage.sha256 \
   --embedding-model-digest sha256:locked-local-model
 
 session-recall-experiment seal-profile \
-  --layout-root /safe/experiment-data/layouts/trial-opaque-id
+  --layout-root /safe/experiment-data/layouts/C01-R2
 
 session-recall-experiment preflight \
-  --layout-root /safe/experiment-data/layouts/trial-opaque-id
+  --layout-root /safe/experiment-data/layouts/C01-R2
 
 session-recall-experiment run \
-  --layout-root /safe/experiment-data/layouts/trial-opaque-id \
+  --layout-root /safe/experiment-data/layouts/C01-R2 \
   --result-root /safe/experiment-data/results/run-opaque-id
 ```
 
