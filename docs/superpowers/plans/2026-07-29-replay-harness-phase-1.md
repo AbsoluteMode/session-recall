@@ -830,7 +830,7 @@ review cycle for each task.
   SQLite/sqlite-vec versions, locked query limits and additive service delay,
   `ingestion_enabled=False`, and the external profile seal.
 
-- [ ] **Step 1: Write failing backend, strict-index, and build-contract tests**
+- [x] **Step 1: Write failing backend, strict-index, and build-contract tests**
 
 Define typed, canonical fingerprints:
 
@@ -905,13 +905,13 @@ Phase-B R2 may use only a pinned loopback backend after a read-only preflight
 proves the exact model digest is already installed; it may not pull a model or
 follow a redirect to a public endpoint. Missing cache/digest blocks the build.
 
-- [ ] **Step 2: Run profile tests and verify RED**
+- [x] **Step 2: Run profile tests and verify RED**
 
 Run: `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_recall_profile.py -q`
 
 Expected: import fails because `recall_profile.py` does not exist.
 
-- [ ] **Step 3: Implement self-contained build and chunk-membership proofs**
+- [x] **Step 3: Implement self-contained build and chunk-membership proofs**
 
 `build_frozen_profile` requires an unsealed R2 or oracle layout and an absent
 `service_root`. R2 requires its matching verified R1/R2 lineage. Oracle requires
@@ -961,7 +961,7 @@ build rejects unless:
 An admitted tool-only record may produce no chunk. It remains part of corpus
 lineage and may be reachable through literal `grep`.
 
-- [ ] **Step 4: Write failing profile-seal and query-only SQLite tests**
+- [x] **Step 4: Write failing profile-seal and query-only SQLite tests**
 
 Specify that `seal_profile` accepts only a complete unsealed build with no open writer. It
 writes canonical `PROFILE.json` containing hashes and non-path metadata,
@@ -992,7 +992,7 @@ dimension-mismatched query backend; all fail. A single-byte mutation of DB,
 corpus, membership, `PROFILE.json`, or file mode fails external profile/layout
 verification even if an internal JSON hash map is rewritten.
 
-- [ ] **Step 5: Run the new seal/query tests and verify RED**
+- [x] **Step 5: Run the new seal/query tests and verify RED**
 
 Run:
 `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_recall_profile.py -q`
@@ -1000,13 +1000,13 @@ Run:
 Expected: build/membership tests pass while the unimplemented seal/query-only
 tests fail for the intended reason.
 
-- [ ] **Step 6: Implement profile sealing and query-only SQLite**
+- [x] **Step 6: Implement profile sealing and query-only SQLite**
 
 Implement the exact seal, external profile inventory, layout handoff,
 immutable URI connection, physical dimension check, no-commit close, and
 auxiliary-file rejection specified in Step 4.
 
-- [ ] **Step 7: Run Task 4A profile and production-storage regressions**
+- [x] **Step 7: Run Task 4A profile and production-storage regressions**
 
 Run:
 
@@ -1022,7 +1022,7 @@ PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest \
 
 Expected: all selected tests pass.
 
-- [ ] **Step 8: Commit Task 4A**
+- [x] **Step 8: Commit Task 4A**
 
 ```bash
 git add src/session_recall/experiment/recall_profile.py \
