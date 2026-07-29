@@ -184,3 +184,52 @@ def test_embedding_preflight_is_cache_only_and_loopback_pinned(tmp_path):
             _sha(b"different"), marker, "http://127.0.0.1:11434"))
     with pytest.raises(ManifestError):
         EmbeddingPreflight(embedder.fingerprint.model_digest, marker, "https://example.com")
+    r2, lineage = _r2(tmp_path / "build")
+    production = _Embedder()
+    production.fingerprint = EmbeddingFingerprint("phase-b-loopback-v1", production.fingerprint.model_digest,
+                                                  2, production.fingerprint.document_parameters_sha256,
+                                                  production.fingerprint.query_parameters_sha256, "v1")
+    with pytest.raises(ManifestError, match="preflight"):
+        build_frozen_profile(r2, RecallProfileSettings(), production, _Reranker(), lineage)
+    receipt = preflight_embedding_backend(production, EmbeddingPreflight(
+        production.fingerprint.model_digest, marker, "http://127.0.0.1:11434"))
+    assert receipt.capability
+
+
+def test_identical_profiles_have_path_independent_db_hashes(tmp_path):
+    left, left_lineage = _r2(tmp_path / "left")
+    right, right_lineage = _r2(tmp_path / "right")
+    left_profile = build_frozen_profile(left, RecallProfileSettings(git_commit="test"),
+                                        _Embedder(), _Reranker(), left_lineage)
+    right_profile = build_frozen_profile(right, RecallProfileSettings(git_commit="test"),
+                                         _Embedder(), _Reranker(), right_lineage)
+    assert left_profile.index_sha256 == right_profile.index_sha256
+    assert left_profile.membership_sha256 == right_profile.membership_sha256
+
+
+@pytest.mark.parametrize("mutation", ["membership", "auxiliary", "database", "corpus", "mode"])
+def test_seal_rejects_every_profile_member_mutation(tmp_path, mutation):
+    r2, lineage = _r2(tmp_path)
+    built = build_frozen_profile(r2, RecallProfileSettings(), _Embedder(), _Reranker(), lineage)
+    if mutation == "membership":
+        (built.service_root / "MEMBERSHIP.json").unlink()
+    elif mutation == "auxiliary":
+        (built.db_path.parent / (built.db_path.name + "-wal")).write_bytes(b"x")
+    elif mutation == "database":
+        with built.db_path.open("r+b") as handle:
+            handle.seek(100)
+            handle.write(b"x")
+    elif mutation == "corpus":
+        path = next(built.service_root.glob("corpus/codex-sessions/*/session.jsonl"))
+        path.write_bytes(path.read_bytes() + b"\n")
+    else:
+        (built.service_root / "MEMBERSHIP.json").chmod(0o600)
+    with pytest.raises((ManifestError, OSError, ValueError)):
+        seal_profile(built)
+
+
+def test_rejects_unsafe_public_fingerprint_and_commit_fields():
+    with pytest.raises(ManifestError):
+        EmbeddingFingerprint("/private/backend", _sha(b"m"), 2, _sha(b"d"), _sha(b"q"), "v1")
+    with pytest.raises(ManifestError):
+        RecallProfileSettings(git_commit="not-a-git-sha")

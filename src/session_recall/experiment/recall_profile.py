@@ -8,7 +8,7 @@ mode only.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -29,17 +29,23 @@ import sqlite_vec
 from ..extract import extract_file, extractor_tag
 from ..index import index_corpus
 from ..models import Chunk
+from ..scope import project_label
 from ..store import Store, _COLS, _INT_COLS, sqlite3
+from ..transcripts import codex_file_header
 from .bundle import ConditionLayout, _verify_layout_lock_binding, seal_layout, verify_layout_hash
 from .lineage import CorpusLineageProof, SourceRecord, VerifiedCorpusLineage, verify_corpus_lineage
 from .models import ManifestError, canonical_json_bytes, sha256_path
 
 
 _HASH = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_LABEL = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+_GIT_COMMIT = re.compile(r"^(?:[0-9a-f]{40}|test)$")
 _AUXILIARY_SUFFIXES = ("-wal", "-shm", "-journal")
 _BUILD_CAPABILITIES: dict[str, tuple[object, ...]] = {}
 _BUILD_CONTEXTS: dict[str, tuple[str, CorpusLineageProof | None, dict[str, dict[str, str]]]] = {}
 _PROFILE_SEALS: dict[str, tuple[object, ...]] = {}
+_PREFLIGHT_CAPABILITIES: dict[str, tuple[str, str, str]] = {}
+_PATH_TYPE = type(Path())
 
 
 def _sha(data: bytes) -> str:
@@ -78,6 +84,33 @@ def _integer(value: object, label: str, *, minimum: int = 1) -> int:
     return value
 
 
+def _exact_path(value: object, label: str, *, exists: bool = False) -> Path:
+    if type(value) is not _PATH_TYPE:
+        raise ManifestError(f"invalid {label} path type")
+    if exists and (not value.exists() or value.is_symlink()):
+        raise ManifestError(f"invalid {label} path")
+    return value
+
+
+def _safe_relpath(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value or value.startswith("/") or "\\" in value or "\0" in value:
+        raise ManifestError(f"invalid {label}")
+    parts = value.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ManifestError(f"invalid {label}")
+    return value
+
+
+def _served_db_path(profile: "BuiltRecallProfile") -> Path:
+    root = _exact_path(profile.service_root, "service root", exists=True)
+    _exact_path(profile.db_path, "database")
+    expected_name = "oracle.db" if profile.condition == "oracle" else "recall.db"
+    canonical = root / expected_name
+    if profile.db_path != canonical or not canonical.is_file() or canonical.is_symlink():
+        raise ManifestError("profile database is not the fixed service member")
+    return canonical
+
+
 @dataclass(frozen=True)
 class EmbeddingFingerprint:
     backend_kind: str
@@ -88,13 +121,13 @@ class EmbeddingFingerprint:
     protocol: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.backend_kind, str) or not self.backend_kind:
+        if not isinstance(self.backend_kind, str) or not _SAFE_LABEL.fullmatch(self.backend_kind):
             raise ManifestError("invalid embedding backend kind")
         _hash(self.model_digest, "embedding model digest")
         _integer(self.dimension, "embedding dimension")
         _hash(self.document_parameters_sha256, "document parameters digest")
         _hash(self.query_parameters_sha256, "query parameters digest")
-        if not isinstance(self.protocol, str) or not self.protocol:
+        if not isinstance(self.protocol, str) or not _SAFE_LABEL.fullmatch(self.protocol):
             raise ManifestError("invalid embedding protocol")
 
     def canonical(self) -> dict[str, object]:
@@ -116,7 +149,7 @@ class RerankerFingerprint:
     parameters_sha256: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.backend_kind, str) or not self.backend_kind:
+        if not isinstance(self.backend_kind, str) or not _SAFE_LABEL.fullmatch(self.backend_kind):
             raise ManifestError("invalid reranker backend kind")
         if self.model_digest is not None:
             _hash(self.model_digest, "reranker model digest")
@@ -159,14 +192,17 @@ Indexer = Callable[["ExperimentBuildStore", EmbeddingBackend, CorpusRoots], int]
 class RecallProfileSettings:
     query_limit: int = 20
     service_delay_ms: int = 0
-    git_commit: str = "unknown"
+    git_commit: str = "test"
+    embedding_preflight: "EmbeddingPreflight | None" = None
 
     def __post_init__(self) -> None:
         _integer(self.query_limit, "query limit")
         if isinstance(self.service_delay_ms, bool) or not isinstance(self.service_delay_ms, int) or self.service_delay_ms < 0:
             raise ManifestError("invalid service delay")
-        if not isinstance(self.git_commit, str) or not self.git_commit:
+        if not isinstance(self.git_commit, str) or not _GIT_COMMIT.fullmatch(self.git_commit):
             raise ManifestError("invalid git commit")
+        if self.embedding_preflight is not None and type(self.embedding_preflight) is not EmbeddingPreflight:
+            raise ManifestError("invalid embedding preflight")
 
 
 ProfileSettings = RecallProfileSettings
@@ -178,6 +214,7 @@ class EmbeddingPreflight:
     model_digest: str
     cache_marker: Path
     loopback_url: str | None = None
+    capability: str | None = None
 
     def __post_init__(self) -> None:
         _hash(self.model_digest, "preflight model digest")
@@ -189,7 +226,7 @@ class EmbeddingPreflight:
                 raise ManifestError("embedding backend is not pinned to loopback")
 
 
-def preflight_embedding_backend(embedder: EmbeddingBackend, receipt: EmbeddingPreflight) -> None:
+def preflight_embedding_backend(embedder: EmbeddingBackend, receipt: EmbeddingPreflight) -> EmbeddingPreflight:
     """Verify an already-cached digest without contacting the backend.
 
     The receipt is evaluator configuration; this function never constructs a
@@ -202,6 +239,24 @@ def preflight_embedding_backend(embedder: EmbeddingBackend, receipt: EmbeddingPr
     marker = receipt.cache_marker
     if (not marker.is_file() or marker.is_symlink() or marker.read_text(encoding="utf-8").strip() != receipt.model_digest):
         raise ManifestError("pinned embedding model is not present in the local cache")
+    if receipt.loopback_url is None:
+        raise ManifestError("non-test embedding preflight requires a loopback URL")
+    capability = secrets.token_urlsafe(32)
+    _PREFLIGHT_CAPABILITIES[capability] = (embedder.fingerprint.digest, receipt.model_digest, receipt.loopback_url)
+    return replace(receipt, capability=capability)
+
+
+def _require_preflight(embedder: EmbeddingBackend, settings: RecallProfileSettings) -> None:
+    if embedder.fingerprint.backend_kind == "in-process-test-v1":
+        if settings.embedding_preflight is not None:
+            raise ManifestError("in-process test backend must not use network preflight")
+        return
+    receipt = settings.embedding_preflight
+    if receipt is None or receipt.capability is None or receipt.loopback_url is None:
+        raise ManifestError("non-test embedding backend lacks evaluator-issued preflight")
+    expected = (embedder.fingerprint.digest, embedder.fingerprint.model_digest, receipt.loopback_url)
+    if _PREFLIGHT_CAPABILITIES.get(receipt.capability) != expected:
+        raise ManifestError("embedding preflight capability is not evaluator-issued")
 
 
 class ExperimentBuildStore(Store):
@@ -326,20 +381,17 @@ def _profile_metadata(profile: BuiltRecallProfile) -> dict[str, object]:
         "query_limit": profile.settings.query_limit,
         "service_delay_ms": profile.settings.service_delay_ms,
         "ingestion_enabled": False,
+        "embedding_preflight": (
+            {"model_digest": profile.settings.embedding_preflight.model_digest,
+             "loopback_url": profile.settings.embedding_preflight.loopback_url}
+            if profile.settings.embedding_preflight else None),
         "db_relpath": db_relpath,
         "sealed": profile.sealed,
     }
 
 
 def _profile_db_relpath(profile: BuiltRecallProfile) -> str:
-    expected = "oracle.db" if profile.condition == "oracle" else "recall.db"
-    try:
-        relpath = profile.db_path.resolve().relative_to(profile.service_root.resolve()).as_posix()
-    except ValueError as exc:
-        raise ManifestError("profile database is outside its service root") from exc
-    if relpath != expected:
-        raise ManifestError("profile database path is not the fixed service member")
-    return relpath
+    return _served_db_path(profile).name
 
 
 def production_index_adapter(store: ExperimentBuildStore, embedder: EmbeddingBackend,
@@ -436,6 +488,34 @@ def _check_auxiliary(db_path: Path) -> None:
         raise ManifestError("profile database has auxiliary SQLite files")
 
 
+def _relative_service_path(service_root: Path, path: str | Path) -> str:
+    candidate = Path(path)
+    try:
+        return candidate.resolve().relative_to(service_root.resolve()).as_posix()
+    except ValueError as exc:
+        raise ManifestError("database path escaped service root") from exc
+
+
+def _persist_relative_paths(db_path: Path, service_root: Path) -> None:
+    """Remove mount-specific paths before the sealed DB is hashed."""
+    db = sqlite3.connect(str(db_path))
+    try:
+        paths = [row[0] for row in db.execute("SELECT path FROM indexed_files ORDER BY path")]
+        replacements = {path: _relative_service_path(service_root, path) for path in paths}
+        if len(set(replacements.values())) != len(replacements):
+            raise ManifestError("service corpus paths collide after canonicalization")
+        for old, new in replacements.items():
+            db.execute("UPDATE chunks SET file_path = ? WHERE file_path = ?", (new, old))
+            db.execute("UPDATE indexed_files SET path = ? WHERE path = ?", (new, old))
+        db.commit()
+        # The original absolute paths otherwise remain in free SQLite pages and
+        # make byte hashes mount-dependent even though no live row references
+        # them. VACUUM rewrites a compact canonical main database.
+        db.execute("VACUUM")
+    finally:
+        db.close()
+
+
 def _inventory(root: Path) -> dict[str, dict[str, object]]:
     if not root.is_dir() or root.is_symlink():
         raise ManifestError("profile root is unsafe")
@@ -465,7 +545,8 @@ def _lineage_records(lineage: VerifiedCorpusLineage) -> tuple[CorpusLineageProof
     return verified.proof, grouped
 
 
-def _verify_service_lineage(proof: CorpusLineageProof, mapping: dict[str, dict[str, str]]) -> None:
+def _verify_service_lineage(proof: CorpusLineageProof, mapping: dict[str, dict[str, str]],
+                            service_root: Path | None = None) -> None:
     """Recompute the Task 3.5 digest from the final copied corpus bytes."""
     by_artifact = {entry["artifact_id"]: (path, entry) for path, entry in mapping.items()}
     if set(by_artifact) != {source.artifact_id for source in proof.sources}:
@@ -480,7 +561,9 @@ def _verify_service_lineage(proof: CorpusLineageProof, mapping: dict[str, dict[s
         if (entry["evidence_id"] != source.evidence_id or entry["source_adapter"] != source.source_adapter
                 or entry["sha256"] != source.artifact_sha256):
             raise ManifestError("service source declaration differs from lineage")
-        raw = Path(path).read_bytes()
+        candidate = (service_root / _safe_relpath(path, "service corpus path")
+                     if service_root is not None else Path(path))
+        raw = candidate.read_bytes()
         if len(raw) != source.byte_size or _sha(raw) != source.artifact_sha256:
             raise ManifestError("service corpus bytes differ from lineage")
         header = canonical_json_bytes({"artifact_id": source.artifact_id,
@@ -541,7 +624,9 @@ def _membership(db_path: Path, mapping: dict[str, dict[str, str]],
             file_path = data["file_path"]
             offset = data["byte_offset"]
             length = data["byte_len"]
-            _relative_below(db_path.parent, Path(file_path))
+            _safe_relpath(file_path, "stored transcript path")
+            physical_path = db_path.parent / file_path
+            _relative_below(db_path.parent, physical_path)
             entry = mapping.get(file_path)
             if entry is None:
                 raise ManifestError("chunk came from an unadmitted file")
@@ -549,13 +634,19 @@ def _membership(db_path: Path, mapping: dict[str, dict[str, str]],
             if data["source"] != expected_source or _sha(data["text"].encode("utf-8")) != content_hash:
                 raise ManifestError("chunk source or content hash mismatch")
             if file_path not in extracted:
-                extracted[file_path] = extract_file(file_path, project=data["project"], source=expected_source)
-            identity = (data["session_id"], data["uuid"], data["role"], data["text"],
-                        offset, length, data["turn_index"], content_hash, expected_source)
-            if sum((candidate.session_id, candidate.uuid, candidate.role, candidate.text,
-                    candidate.byte_offset, candidate.byte_len, candidate.turn_index,
-                    candidate.content_hash, candidate.source) == identity
-                   for candidate in extracted[file_path]) != 1:
+                if expected_source == "codex":
+                    project = project_label(codex_file_header(physical_path).cwd) or "codex"
+                else:
+                    project = physical_path.parent.name.lstrip("-").split("-")[-1]
+                extracted[file_path] = extract_file(str(physical_path), project=project, source=expected_source)
+            identity = tuple(data[column] for column in _COLS)
+            def canonical_candidate(candidate: Chunk) -> tuple[object, ...]:
+                values = []
+                for column in _COLS:
+                    value = getattr(candidate, column)
+                    values.append(file_path if column == "file_path" else value)
+                return tuple(values)
+            if sum(canonical_candidate(candidate) == identity for candidate in extracted[file_path]) != 1:
                 raise ManifestError("chunk does not exactly match final extractor output")
             if proof is None or records is None:
                 raise ManifestError("oracle uses no vector chunks")
@@ -566,7 +657,7 @@ def _membership(db_path: Path, mapping: dict[str, dict[str, str]],
             record = candidates[0]
             if record.evidence_id != entry["evidence_id"] or record.source_adapter != entry["source_adapter"]:
                 raise ManifestError("chunk lineage identity mismatch")
-            native = (entry["artifact_id"], data["session_id"], data["uuid"])
+            native = (expected_source, data["session_id"], data["uuid"])
             previous = native_cursors.setdefault(native, record.cursor)
             if previous != record.cursor:
                 raise ManifestError("native transcript identity maps to multiple public cursors")
@@ -587,6 +678,26 @@ def _profile_fingerprint_from_db(db: Any) -> str:
     return _hash(row[0], "stored experiment fingerprint")
 
 
+def _verify_physical_vectors(db_path: Path, dimension: int) -> None:
+    db = sqlite3.connect(str(db_path))
+    try:
+        db.enable_load_extension(True)
+        sqlite_vec.load(db)
+        db.enable_load_extension(False)
+        row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_chunks'").fetchone()
+        found = re.search(r"FLOAT\[(\d+)\]", row[0] if row else "")
+        if not found or int(found.group(1)) != dimension:
+            raise ManifestError("physical vector schema dimension mismatch")
+        for (blob,) in db.execute("SELECT embedding FROM vec_chunks ORDER BY chunk_id"):
+            if not isinstance(blob, bytes) or len(blob) != dimension * 4:
+                raise ManifestError("physical vector blob has wrong dimension")
+            values = struct.unpack(f"<{dimension}f", blob)
+            if not all(math.isfinite(value) for value in values):
+                raise ManifestError("physical vector blob is non-finite")
+    finally:
+        db.close()
+
+
 def _build_snapshot(profile: BuiltRecallProfile) -> tuple[object, ...]:
     return (str(profile.service_root), _profile_db_relpath(profile), profile.case_id, profile.condition,
             _stamp(profile.t0), profile.index_sha256,
@@ -594,7 +705,9 @@ def _build_snapshot(profile: BuiltRecallProfile) -> tuple[object, ...]:
             profile.oracle_corpus_sha256, profile.vector_dimension,
             profile.embedding_fingerprint.canonical() if profile.embedding_fingerprint else None,
             profile.reranker_fingerprint.canonical(), profile.settings.query_limit,
-            profile.settings.service_delay_ms, profile.settings.git_commit, profile.sealed)
+            profile.settings.service_delay_ms, profile.settings.git_commit,
+            (profile.settings.embedding_preflight.capability if profile.settings.embedding_preflight else None),
+            profile.sealed)
 
 
 def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSettings,
@@ -602,6 +715,8 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
                          reranker_or_none: RerankerBackend | None,
                          verified_lineage_or_none: VerifiedCorpusLineage | None,
                          *, indexer: Indexer = production_index_adapter) -> BuiltRecallProfile:
+    if type(layout) is not ConditionLayout or type(settings) is not RecallProfileSettings:
+        raise ManifestError("profile build received malformed public dataclasses")
     if layout.condition not in {"R2", "oracle"} or layout.sealed or layout.service_root.exists():
         raise ManifestError("profile requires a fresh unsealed R2 or oracle layout")
     _verify_layout_lock_binding(layout)
@@ -619,6 +734,7 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
         fingerprint = embedder_or_none.fingerprint
         if not isinstance(fingerprint, EmbeddingFingerprint):
             raise ManifestError("R2 embedder lacks a typed fingerprint")
+        _require_preflight(embedder_or_none, settings)
         reranker = reranker_or_none.fingerprint
         if not isinstance(reranker, RerankerFingerprint):
             raise ManifestError("R2 reranker lacks a typed fingerprint")
@@ -662,7 +778,11 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
             finally:
                 store.close()
             _check_auxiliary(db_path)
-            _entries, membership_bytes = _membership(db_path, mapping, proof, records,
+            _persist_relative_paths(db_path, layout.service_root)
+            relative_mapping = {_relative_service_path(layout.service_root, path): entry
+                                for path, entry in mapping.items()}
+            _verify_physical_vectors(db_path, fingerprint.dimension)
+            _entries, membership_bytes = _membership(db_path, relative_mapping, proof, records,
                                                       oracle=False, expected_fingerprint=fingerprint.digest)
             (layout.service_root / "MEMBERSHIP.json").write_bytes(membership_bytes)
             corpus_lineage = proof.corpus_lineage_sha256
@@ -684,7 +804,9 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
                                      layout.t0, corpus_lineage, oracle_corpus, index_digest, membership_digest,
                                      build_digest, fingerprint, reranker, vector_dimension, settings, cap)
         _BUILD_CAPABILITIES[cap] = _build_snapshot(profile)
-        _BUILD_CONTEXTS[cap] = (_canonical_digest(_inventory(layout.service_root)), proof, mapping)
+        _BUILD_CONTEXTS[cap] = (_canonical_digest(_inventory(layout.service_root)), proof,
+                                 ({_relative_service_path(layout.service_root, path): entry
+                                   for path, entry in mapping.items()} if not oracle else mapping))
         return profile
     except BaseException:
         if layout.service_root.exists():
@@ -716,7 +838,7 @@ def _fsync_tree(root: Path) -> None:
 
 
 def verify_profile_hash(profile: FrozenRecallProfile) -> bool:
-    if not isinstance(profile, FrozenRecallProfile) or not profile.sealed or not isinstance(profile.profile_sha256, str):
+    if type(profile) is not FrozenRecallProfile or not profile.sealed or not isinstance(profile.profile_sha256, str):
         return False
     try:
         snapshot = _build_snapshot(profile)
@@ -742,7 +864,7 @@ def verify_profile_hash(profile: FrozenRecallProfile) -> bool:
 
 
 def seal_profile(profile: BuiltRecallProfile) -> tuple[FrozenRecallProfile, ConditionLayout]:
-    if (not isinstance(profile, BuiltRecallProfile) or isinstance(profile, FrozenRecallProfile) or profile.sealed or
+    if (type(profile) is not BuiltRecallProfile or profile.sealed or
             _BUILD_CAPABILITIES.get(profile.build_capability) != _build_snapshot(profile)):
         raise ManifestError("profile is not a fresh verified build")
     context = _BUILD_CONTEXTS.get(profile.build_capability)
@@ -758,7 +880,8 @@ def seal_profile(profile: BuiltRecallProfile) -> tuple[FrozenRecallProfile, Cond
     if profile.condition == "R2":
         if proof is None:
             raise ManifestError("R2 profile lost its verified lineage")
-        _verify_service_lineage(proof, mapping)
+        _verify_service_lineage(proof, mapping, profile.service_root)
+        _verify_physical_vectors(profile.db_path, profile.vector_dimension or 0)
         _entries, membership_bytes = _membership(profile.db_path, mapping, proof,
                                                   {record.artifact_id: [item for item in proof.records if item.artifact_id == record.artifact_id]
                                                    for record in proof.records}, oracle=False,
@@ -790,6 +913,55 @@ def seal_profile(profile: BuiltRecallProfile) -> tuple[FrozenRecallProfile, Cond
     return frozen, sealed_layout
 
 
+class _QueryCursor:
+    def __init__(self, cursor: Any, service_root: Path):
+        self._cursor = cursor
+        self._service_root = service_root
+        self.description = cursor.description
+
+    def _row(self, row: Any) -> Any:
+        if row is None or self.description is None:
+            return row
+        values = list(row)
+        for index, column in enumerate(self.description):
+            if column[0] in {"path", "file_path"} and isinstance(values[index], str):
+                values[index] = str(self._service_root / _safe_relpath(values[index], "stored query path"))
+        return tuple(values)
+
+    def fetchone(self) -> Any:
+        return self._row(self._cursor.fetchone())
+
+    def fetchall(self) -> list[Any]:
+        return [self._row(row) for row in self._cursor.fetchall()]
+
+    def __iter__(self):
+        for row in self._cursor:
+            yield self._row(row)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+
+class _QueryConnection:
+    def __init__(self, connection: Any, service_root: Path):
+        self._connection = connection
+        self._service_root = service_root
+
+    def _parameter(self, value: object) -> object:
+        if isinstance(value, str):
+            root = str(self._service_root) + os.sep
+            if value.startswith(root):
+                return _safe_relpath(value[len(root):], "query parameter path")
+        return value
+
+    def execute(self, sql: str, parameters: tuple[object, ...] | list[object] = ()) -> _QueryCursor:
+        return _QueryCursor(self._connection.execute(sql, tuple(self._parameter(value) for value in parameters)),
+                            self._service_root)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._connection, name)
+
+
 class ExperimentQueryStore:
     """Read-only profile DB handle. It intentionally has no Store API for writes."""
 
@@ -808,16 +980,18 @@ class ExperimentQueryStore:
                 raise ManifestError("query embedding fingerprint mismatch")
             if query_embedder.fingerprint.dimension != profile.vector_dimension:
                 raise ManifestError("query vector dimension mismatch")
-        _check_auxiliary(profile.db_path)
-        uri = "file:" + quote(str(profile.db_path), safe="/") + "?mode=ro&immutable=1"
-        self.db = sqlite3.connect(uri, uri=True)
-        self.db.enable_load_extension(True)
-        sqlite_vec.load(self.db)
-        self.db.enable_load_extension(False)
-        self.db.execute("PRAGMA query_only=ON")
-        if self.db.execute("PRAGMA query_only").fetchone()[0] != 1:
-            self.db.close()
+        db_path = _served_db_path(profile)
+        _check_auxiliary(db_path)
+        uri = "file:" + quote(str(db_path), safe="/") + "?mode=ro&immutable=1"
+        self._conn = sqlite3.connect(uri, uri=True)
+        self._conn.enable_load_extension(True)
+        sqlite_vec.load(self._conn)
+        self._conn.enable_load_extension(False)
+        self._conn.execute("PRAGMA query_only=ON")
+        if self._conn.execute("PRAGMA query_only").fetchone()[0] != 1:
+            self._conn.close()
             raise ManifestError("query-only pragma was not accepted")
+        self.db = _QueryConnection(self._conn, profile.service_root)
         self.profile = profile
         self._assert_dimension()
 
@@ -827,7 +1001,7 @@ class ExperimentQueryStore:
         row = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_chunks'").fetchone()
         found = re.search(r"FLOAT\[(\d+)\]", row[0] if row else "")
         if not found or int(found.group(1)) != self.profile.vector_dimension:
-            self.db.close()
+            self._conn.close()
             raise ManifestError("profile physical vector dimension mismatch")
 
     # The replay service is intentionally compatible with the read surface used
@@ -857,11 +1031,11 @@ class ExperimentQueryStore:
         raise RuntimeError("experiment query stores never commit")
 
     def close(self) -> None:
-        self.db.close()
+        self._conn.close()
 
 
 def open_query_only_profile(profile: FrozenRecallProfile,
                             query_embedder_or_none: EmbeddingBackend | None) -> ExperimentQueryStore:
-    if not isinstance(profile, FrozenRecallProfile):
+    if type(profile) is not FrozenRecallProfile:
         raise ManifestError("a writable profile cannot be served")
     return ExperimentQueryStore(profile, query_embedder_or_none)
