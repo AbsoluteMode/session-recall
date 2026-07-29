@@ -22,6 +22,7 @@ import stat
 import struct
 from typing import Any, Callable, Protocol
 from urllib.parse import quote
+from urllib.parse import urlparse
 
 import sqlite_vec
 
@@ -169,6 +170,38 @@ class RecallProfileSettings:
 
 
 ProfileSettings = RecallProfileSettings
+
+
+@dataclass(frozen=True)
+class EmbeddingPreflight:
+    """Offline admission receipt for a Phase-B loopback embedding backend."""
+    model_digest: str
+    cache_marker: Path
+    loopback_url: str | None = None
+
+    def __post_init__(self) -> None:
+        _hash(self.model_digest, "preflight model digest")
+        if not isinstance(self.cache_marker, Path):
+            raise ManifestError("invalid embedding cache marker")
+        if self.loopback_url is not None:
+            parsed = urlparse(self.loopback_url)
+            if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}:
+                raise ManifestError("embedding backend is not pinned to loopback")
+
+
+def preflight_embedding_backend(embedder: EmbeddingBackend, receipt: EmbeddingPreflight) -> None:
+    """Verify an already-cached digest without contacting the backend.
+
+    The receipt is evaluator configuration; this function never constructs a
+    client, opens a socket, follows redirects, or downloads a model.
+    """
+    if not isinstance(embedder, object) or not isinstance(getattr(embedder, "fingerprint", None), EmbeddingFingerprint):
+        raise ManifestError("preflight requires a typed embedding backend")
+    if embedder.fingerprint.model_digest != receipt.model_digest:
+        raise ManifestError("cached model digest does not match embedding backend")
+    marker = receipt.cache_marker
+    if (not marker.is_file() or marker.is_symlink() or marker.read_text(encoding="utf-8").strip() != receipt.model_digest):
+        raise ManifestError("pinned embedding model is not present in the local cache")
 
 
 class ExperimentBuildStore(Store):

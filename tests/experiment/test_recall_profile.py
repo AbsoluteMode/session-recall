@@ -15,9 +15,11 @@ from session_recall.experiment.recall_profile import (
     NONE_RERANKER,
     EmbeddingFingerprint,
     ExperimentBuildStore,
+    EmbeddingPreflight,
     RecallProfileSettings,
     build_frozen_profile,
     open_query_only_profile,
+    preflight_embedding_backend,
     seal_profile,
     verify_profile_hash,
 )
@@ -169,3 +171,16 @@ def test_seal_rejects_service_corpus_replacement_after_build(tmp_path):
     source.write_bytes(source.read_bytes().replace(b"prior context", b"forged context"))
     with pytest.raises(ManifestError, match="changed after the verified build"):
         seal_profile(built)
+
+
+def test_embedding_preflight_is_cache_only_and_loopback_pinned(tmp_path):
+    embedder = _Embedder()
+    marker = tmp_path / "cache-ready"
+    marker.write_text(embedder.fingerprint.model_digest)
+    preflight_embedding_backend(embedder, EmbeddingPreflight(
+        embedder.fingerprint.model_digest, marker, "http://127.0.0.1:11434"))
+    with pytest.raises(ManifestError):
+        preflight_embedding_backend(embedder, EmbeddingPreflight(
+            _sha(b"different"), marker, "http://127.0.0.1:11434"))
+    with pytest.raises(ManifestError):
+        EmbeddingPreflight(embedder.fingerprint.model_digest, marker, "https://example.com")
