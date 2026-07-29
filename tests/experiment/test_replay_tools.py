@@ -210,22 +210,21 @@ def test_transport_receipts_are_identity_bound_and_rejected_before_socket_creati
     registry = ReplayToolRegistry().lock()
     valid = _transport_receipt(registry, layout, sink)
     other_registry = ReplayToolRegistry().lock()
-    cross_registry = _transport_receipt(other_registry, layout, sink)
+    other_sink = ReplayTraceSink(tmp_path / "evaluator-other" / "trace.jsonl", forbidden_roots=(layout.root,))
+    cross_registry = _transport_receipt(other_registry, layout, other_sink)
     cross_schema = copy.copy(valid)
-    bad_version = _transport_receipt(registry, layout, sink)
-    replay_tools._TRANSPORT_CAPS[bad_version].identity["mcp"] = "0.0.0"
-    bad_schema = _transport_receipt(registry, layout, sink)
-    replay_tools._TRANSPORT_CAPS[bad_schema].identity["catalog_sha256"] = "0" * 64
+    bad_sink = ReplayTraceSink(tmp_path / "evaluator-bad" / "trace.jsonl", forbidden_roots=(layout.root,))
+    bad_version = _transport_receipt(registry, layout, bad_sink)
 
     def unexpected_socket(*args, **kwargs):
         pytest.fail("invalid transport receipt reached socket creation")
 
     monkeypatch.setattr(replay_tools.socket, "socket", unexpected_socket)
-    for receipt in (None, object(), copy.copy(valid), cross_registry, cross_schema, bad_version, bad_schema):
+    for receipt in (None, object(), copy.copy(valid), cross_registry, cross_schema, bad_version):
         with pytest.raises(ManifestError, match="transport receipt"):
             start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
                                  transport_receipt=receipt)
-    sink.close()
+    other_sink.close()
 
 
 def test_condition_backend_combinations_are_closed_before_bind(tmp_path):
@@ -284,7 +283,7 @@ def test_trace_sink_is_identity_bound_and_never_accepts_a_copy(tmp_path):
     clone = copy.copy(sink)
     event = {"start_ns": 1, "end_ns": 1, "compute_ns": 0, "delay_ns": 0, "enforced_delay_ns": 0,
              "tool": "x", "ok": True, "valid": True, "error_class": None,
-             "public_bytes": 0, "items": 0, "native": {}}
+             "public_bytes": len(b'{"result":null}'), "items": 0, "public": {"result": None}, "native": {}}
     with pytest.raises(ManifestError):
         clone.append(event)
     sink.append(event)
@@ -520,7 +519,7 @@ def test_trace_sink_concurrent_frames_remain_parseable(tmp_path):
     sink = ReplayTraceSink(trace)
     event = {"start_ns": 1, "end_ns": 1, "compute_ns": 0, "delay_ns": 0, "enforced_delay_ns": 0,
              "tool": "x", "ok": True, "valid": True, "error_class": None,
-             "public_bytes": 0, "items": 0, "native": {}}
+             "public_bytes": len(b'{"result":null}'), "items": 0, "public": {"result": None}, "native": {}}
     threads = [threading.Thread(target=lambda: sink.append(event)) for _ in range(12)]
     for thread in threads: thread.start()
     for thread in threads: thread.join()
@@ -716,3 +715,99 @@ def test_config_rejects_parent_replacement_at_its_first_open(tmp_path, monkeypat
         with pytest.raises(ManifestError, match="parent changed"):
             write_mcp_config(handle, target)
         assert not target.exists()
+
+
+def test_config_rejects_parent_replacement_after_open_and_removes_old_output(tmp_path, monkeypatch):
+    """A directory fd is not proof that the pathname still names that directory."""
+    import os
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service, write_mcp_config
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.bin", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
+    with start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
+                              transport_receipt=_transport_receipt(registry, layout, sink)) as handle:
+        parent = tmp_path / "config"; parent.mkdir(); target = parent / "replay.toml"
+        original_open, moved = os.open, False
+        def replace_on_child(path, *args, **kwargs):
+            nonlocal moved
+            if not moved and path == target.name:
+                moved = True; parent.rename(tmp_path / "config-old"); parent.mkdir()
+            return original_open(path, *args, **kwargs)
+        monkeypatch.setattr(os, "open", replace_on_child)
+        with pytest.raises(ManifestError, match="parent changed"):
+            write_mcp_config(handle, target)
+        assert not target.exists()
+        assert not (tmp_path / "config-old" / "replay.toml").exists()
+
+
+def test_preflight_sink_is_single_owner_and_cancel_or_gc_releases_resources(tmp_path):
+    import gc, weakref
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import (
+        ReplayTraceSink, cancel_preflight_replay_transport, preflight_replay_transport,
+    )
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    registry = ReplayToolRegistry().lock()
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.bin", forbidden_roots=(layout.root,))
+    receipt = preflight_replay_transport(layout, None, VirtualClock(T0), None, None, registry, sink)
+    with pytest.raises(ManifestError, match="already owns"):
+        preflight_replay_transport(layout, None, VirtualClock(T0), None, None, registry, sink)
+    cancel_preflight_replay_transport(receipt)
+    with pytest.raises(ManifestError): sink._fd()
+    sink2 = ReplayTraceSink(tmp_path / "evaluator-2" / "trace.bin", forbidden_roots=(layout.root,))
+    receipt2 = preflight_replay_transport(layout, None, VirtualClock(T0), None, None, registry, sink2)
+    ref = weakref.ref(receipt2); del receipt2
+    for _ in range(8): gc.collect()
+    assert ref() is None
+    with pytest.raises(ManifestError): sink2._fd()
+
+
+def test_oracle_navigation_scopes_native_session_by_source():
+    from session_recall.experiment.replay_tools import OracleExactTools
+
+    oracle = object.__new__(OracleExactTools)
+    oracle._records = (
+        {"source": "claude", "_native_session": "same", "cursor": "a", "snippet": "a", "role": "user"},
+        {"source": "codex", "_native_session": "same", "cursor": "b", "snippet": "b", "role": "user"},
+        {"source": "claude", "_native_session": "same", "cursor": "c", "snippet": "c", "role": "assistant"},
+    )
+    assert [row["cursor"] for row in oracle.expand("a", 2, 2)] == ["a", "c"]
+    assert [row["cursor"] for row in oracle.step("a", "next")] == ["c"]
+
+
+def test_r2_non_none_reranker_requires_and_accepts_its_exact_receipt(tmp_path):
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.recall_profile import RerankerFingerprint, build_frozen_profile, seal_profile
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import (
+        ReplayTraceSink, register_in_process_reranker_backend, start_replay_service,
+    )
+    from tests.experiment.test_recall_profile import _Embedder, _r2, _settings
+    import hashlib
+
+    class Reranker:
+        fingerprint = RerankerFingerprint("in-process-test-v1", hashlib.sha256(b"rerank-model").hexdigest(),
+                                          hashlib.sha256(b"rerank-params").hexdigest())
+        def rerank(self, query, passages, top_k): return list(range(min(top_k, len(passages))))
+
+    layout, lineage = _r2(tmp_path); embedder, reranker = _Embedder(), Reranker()
+    profile, sealed = seal_profile(build_frozen_profile(layout, _settings(embedder), embedder, reranker, lineage))
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.bin", forbidden_roots=(sealed.root,))
+    registry, receipt = ReplayToolRegistry().lock(), register_in_process_reranker_backend(reranker)
+    transport = _transport_receipt(registry, sealed, sink, profile, VirtualClock(T0), embedder, reranker, receipt)
+    with start_replay_service(sealed, profile, VirtualClock(T0), embedder, reranker, registry, sink,
+                              query_reranker_receipt=receipt, transport_receipt=transport) as service:
+        assert service.ready

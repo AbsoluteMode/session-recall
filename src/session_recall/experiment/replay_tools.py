@@ -50,7 +50,7 @@ from .recall_profile import (
     open_query_only_profile,
     verify_profile_hash,
 )
-from .replay_core import LiteralReplay, ReplayToolRegistry, build_replay_core
+from .replay_core import LiteralReplay, ReplayToolRegistry, _thaw_json, build_replay_core
 
 
 _HASH = __import__("re").compile(r"^[0-9a-f]{64}$")
@@ -66,14 +66,14 @@ _SINK_CAPS: dict[str, tuple["ReplayTraceSink", int, int]] = {}
 _RERANKER_CAPS: dict[str, tuple[object, str]] = {}
 _SINK_LOCKS: dict[str, threading.Lock] = {}
 _LIVE_SINKS: set[str] = set()
-_LIVE_TRANSPORTS: set["_TransportReceipt"] = set()
-_TRANSPORT_BINDINGS: dict["_TransportReceipt", dict[str, object]] = {}
+_LIVE_TRANSPORTS: weakref.WeakSet["_TransportReceipt"] = weakref.WeakSet()
+_PREFLIGHT_SINKS: set[str] = set()
 
 
 class _TransportReceipt:
     """An evaluator capability whose identity, not printable value, is trusted."""
 
-    __slots__ = ("_nonce",)
+    __slots__ = ("_nonce", "__weakref__")
 
     def __init__(self, nonce: str) -> None:
         self._nonce = nonce
@@ -83,6 +83,14 @@ class _TransportReceipt:
 
     def __deepcopy__(self, memo: dict[int, object]) -> "_TransportReceipt":
         return type(self)(self._nonce)
+
+
+@dataclass(frozen=True)
+class _TransportSeal:
+    """Canonical, immutable statement of everything a receipt authorizes."""
+
+    digest: str
+    values: bytes
 
 
 @dataclass
@@ -106,11 +114,11 @@ class _PreflightDescriptor:
     app: FastMCP
     asgi: object
     catalog_sha256: str
-    identity: dict[str, object]
+    seal: _TransportSeal
     claimed: bool = False
 
 
-_TRANSPORT_CAPS: dict[_TransportReceipt, _PreflightDescriptor] = {}
+_TRANSPORT_CAPS: weakref.WeakKeyDictionary[_TransportReceipt, _PreflightDescriptor] = weakref.WeakKeyDictionary()
 
 
 def register_in_process_reranker_backend(backend: object) -> str:
@@ -332,7 +340,7 @@ class ReplayTraceSink:
     def append(self, event: object) -> None:
         if type(event) is not dict:
             raise ManifestError("invalid replay trace event")
-        required = {"start_ns", "end_ns", "compute_ns", "delay_ns", "enforced_delay_ns", "tool", "ok", "valid", "error_class", "public_bytes", "items", "native"}
+        required = {"start_ns", "end_ns", "compute_ns", "delay_ns", "enforced_delay_ns", "tool", "ok", "valid", "error_class", "public_bytes", "items", "public", "native"}
         if not required.issubset(event):
             raise ManifestError("invalid replay trace event")
         for key in ("start_ns", "end_ns", "compute_ns", "delay_ns", "enforced_delay_ns", "public_bytes", "items"):
@@ -342,6 +350,9 @@ class ReplayTraceSink:
         if (type(event["tool"]) is not str or type(event["ok"]) is not bool or type(event["valid"]) is not bool
                 or event["error_class"] is not None and type(event["error_class"]) is not str or type(event["native"]) is not dict):
             raise ManifestError("invalid replay trace event")
+        _validate_public(event["public"])
+        if len(_canonical(event["public"], "trace public payload")) != event["public_bytes"]:
+            raise ManifestError("invalid replay trace public payload")
         payload = _canonical(event, "replay trace")
         data = len(payload).to_bytes(8, "big") + payload
         try:
@@ -783,15 +794,16 @@ class OracleExactTools:
 
     def expand(self, cursor: object, before: object = 2, after: object = 2) -> list[dict[str, object]]:
         before = _exact_int(before, "expand before", maximum=20); after = _exact_int(after, "expand after", maximum=20)
-        current = self._find(cursor); session = current["_native_session"]
-        records = [item for item in self._records if item["_native_session"] == session]
+        current = self._find(cursor); session = (current["source"], current["_native_session"])
+        records = [item for item in self._records if (item["source"], item["_native_session"]) == session]
         pos = records.index(current)
         return [self._public(item) for item in records[max(0, pos-before):pos+after+1]]
 
     def step(self, cursor: object, direction: object, count: object = 1) -> list[dict[str, object]]:
         if direction not in {"next", "prev"}: raise ManifestError("invalid step direction")
         count = _exact_int(count, "step count", maximum=20); current = self._find(cursor)
-        records = [item for item in self._records if item["_native_session"] == current["_native_session"]]; pos = records.index(current)
+        session = (current["source"], current["_native_session"])
+        records = [item for item in self._records if (item["source"], item["_native_session"]) == session]; pos = records.index(current)
         pos = pos + count if direction == "next" else pos - count
         return [] if pos < 0 or pos >= len(records) else [self._public(records[pos])]
 
@@ -928,6 +940,40 @@ def _catalog_hash(tools: list[object]) -> str:
     return _sha(_canonical(sorted(rendered, key=lambda item: item["name"]), "MCP tool catalog"))
 
 
+def _function_seal(function: object) -> tuple[int, str | None]:
+    """Pin both the callable object and its bytecode when available."""
+    code = getattr(function, "__code__", None)
+    payload = getattr(code, "co_code", None)
+    return id(function), _sha(payload) if type(payload) is bytes else None
+
+
+def _transport_seal(layout: ConditionLayout, profile: FrozenRecallProfile | None,
+                    clock: VirtualClock, embedder: object | None, reranker: object | None,
+                    reranker_receipt: object, registry: ReplayToolRegistry,
+                    host: str, port: int, delay: int, app: FastMCP,
+                    catalog: str) -> _TransportSeal:
+    """Recompute the exact immutable authorization statement before bind."""
+    listed = _run_async(app.list_tools())
+    actual_catalog = _catalog_hash(listed)
+    values = {
+        "layout": (id(layout), layout.seal_sha256, layout.condition, layout.profile_hash),
+        "profile": None if profile is None else (
+            id(profile), profile.profile_sha256, profile.index_sha256,
+            profile.membership_sha256, profile.corpus_lineage_sha256,
+            profile.oracle_corpus_sha256, profile.embedding_fingerprint.digest if profile.embedding_fingerprint else None,
+            profile.reranker_fingerprint.digest, profile.settings.service_delay_ms,
+        ),
+        "clock": _stamp(clock.now), "embedder": (id(embedder), getattr(getattr(embedder, "fingerprint", None), "digest", None)),
+        "reranker": (id(reranker), getattr(getattr(reranker, "fingerprint", None), "digest", None), reranker_receipt),
+        "registry": (id(registry), registry.digest.sha256), "host": host, "port": port,
+        "path": "/mcp", "delay_ms": delay, "catalog": (catalog, actual_catalog),
+        "mcp": _package_version("mcp"), "uvicorn": _package_version("uvicorn"),
+        "serve": _function_seal(uvicorn.Server.serve),
+    }
+    encoded = _canonical(values, "transport seal")
+    return _TransportSeal(_sha(encoded), encoded)
+
+
 def _sleep_additive(delay_ms: int) -> int:
     """Enforce the configured delay *after* work, never as a deadline.
 
@@ -981,7 +1027,8 @@ def _create_app(core: LiteralReplay, tools: object | None, sink: ReplayTraceSink
         finally:
             end_compute = time.monotonic_ns(); enforced = _sleep_additive(delay_ms); end = time.monotonic_ns()
             try:
-                public_bytes = len(_canonical(locals().get("result", {"error": "invalid replay call"}), "trace public result"))
+                trace_public = locals().get("public", {"error": "invalid replay call"})
+                public_bytes = len(_canonical(trace_public, "trace public result"))
                 items = len(result) if type(locals().get("result")) is list else 1
             except Exception:
                 public_bytes, items = 0, 0
@@ -989,7 +1036,8 @@ def _create_app(core: LiteralReplay, tools: object | None, sink: ReplayTraceSink
                 sink.append({"start_ns": start, "end_ns": end, "compute_ns": end_compute-start,
                              "delay_ns": enforced, "enforced_delay_ns": enforced,
                              "tool": name, "ok": ok, "valid": ok, "error_class": native.get("error_class"),
-                             "public_bytes": public_bytes, "items": items, "native": native, **trace_identity})
+                             "public_bytes": public_bytes, "items": items, "public": trace_public,
+                             "native": native, **trace_identity})
             except Exception:
                 invalid = True
                 raise ManifestError("replay trace append invalidated service")
@@ -1011,6 +1059,34 @@ def _create_app(core: LiteralReplay, tools: object | None, sink: ReplayTraceSink
                    "properties": {"error": {"type": "string"}}, "required": ["error"]}
         registered.__dict__["output_schema"] = {"oneOf": [success, failure]}
         registered.parameters = schema
+    scalar_string = {"type": "string"}
+    nullable_string = {"type": ["string", "null"]}
+    nullable_integer = {"type": ["integer", "null"]}
+    list_item = {"type": "object", "additionalProperties": False, "properties": {
+        "evidence_id": scalar_string, "path": scalar_string, "size": {"type": "integer"}, "sha256": scalar_string},
+        "required": ["evidence_id", "path", "size", "sha256"]}
+    search_item = {"type": "object", "additionalProperties": False, "properties": {
+        "evidence_id": scalar_string, "path": scalar_string, "byte_offset": {"type": "integer"},
+        "line": {"type": "integer"}, "preview": scalar_string},
+        "required": ["evidence_id", "path", "byte_offset", "line", "preview"]}
+    envelope = lambda item: {"type": "object", "additionalProperties": False, "properties": {
+        "schema_version": {"type": "integer"}, "items": {"type": "array", "items": item},
+        "truncated": {"type": "boolean"}, "next": nullable_string},
+        "required": ["schema_version", "items", "truncated", "next"]}
+    read_output = {"type": "object", "additionalProperties": False, "properties": {
+        "schema_version": {"type": "integer"}, "evidence_id": scalar_string, "path": scalar_string,
+        "text": scalar_string, "start_byte": {"type": "integer"}, "end_byte": {"type": "integer"},
+        "eof": {"type": "boolean"}, "next_byte": nullable_integer},
+        "required": ["schema_version", "evidence_id", "path", "text", "start_byte", "end_byte", "eof", "next_byte"]}
+    time_output = {"type": "object", "additionalProperties": False, "properties": {
+        "schema_version": {"type": "integer"}, "timestamp": scalar_string, "epoch": {"type": "integer"}},
+        "required": ["schema_version", "timestamp", "epoch"]}
+    # The registered fixture schemas are already closed declarative contracts.
+    outputs = [_thaw_json(spec.output_schema) for spec in core._state().specs.values()]
+    inputs = [_thaw_json(spec.input_schema) for spec in core._state().specs.values()]
+    invocation_output = {"type": "object", "additionalProperties": False, "properties": {
+        "schema_version": {"type": "integer"}, "tool": scalar_string,
+        "output": {"oneOf": outputs}}, "required": ["schema_version", "tool", "output"]}
     @app.tool(name="list_files", description="List sealed replay files.")
     def list_files(**arguments: Any) -> dict[str, object]: return guarded("list_files", lambda: core.list_files(**exact(arguments, {"area", "prefix", "after", "limit"}, {"area"})).canonical())
     @app.tool(name="read_file", description="Read a sealed replay file.")
@@ -1035,11 +1111,11 @@ def _create_app(core: LiteralReplay, tools: object | None, sink: ReplayTraceSink
     # Override FastMCP's broad ``**kwargs`` schema only after replacing its
     # argument model.  The SDK therefore advertises exact contracts but never
     # gets to format raw invalid input before ``guarded`` sees it.
-    configure("list_files", {"type":"object","properties":{"area":{"type":"string"},"prefix":{"type":"string"},"after":{"type":["string","null"]},"limit":{"type":"integer"}},"required":["area"],"additionalProperties":False})
-    configure("read_file", {"type":"object","properties":{"area":{"type":"string"},"path":{"type":"string"},"start_byte":{"type":"integer"},"max_bytes":{"type":"integer"}},"required":["area","path"],"additionalProperties":False})
-    configure("literal_search", {"type":"object","properties":{"area":{"type":"string"},"query":{"type":"string"},"path_prefix":{"type":"string"},"after":{"type":["string","null"]},"limit":{"type":"integer"}},"required":["area","query"],"additionalProperties":False})
-    configure("current_time", {"type":"object","properties":{},"additionalProperties":False})
-    configure("replay_invoke", {"type":"object","properties":{"name":{"type":"string"},"input":{"type":"object"}},"required":["name","input"],"additionalProperties":False})
+    configure("list_files", {"type":"object","properties":{"area":{"type":"string"},"prefix":{"type":"string"},"after":{"type":["string","null"]},"limit":{"type":"integer"}},"required":["area"],"additionalProperties":False}, envelope(list_item))
+    configure("read_file", {"type":"object","properties":{"area":{"type":"string"},"path":{"type":"string"},"start_byte":{"type":"integer"},"max_bytes":{"type":"integer"}},"required":["area","path"],"additionalProperties":False}, read_output)
+    configure("literal_search", {"type":"object","properties":{"area":{"type":"string"},"query":{"type":"string"},"path_prefix":{"type":"string"},"after":{"type":["string","null"]},"limit":{"type":"integer"}},"required":["area","query"],"additionalProperties":False}, envelope(search_item))
+    configure("current_time", {"type":"object","properties":{},"additionalProperties":False}, time_output)
+    configure("replay_invoke", {"type":"object","properties":{"name":{"type":"string"},"input":{"oneOf": inputs}},"required":["name","input"],"additionalProperties":False}, invocation_output)
     if tools is not None:
         evidence = {"type": "object", "additionalProperties": False,
                     "properties": {"evidence_id": {"type": "string"}, "cursor": {"type": "string"},
@@ -1105,8 +1181,8 @@ def _validate_start_arguments(layout: ConditionLayout, profile: FrozenRecallProf
 def _release_preflight(receipt: _TransportReceipt, descriptor: _PreflightDescriptor,
                        *, close_sink: bool) -> None:
     _TRANSPORT_CAPS.pop(receipt, None)
-    _TRANSPORT_BINDINGS.pop(receipt, None)
     _LIVE_TRANSPORTS.discard(receipt)
+    _PREFLIGHT_SINKS.discard(descriptor.sink._capability)
     _LIVE_SINKS.discard(descriptor.sink._capability)
     try:
         if descriptor.store is not None:
@@ -1115,6 +1191,31 @@ def _release_preflight(receipt: _TransportReceipt, descriptor: _PreflightDescrip
         try: descriptor.core.close()
         finally:
             if close_sink:
+                descriptor.sink.close()
+
+
+def cancel_preflight_replay_transport(receipt: object) -> None:
+    """Explicitly abandon an unused preflight and release evaluator resources."""
+    descriptor = _TRANSPORT_CAPS.get(receipt) if type(receipt) is _TransportReceipt else None
+    if descriptor is None or descriptor.claimed:
+        raise ManifestError("transport receipt is not an unused evaluator receipt")
+    _release_preflight(receipt, descriptor, close_sink=True)
+
+
+def _abandon_preflight(receipt_ref: weakref.ReferenceType[_TransportReceipt], descriptor: _PreflightDescriptor) -> None:
+    """Receipt GC must not retain an unstarted store/core/sink indefinitely."""
+    receipt = receipt_ref()
+    if receipt is not None:
+        _release_preflight(receipt, descriptor, close_sink=True)
+    elif not descriptor.claimed:
+        _PREFLIGHT_SINKS.discard(descriptor.sink._capability)
+        try:
+            if descriptor.store is not None:
+                descriptor.store.close()
+        finally:
+            try:
+                descriptor.core.close()
+            finally:
                 descriptor.sink.close()
 
 
@@ -1136,6 +1237,8 @@ def preflight_replay_transport(layout: ConditionLayout, profile_or_none: FrozenR
                                   query_reranker_receipt)
     delay = _validate_start_arguments(layout, profile_or_none, clock, query_embedder_or_none,
                                       query_reranker_or_none, replay_registry, trace_sink, host, port)
+    if trace_sink._capability in _PREFLIGHT_SINKS or trace_sink._capability in _LIVE_SINKS:
+        raise ManifestError("trace sink already owns a preflight or live replay service")
     trace_sink._fd()
     core: LiteralReplay | None = None
     store: ExperimentQueryStore | None = None
@@ -1164,18 +1267,20 @@ def preflight_replay_transport(layout: ConditionLayout, profile_or_none: FrozenR
         }
         trace_identity = {**identity, "transport_schema_sha256": "pending"}
         app, catalog = _create_app(core, tools, trace_sink, delay, trace_identity)
-        identity["catalog_sha256"] = catalog
         identity["transport_schema_sha256"] = catalog
         trace_identity["transport_schema_sha256"] = catalog
         # The ASGI object is built before bind too, so the service thread has
         # no hidden bootstrap work besides the controlled Uvicorn loop.
         asgi = app.streamable_http_app()
         receipt = _TransportReceipt(secrets.token_urlsafe(32))
+        seal = _transport_seal(layout, profile_or_none, clock, query_embedder_or_none,
+            query_reranker_or_none, query_reranker_receipt, replay_registry, host, port, delay, app, catalog)
         descriptor = _PreflightDescriptor(layout, profile_or_none, clock, query_embedder_or_none,
             query_reranker_or_none, query_reranker_receipt, replay_registry, trace_sink, host, port,
-            delay, core, store, tools, app, asgi, catalog, identity)
+            delay, core, store, tools, app, asgi, catalog, seal)
         _TRANSPORT_CAPS[receipt] = descriptor
-        _TRANSPORT_BINDINGS[receipt] = dict(identity)
+        _PREFLIGHT_SINKS.add(trace_sink._capability)
+        weakref.finalize(receipt, _abandon_preflight, weakref.ref(receipt), descriptor)
         return receipt
     except BaseException as exc:
         if store is not None:
@@ -1194,22 +1299,29 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
                          trace_sink: ReplayTraceSink, *, host: str = "127.0.0.1", port: int = 0,
                          query_reranker_receipt: object = None, transport_receipt: object = None) -> ReplayServiceHandle:
     descriptor = _require_transport_receipt(transport_receipt)
-    # Compare every mutable caller input with the preflight descriptor.  Do
-    # not upgrade or rewrite a receipt here.
-    if (descriptor.layout is not layout or descriptor.profile is not profile_or_none or type(clock) is not VirtualClock or descriptor.clock.now != clock.now
-            or descriptor.embedder is not query_embedder_or_none or descriptor.reranker is not query_reranker_or_none
-            or descriptor.reranker_receipt != query_reranker_receipt or descriptor.registry is not replay_registry
-            or descriptor.sink is not trace_sink or descriptor.host != host or descriptor.port != port):
-        raise ManifestError("transport receipt is not evaluator-issued or changed")
-    delay = _validate_start_arguments(layout, profile_or_none, clock, query_embedder_or_none,
-                                      query_reranker_or_none, replay_registry, trace_sink, host, port)
-    if delay != descriptor.delay_ms or not verify_layout_hash(layout) or (profile_or_none is not None and not verify_profile_hash(profile_or_none)):
-        raise ManifestError("transport receipt is not evaluator-issued or changed")
-    if descriptor.identity.get("catalog_sha256") != descriptor.catalog_sha256 or descriptor.identity.get("registry_digest") != replay_registry.digest.sha256 or descriptor.identity.get("t0") != _stamp(clock.now) or descriptor.identity.get("mcp") != _package_version("mcp") or descriptor.identity.get("uvicorn") != _package_version("uvicorn"):
-        raise ManifestError("transport receipt is not evaluator-issued or changed")
-    trace_sink._fd()
-    if transport_receipt in _LIVE_TRANSPORTS or trace_sink._capability in _LIVE_SINKS:
-        raise ManifestError("replay transport receipt or trace sink is already owned by a live service")
+    try:
+        # Compare every mutable caller input with the preflight descriptor.  Do
+        # not upgrade or rewrite a receipt here.
+        if (descriptor.layout is not layout or descriptor.profile is not profile_or_none or type(clock) is not VirtualClock or descriptor.clock.now != clock.now
+                or descriptor.embedder is not query_embedder_or_none or descriptor.reranker is not query_reranker_or_none
+                or descriptor.reranker_receipt != query_reranker_receipt or descriptor.registry is not replay_registry
+                or descriptor.sink is not trace_sink or descriptor.host != host or descriptor.port != port):
+            raise ManifestError("transport receipt is not evaluator-issued or changed")
+        delay = _validate_start_arguments(layout, profile_or_none, clock, query_embedder_or_none,
+                                          query_reranker_or_none, replay_registry, trace_sink, host, port)
+        if delay != descriptor.delay_ms or not verify_layout_hash(layout) or (profile_or_none is not None and not verify_profile_hash(profile_or_none)):
+            raise ManifestError("transport receipt is not evaluator-issued or changed")
+        current_seal = _transport_seal(layout, profile_or_none, clock, query_embedder_or_none,
+            query_reranker_or_none, query_reranker_receipt, replay_registry, host, port, delay,
+            descriptor.app, descriptor.catalog_sha256)
+        if current_seal != descriptor.seal:
+            raise ManifestError("transport receipt is not evaluator-issued or changed")
+        trace_sink._fd()
+        if transport_receipt in _LIVE_TRANSPORTS or trace_sink._capability in _LIVE_SINKS:
+            raise ManifestError("replay transport receipt or trace sink is already owned by a live service")
+    except BaseException:
+        _release_preflight(transport_receipt, descriptor, close_sink=True)
+        raise
     sock: socket.socket | None = None
     server: uvicorn.Server | None = None
     thread: threading.Thread | None = None
@@ -1232,7 +1344,9 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
                 if descriptor.store is not None:
                     try: descriptor.store.release_replay_owner()
                     except BaseException as exc: boot_error.append(exc)
-        thread = threading.Thread(target=serve, daemon=False); thread.start()
+        # The controller must remain bounded even if an injected server loop
+        # ignores Uvicorn's cooperative shutdown flag.
+        thread = threading.Thread(target=serve, daemon=True); thread.start()
         if not entered.wait(5):
             raise ManifestError("replay service startup timed out")
         if boot_error: raise ManifestError("replay service startup failed") from boot_error[0]
@@ -1242,14 +1356,14 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
             url, actual_port, server, sock, thread, descriptor.core, descriptor.store, trace_sink, True, versions, transport_receipt)
         return ReplayServiceHandle(state)
     except BaseException as exc:
-        if server is not None: server.should_exit = True
+        if server is not None:
+            server.should_exit = True
+            server.force_exit = True
         if sock is not None:
             try: sock.close()
             except OSError: pass
         if thread is not None:
-            # Never close a store/core below an active service thread.  This
-            # loop is only reached after a controlled no-bootstrap serve path.
-            while thread.is_alive(): thread.join(timeout=.1)
+            thread.join(timeout=1)
         _release_preflight(transport_receipt, descriptor, close_sink=True)
         if isinstance(exc, ManifestError): raise
         raise ManifestError("replay service startup failed") from exc
@@ -1293,7 +1407,14 @@ def write_mcp_config(service: ReplayServiceHandle, destination: Path) -> None:
         os.fsync(fd)
         if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
             raise ManifestError("MCP config mode is unsafe")
-        if (parent_identity.st_dev, parent_identity.st_ino) != expected_parent:
+        # The fd still names the original directory after a rename.  Re-open
+        # the pathname's identity too, otherwise a replacement can make us
+        # report success for a file now unreachable at ``destination``.
+        current_lstat = os.lstat(parent)
+        current_stat = os.stat(parent)
+        if (parent_identity.st_dev, parent_identity.st_ino) != expected_parent or (
+                current_lstat.st_dev, current_lstat.st_ino) != expected_parent or (
+                current_stat.st_dev, current_stat.st_ino) != expected_parent:
             raise ManifestError("MCP config parent changed")
         os.fsync(fd_parent)
     except (OSError, ManifestError) as exc:
