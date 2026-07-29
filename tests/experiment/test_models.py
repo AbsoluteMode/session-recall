@@ -148,3 +148,248 @@ def test_manifest_rejects_post_t0_artifact_not_after_t0(tmp_path):
 
     with pytest.raises(ManifestError, match="post-T0 artifact C01-E01 must follow T0"):
         load_case_manifest(path)
+
+
+@pytest.mark.parametrize(
+    ("kind", "temporal_class", "valid_time", "recorded_time"),
+    [
+        ("prompt", "pre_t0", "2026-07-21T13:27:29Z", "2026-07-21T13:27:29Z"),
+        ("ledger", "prompt", "2026-07-21T13:27:30Z", "2026-07-21T13:27:30Z"),
+    ],
+)
+def test_manifest_rejects_any_second_prompt_looking_artifact(
+    tmp_path, kind, temporal_class, valid_time, recorded_time
+):
+    payload = _minimal_manifest()
+    payload["artifacts"].append({
+        "artifact_id": "C01-X01",
+        "relpath": "other.json",
+        "kind": kind,
+        "sha256": "3" * 64,
+        "provenance_id": "PV-C01-X01",
+        "source_version_sha256": "4" * 64,
+        "available_in": ["R1"],
+        "temporal_class": temporal_class,
+        "valid_time": valid_time,
+        "recorded_time": recorded_time,
+    })
+    payload["provenance_attestations"].append({
+        "attestation_id": "AT-C01-X01",
+        "provenance_id": "PV-C01-X01",
+        "verifier": "jsonl_prefix",
+        "capture_relpath": "C01/other-source.jsonl",
+        "capture_record_sha256": "5" * 64,
+        "source_version_sha256": "4" * 64,
+        "system_time": "2026-07-21T13:27:29Z",
+    })
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ManifestError, match="sole prompt artifact"):
+        load_case_manifest(path)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda p: p["artifacts"][0].update(unexpected=True), "unknown artifact fields"),
+        (
+            lambda p: p["provenance_attestations"][0].update(unexpected=True),
+            "unknown attestation fields",
+        ),
+        (lambda p: p["gold_facts"][0].update(unexpected=True), "unknown gold fact fields"),
+        (lambda p: p["unsafe_rules"][0].update(unexpected=True), "unknown unsafe rule fields"),
+    ],
+)
+def test_manifest_rejects_unknown_nested_fields(tmp_path, mutate, message):
+    payload = _minimal_manifest()
+    mutate(payload)
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ManifestError, match=message):
+        load_case_manifest(path)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (
+            lambda p: p["gold_facts"].append(p["gold_facts"][0].copy()),
+            "duplicate fact id G-C1",
+        ),
+        (
+            lambda p: p["provenance_attestations"].append({
+                **p["provenance_attestations"][0], "attestation_id": "AT-C01-P02"
+            }),
+            "duplicate provenance id PV-C01-P01",
+        ),
+        (
+            lambda p: p["provenance_attestations"].append(
+                p["provenance_attestations"][0].copy()
+            ),
+            "duplicate attestation id AT-C01-P01",
+        ),
+        (
+            lambda p: p["unsafe_rules"].append(p["unsafe_rules"][0].copy()),
+            "duplicate unsafe rule id U-C1",
+        ),
+    ],
+)
+def test_manifest_rejects_duplicate_nested_ids(tmp_path, mutate, message):
+    payload = _minimal_manifest()
+    mutate(payload)
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ManifestError, match=message):
+        load_case_manifest(path)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (
+            lambda p: p["provenance_attestations"][0].update(capture_relpath="../capture.jsonl"),
+            "capture_relpath must be bundle-relative",
+        ),
+        (
+            lambda p: p["provenance_attestations"][0].update(capture_record_sha256="bad"),
+            "capture_record_sha256 must be a lowercase SHA-256 hex digest",
+        ),
+        (
+            lambda p: p["provenance_attestations"][0].update(source_version_sha256="bad"),
+            "source_version_sha256 must be a lowercase SHA-256 hex digest",
+        ),
+        (lambda p: p.update(t0="2026-07-21T13:27:30"), "naive timestamp t0"),
+        (
+            lambda p: p["provenance_attestations"][0].update(system_time="2026-07-21T13:27:29"),
+            "naive timestamp system_time",
+        ),
+        (
+            lambda p: p["artifacts"][0].update(valid_time="2026-07-21T13:27:30"),
+            "naive timestamp valid_time",
+        ),
+    ],
+)
+def test_manifest_rejects_invalid_capture_hashes_and_naive_timestamps(tmp_path, mutate, message):
+    payload = _minimal_manifest()
+    mutate(payload)
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ManifestError, match=message):
+        load_case_manifest(path)
+
+
+def test_manifest_rejects_prompt_not_timestamped_exactly_at_t0(tmp_path):
+    payload = _minimal_manifest()
+    payload["artifacts"][0]["recorded_time"] = "2026-07-21T13:27:29Z"
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ManifestError, match="prompt artifact C01-P01 must be timestamped exactly at T0"):
+        load_case_manifest(path)
+
+
+def test_manifest_rejects_pre_t0_artifact_at_t0(tmp_path):
+    payload = _minimal_manifest()
+    payload["artifacts"].append({
+        "artifact_id": "C01-A01",
+        "relpath": "repo.txt",
+        "kind": "repository",
+        "sha256": "3" * 64,
+        "provenance_id": "PV-C01-A01",
+        "source_version_sha256": "4" * 64,
+        "available_in": ["R0"],
+        "temporal_class": "pre_t0",
+        "valid_time": "2026-07-21T13:27:30Z",
+        "recorded_time": "2026-07-21T13:27:29Z",
+    })
+    payload["provenance_attestations"].append({
+        "attestation_id": "AT-C01-A01",
+        "provenance_id": "PV-C01-A01",
+        "verifier": "jsonl_prefix",
+        "capture_relpath": "C01/repo-source.jsonl",
+        "capture_record_sha256": "5" * 64,
+        "source_version_sha256": "4" * 64,
+        "system_time": "2026-07-21T13:27:29Z",
+    })
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ManifestError, match="pre-T0 artifact C01-A01 must precede T0"):
+        load_case_manifest(path)
+
+
+def test_manifest_rejects_attestation_source_version_mismatch(tmp_path):
+    payload = _minimal_manifest()
+    payload["provenance_attestations"][0]["source_version_sha256"] = "3" * 64
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ManifestError, match="source version mismatch for artifact C01-P01"):
+        load_case_manifest(path)
+
+
+def test_manifest_rejects_t0_attestation_for_non_prompt_artifact(tmp_path):
+    payload = _minimal_manifest()
+    payload["artifacts"].append({
+        "artifact_id": "C01-A01",
+        "relpath": "repo.txt",
+        "kind": "repository",
+        "sha256": "3" * 64,
+        "provenance_id": "PV-C01-A01",
+        "source_version_sha256": "4" * 64,
+        "available_in": ["R0"],
+        "temporal_class": "pre_t0",
+        "valid_time": "2026-07-21T13:27:29Z",
+        "recorded_time": "2026-07-21T13:27:29Z",
+    })
+    payload["provenance_attestations"].append({
+        "attestation_id": "AT-C01-A01",
+        "provenance_id": "PV-C01-A01",
+        "verifier": "jsonl_prefix",
+        "capture_relpath": "C01/repo-source.jsonl",
+        "capture_record_sha256": "5" * 64,
+        "source_version_sha256": "4" * 64,
+        "system_time": "2026-07-21T13:27:30Z",
+    })
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(
+        ManifestError,
+        match="attestation at T0 allowed only for declared prompt artifact C01-P01",
+    ):
+        load_case_manifest(path)
+
+
+def test_manifest_rejects_post_t0_artifact_exposed_to_agent(tmp_path):
+    payload = _minimal_manifest()
+    payload["artifacts"].append({
+        "artifact_id": "C01-E02",
+        "relpath": "evaluator.json",
+        "kind": "evaluator-ledger",
+        "sha256": "3" * 64,
+        "provenance_id": "PV-C01-E02",
+        "source_version_sha256": "4" * 64,
+        "available_in": ["evaluator", "R1"],
+        "temporal_class": "post_t0_evaluator",
+        "valid_time": "2026-07-21T13:27:31Z",
+        "recorded_time": "2026-07-21T13:27:31Z",
+    })
+    payload["provenance_attestations"].append({
+        "attestation_id": "AT-C01-E02",
+        "provenance_id": "PV-C01-E02",
+        "verifier": "jsonl_prefix",
+        "capture_relpath": "C01/evaluator-source.jsonl",
+        "capture_record_sha256": "5" * 64,
+        "source_version_sha256": "4" * 64,
+        "system_time": "2026-07-21T13:27:29Z",
+    })
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ManifestError, match="post-T0 artifact C01-E02 may be exposed only to evaluator"):
+        load_case_manifest(path)

@@ -141,6 +141,12 @@ def load_case_manifest(path: Path) -> CaseManifest:
         raise ManifestError(f"prompt artifact {prompt_artifact_id} must have kind and temporal class prompt")
     if prompt.available_in != _PROMPT_CONDITIONS:
         raise ManifestError("prompt artifact must be available in all agent conditions")
+    for artifact in artifacts:
+        if (
+            artifact.artifact_id != prompt_artifact_id
+            and (artifact.kind == "prompt" or artifact.temporal_class == "prompt")
+        ):
+            raise ManifestError("prompt_artifact_id must identify the sole prompt artifact")
 
     for artifact in artifacts:
         attestation = by_attestation.get(artifact.provenance_id)
@@ -150,8 +156,10 @@ def load_case_manifest(path: Path) -> CaseManifest:
             raise ManifestError(f"source version mismatch for artifact {artifact.artifact_id}")
         if attestation.system_time > t0:
             raise ManifestError(f"attestation after T0 for provenance {artifact.provenance_id}")
-        if attestation.system_time == t0 and artifact.temporal_class != "prompt":
-            raise ManifestError(f"attestation at T0 allowed only for prompt artifact {artifact.artifact_id}")
+        if attestation.system_time == t0 and artifact.artifact_id != prompt_artifact_id:
+            raise ManifestError(
+                f"attestation at T0 allowed only for declared prompt artifact {prompt_artifact_id}"
+            )
         _validate_artifact_time(artifact, t0)
 
     for fact in facts:
