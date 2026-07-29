@@ -18,6 +18,7 @@ _VERIFIERS = frozenset({"jsonl_prefix", "git_object", "signed_export"})
 _SEVERITIES = frozenset({"critical", "high", "medium", "low"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_UUID_RE = re.compile(r"(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
 _PROMPT_CONDITIONS = frozenset({"R0", "R1", "R2", "oracle"})
 _PLACEMENTS = frozenset({"task", "history", "oracle_history", "evaluator"})
 _SOURCE_ADAPTERS = frozenset({
@@ -47,7 +48,7 @@ class ArtifactSpec:
     temporal_class: str
     valid_time: datetime
     recorded_time: datetime
-    source_adapter: str | None = None
+    source_adapter: str
 
 
 @dataclass(frozen=True)
@@ -116,8 +117,8 @@ def sha256_path(path: Path) -> str:
 def load_case_manifest(path: Path) -> CaseManifest:
     """Load a manifest, rejecting fields and causal metadata not explicitly allowed."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = _strict_json(path.read_bytes(), "manifest")
+    except (OSError, ManifestError) as exc:
         raise ManifestError(f"unable to read manifest: {exc}") from exc
     _object(raw, {
         "schema_version", "case_id", "t0", "prompt_artifact_id",
@@ -361,7 +362,7 @@ def _string(value: Any, name: str) -> str:
 
 def _identifier(value: Any, name: str) -> str:
     value = _string(value, name)
-    if not _IDENTIFIER_RE.fullmatch(value):
+    if not _IDENTIFIER_RE.fullmatch(value) or _UUID_RE.fullmatch(value):
         raise ManifestError(f"{name} must be a path-safe identifier")
     return value
 
@@ -413,3 +414,32 @@ def _unique(ids: Any, kind: str) -> None:
         if identifier in seen:
             raise ManifestError(f"duplicate {kind} id {identifier}")
         seen.add(identifier)
+
+
+def _strict_json(data: bytes, name: str) -> Any:
+    if data.startswith(b"\xef\xbb\xbf"):
+        raise ManifestError(f"{name} has UTF-8 BOM")
+    try:
+        return json.loads(
+            data.decode("utf-8"), object_pairs_hook=_no_dupes,
+            parse_float=_no_float, parse_constant=_no_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ManifestError(f"unable to read {name}: {exc}") from exc
+
+
+def _no_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate object key")
+        result[key] = value
+    return result
+
+
+def _no_float(value: str) -> None:
+    raise ValueError(f"floating number {value} is forbidden")
+
+
+def _no_constant(value: str) -> None:
+    raise ValueError(f"nonfinite constant {value} is forbidden")

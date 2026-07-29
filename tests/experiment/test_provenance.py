@@ -110,6 +110,7 @@ def test_validate_artifact_times_requires_both_times_before_t0():
         temporal_class="pre_t0",
         valid_time=T0 - timedelta(seconds=1),
         recorded_time=T0,
+        source_adapter="opaque-file-v1",
     )
 
     with pytest.raises(ManifestError, match="recorded time is not before T0"):
@@ -193,6 +194,7 @@ def test_validate_artifact_times_rejects_naive_artifact_times(time_field):
         source_version_sha256="1" * 64,
         available_in=frozenset({"R0"}),
         temporal_class="pre_t0",
+        source_adapter="opaque-file-v1",
         **times,
     )
 

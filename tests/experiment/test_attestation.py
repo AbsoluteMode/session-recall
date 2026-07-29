@@ -96,6 +96,7 @@ def _prompt_case(tmp_path: Path) -> tuple[CaseManifest, ArtifactSpec, Provenance
         provenance_id="PV-C01-P01", source_version_sha256=_sha(first + second),
         available_in=frozenset({"R0", "R1", "R2", "oracle"}), temporal_class="prompt",
         valid_time=T0, recorded_time=T0,
+        source_adapter="prompt-packet-v1",
     )
     receipt_relpath, receipt_sha = _receipt(capture_root)
     envelope = {

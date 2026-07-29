@@ -55,7 +55,7 @@ def _sandbox() -> SandboxRunner:
     return SandboxRunner(executable, sha256_path(executable), "(version 1) (deny default) (allow process*) (allow file-read*) (allow file-write*) (deny network*)")
 
 
-def _valid_case(tmp_path: Path) -> tuple[CaseManifest, Path, Path]:
+def _valid_case(tmp_path: Path, history_bytes: bytes | None = None) -> tuple[CaseManifest, Path, Path]:
     capture_root = tmp_path / "capture"
     root = tmp_path / "case"
     root.mkdir()
@@ -67,6 +67,7 @@ def _valid_case(tmp_path: Path) -> tuple[CaseManifest, Path, Path]:
     }))
     artifacts: list[ArtifactSpec] = []
     attestations: list[ProvenanceAttestation] = []
+    target_prompt_record = b'{"timestamp":"2026-07-21T13:27:29Z","type":"event_msg","payload":{"message":"target request","type":"user_message"}}\n'
     definitions = [
         ("C01-P01", "task/prompt.json", "prompt", "task", "prompt-packet-v1", {"R0", "R1", "R2", "oracle"}, "prompt"),
         ("C01-R01", "repo/state.json", "repository", "task", "opaque-file-v1", {"R0", "R1", "R2", "oracle"}, "pre_t0"),
@@ -76,9 +77,10 @@ def _valid_case(tmp_path: Path) -> tuple[CaseManifest, Path, Path]:
     ]
     for artifact_id, relpath, kind, placement, source_adapter, available, temporal in definitions:
         data = (
-            b'{"recorded_at":"2026-07-21T13:27:29Z","timestamp":"2026-07-21T13:27:29Z","type":"event_msg","payload":{"message":"prior context","type":"user_message"}}\n'
+            (history_bytes or b'{"recorded_at":"2026-07-21T13:27:29Z","timestamp":"2026-07-21T13:27:29Z","type":"event_msg","payload":{"message":"prior context","type":"user_message"}}\n')
             if source_adapter == "codex-jsonl-v1"
-            else canonical_json_bytes({"artifact": artifact_id})
+            else (canonical_json_bytes({"schema_version": 1, "turns": [{"role": "user", "source_record_sha256": _sha(target_prompt_record[:-1]), "content": "target request"}]})
+                  if source_adapter == "prompt-packet-v1" else canonical_json_bytes({"artifact": artifact_id}))
         )
         destination = root / relpath
         destination.parent.mkdir(parents=True, exist_ok=True)

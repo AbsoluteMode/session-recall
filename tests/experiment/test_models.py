@@ -114,6 +114,19 @@ def test_manifest_rejects_identifiers_unsafe_for_bundle_paths(tmp_path, field, v
         load_case_manifest(path)
 
 
+def test_manifest_rejects_uuid_identifier_and_duplicate_json_keys(tmp_path):
+    payload = _minimal_manifest()
+    payload["case_id"] = "550e8400-e29b-41d4-a716-446655440000"
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ManifestError, match="identifier"):
+        load_case_manifest(path)
+
+    path.write_bytes(b'{"schema_version":1,"schema_version":1}')
+    with pytest.raises(ManifestError, match="duplicate object key"):
+        load_case_manifest(path)
+
+
 @pytest.mark.parametrize("relpath", ["/tmp/x", "../x", "safe/../../x", "safe//x", "safe/", ".", "LOCK.json"])
 def test_manifest_rejects_paths_outside_bundle(tmp_path, relpath):
     payload = _minimal_manifest()

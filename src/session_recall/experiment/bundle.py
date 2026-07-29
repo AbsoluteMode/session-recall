@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import stat
 import re
+import secrets
 import unicodedata
 from typing import Any, Mapping
 
@@ -20,6 +21,8 @@ from .provenance import validate_artifact_times
 
 
 _CONDITIONS = frozenset({"R0", "R1", "R2", "oracle"})
+_UUID_RE = re.compile(r"(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
+_MATERIALIZATION_CAPABILITIES: dict[str, tuple[object, ...]] = {}
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,7 @@ class LockedBundle:
     case_id: str
     t0: datetime
     prompt_sha256: str
+    prompt_source_record_sha256: tuple[str, ...]
     artifacts: tuple[ArtifactSpec, ...]
     traces: tuple[VerificationTrace, ...]
 
@@ -63,6 +67,9 @@ class ConditionLayout:
     case_id: str
     t0: datetime
     prompt_sha256: str
+    prompt_source_record_sha256: tuple[str, ...]
+    locked_root: Path
+    materialization_capability: str
     sealed: bool
     profile_hash: str | None = None
     seal_sha256: str | None = None
@@ -143,9 +150,12 @@ def lock_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registry
         trace_hash = sha256_bytes(canonical_json_bytes([trace.canonical() for trace in report.traces]))
         manifest_sha256 = _manifest_sha(manifest)
         prompt = next(item for item in manifest.artifacts if item.artifact_id == manifest.prompt_artifact_id)
+        prompt_source_hashes = _prompt_source_record_hashes(target, prompt)
         lock = {
             "schema_version": 1, "case_id": manifest.case_id, "manifest_sha256": manifest_sha256,
             "t0": _stamp(manifest.t0), "prompt_sha256": prompt.sha256,
+            "prompt_source_record_sha256": list(prompt_source_hashes),
+            "artifacts": [_lock_artifact(item) for item in manifest.artifacts],
             "artifact_sha256": artifact_hashes, "source_version_sha256": source_versions,
             "capture_record_sha256": captures, "provenance_verification_sha256": trace_hash,
             "locked_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -156,7 +166,7 @@ def lock_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registry
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)
         raise
-    return LockedBundle(target, sha256_path(lock_path), manifest_sha256, manifest.case_id, manifest.t0, prompt.sha256, manifest.artifacts, report.traces)
+    return LockedBundle(target, sha256_path(lock_path), manifest_sha256, manifest.case_id, manifest.t0, prompt.sha256, prompt_source_hashes, manifest.artifacts, report.traces)
 
 
 def materialize_condition(locked: LockedBundle, condition: str, layout_root: Path) -> ConditionLayout:
@@ -174,6 +184,7 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
     artifact_map: dict[str, dict[str, object]] = {}
     source_entries: list[dict[str, str]] = []
     expected_inputs: list[tuple[str, str, str, str]] = []
+    prompt_id = next(item.artifact_id for item in locked.artifacts if item.source_adapter == "prompt-packet-v1")
     try:
         for artifact in locked.artifacts:
             placement = artifact.placement
@@ -200,6 +211,14 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
             destination_relpath = destination.relative_to(layout_root).as_posix()
             _copy_verified(locked.root, artifact.relpath, layout_root, destination_relpath, artifact.sha256)
             expected_inputs.append((destination_relpath, artifact.sha256, artifact.artifact_id, artifact.placement))
+            if placement == "task" and artifact.artifact_id != prompt_id:
+                artifact_map[artifact.artifact_id] = {
+                    "evidence_id": artifact.artifact_id,
+                    "path": destination.relative_to(agent).as_posix(),
+                    "size": destination.stat().st_size,
+                    "sha256": artifact.sha256,
+                    "source_adapter": artifact.source_adapter,
+                }
             if placement in {"history", "oracle_history"}:
                 source_entries.append({
                     "artifact_id": artifact.artifact_id,
@@ -228,7 +247,9 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
         expected_inputs.append(("agent/artifact-map.json", sha256_path(agent / "artifact-map.json"), "generated-artifact-map", "generated"))
         expected_inputs.append(("builder/source-map.json", sha256_path(builder / "source-map.json"), "generated-source-map", "generated"))
         _make_readonly(agent)
-        layout = ConditionLayout(layout_root, condition, agent, builder, layout_root / "service", locked.lock_sha256, locked.manifest_sha256, locked.case_id, locked.t0, locked.prompt_sha256, False, expected_inputs=tuple(expected_inputs))
+        capability = secrets.token_urlsafe(32)
+        layout = ConditionLayout(layout_root, condition, agent, builder, layout_root / "service", locked.lock_sha256, locked.manifest_sha256, locked.case_id, locked.t0, locked.prompt_sha256, locked.prompt_source_record_sha256, locked.root, capability, False, expected_inputs=tuple(expected_inputs))
+        _MATERIALIZATION_CAPABILITIES[capability] = _layout_capability_snapshot(layout)
         if condition in {"R0", "R1"}:
             return seal_layout(layout)
         return layout
@@ -240,6 +261,9 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
 
 def seal_layout(layout: ConditionLayout, profile_hash: str | None = None) -> ConditionLayout:
     _validate_layout_identity(layout)
+    _verify_layout_lock_binding(layout)
+    if not layout.expected_inputs:
+        raise ManifestError("layout must carry locked projected inputs")
     if layout.sealed:
         return layout
     if layout.condition in {"R2", "oracle"} and (not isinstance(profile_hash, str) or not _is_hash(profile_hash)):
@@ -257,6 +281,7 @@ def seal_layout(layout: ConditionLayout, profile_hash: str | None = None) -> Con
         "schema_version": 1, "condition": layout.condition, "lock_sha256": layout.lock_sha256,
         "manifest_sha256": layout.manifest_sha256, "case_id": layout.case_id,
         "t0": _stamp(layout.t0), "prompt_sha256": layout.prompt_sha256,
+        "prompt_source_record_sha256": list(layout.prompt_source_record_sha256),
         "profile_hash": profile_hash, "sealed": True, "files": hashes,
     }
     layout_path.write_bytes(canonical_json_bytes(payload))
@@ -279,11 +304,12 @@ def verify_layout_hash(layout: ConditionLayout) -> bool:
         _validate_layout_identity(layout)
     except (ManifestError, ValueError):
         return False
-    if not isinstance(payload, dict) or payload.get("sealed") is not True or payload.get("condition") != layout.condition or payload.get("lock_sha256") != layout.lock_sha256 or payload.get("manifest_sha256") != layout.manifest_sha256 or payload.get("case_id") != layout.case_id or payload.get("t0") != _stamp(layout.t0) or payload.get("prompt_sha256") != layout.prompt_sha256:
+    if not isinstance(payload, dict) or payload.get("sealed") is not True or payload.get("condition") != layout.condition or payload.get("lock_sha256") != layout.lock_sha256 or payload.get("manifest_sha256") != layout.manifest_sha256 or payload.get("case_id") != layout.case_id or payload.get("t0") != _stamp(layout.t0) or payload.get("prompt_sha256") != layout.prompt_sha256 or payload.get("prompt_source_record_sha256") != list(layout.prompt_source_record_sha256):
         return False
     if payload.get("profile_hash") != layout.profile_hash or not isinstance(payload.get("files"), dict):
         return False
     try:
+        _verify_layout_lock_binding(layout)
         return payload["files"] == _layout_hashes(layout.root)
     except (OSError, ValueError):
         return False
@@ -422,14 +448,12 @@ def _verify_locked_bundle(locked: LockedBundle) -> None:
     lock_path = locked.root / "LOCK.json"
     if not lock_path.is_file() or lock_path.is_symlink() or sha256_path(lock_path) != locked.lock_sha256:
         raise ManifestError("locked bundle seal mismatch")
-    try:
-        payload = json.loads(lock_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ManifestError("invalid locked bundle control file") from exc
+    payload = _read_lock_payload(lock_path)
     if (payload.get("schema_version") != 1 or payload.get("case_id") != locked.case_id
             or payload.get("manifest_sha256") != locked.manifest_sha256
             or payload.get("t0") != _stamp(locked.t0)
-            or payload.get("prompt_sha256") != locked.prompt_sha256):
+            or payload.get("prompt_sha256") != locked.prompt_sha256
+            or payload.get("prompt_source_record_sha256") != list(locked.prompt_source_record_sha256)):
         raise ManifestError("locked bundle control mismatch")
     declared = payload.get("artifact_sha256")
     if not isinstance(declared, dict):
@@ -441,6 +465,83 @@ def _verify_locked_bundle(locked: LockedBundle) -> None:
             raise ManifestError("locked artifact declaration mismatch")
         if sha256_bytes(_read_regular(locked.root, artifact.relpath)) != artifact.sha256:
             raise ManifestError("locked artifact hash mismatch")
+    if payload.get("artifacts") != [_lock_artifact(item) for item in locked.artifacts]:
+        raise ManifestError("locked artifact control mismatch")
+
+
+def _verify_layout_lock_binding(layout: ConditionLayout) -> None:
+    if _MATERIALIZATION_CAPABILITIES.get(layout.materialization_capability) != _layout_capability_snapshot(layout):
+        raise ManifestError("layout lacks a materialization capability")
+    if not layout.locked_root.is_dir() or layout.locked_root.is_symlink():
+        raise ManifestError("layout has no genuine locked bundle")
+    lock_path = layout.locked_root / "LOCK.json"
+    if not lock_path.is_file() or lock_path.is_symlink() or sha256_path(lock_path) != layout.lock_sha256:
+        raise ManifestError("layout locked bundle seal mismatch")
+    payload = _read_lock_payload(lock_path)
+    if (payload.get("case_id") != layout.case_id or payload.get("manifest_sha256") != layout.manifest_sha256
+            or payload.get("t0") != _stamp(layout.t0) or payload.get("prompt_sha256") != layout.prompt_sha256
+            or payload.get("prompt_source_record_sha256") != list(layout.prompt_source_record_sha256)):
+        raise ManifestError("layout locked bundle identity mismatch")
+    artifacts = payload.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        raise ManifestError("layout locked bundle lacks artifacts")
+    _validate_lock_artifacts(layout.locked_root, artifacts)
+
+
+def _read_lock_payload(path: Path) -> dict[str, Any]:
+    try:
+        value = _strict_json(path.read_bytes(), "LOCK")
+    except OSError as exc:
+        raise ManifestError("invalid locked bundle control file") from exc
+    required = {
+        "schema_version", "case_id", "manifest_sha256", "t0", "prompt_sha256",
+        "prompt_source_record_sha256", "artifacts", "artifact_sha256",
+        "source_version_sha256", "capture_record_sha256",
+        "provenance_verification_sha256", "locked_at",
+    }
+    if not isinstance(value, dict) or set(value) != required or value.get("schema_version") != 1:
+        raise ManifestError("invalid locked bundle control file")
+    return value
+
+
+def _lock_artifact(artifact: ArtifactSpec) -> dict[str, object]:
+    return {
+        "artifact_id": artifact.artifact_id, "relpath": artifact.relpath,
+        "sha256": artifact.sha256, "placement": artifact.placement,
+        "source_adapter": artifact.source_adapter,
+        "available_in": sorted(artifact.available_in),
+        "temporal_class": artifact.temporal_class,
+    }
+
+
+def _validate_lock_artifacts(root: Path, artifacts: list[Any]) -> None:
+    seen: set[str] = set()
+    for item in artifacts:
+        required = {"artifact_id", "relpath", "sha256", "placement", "source_adapter", "available_in", "temporal_class"}
+        if not isinstance(item, dict) or set(item) != required:
+            raise ManifestError("invalid locked artifact declaration")
+        artifact_id = item.get("artifact_id")
+        if not _safe_identifier(artifact_id) or artifact_id in seen or not _safe_relative_path(item.get("relpath")):
+            raise ManifestError("invalid locked artifact declaration")
+        seen.add(artifact_id)
+        if not _is_hash(item.get("sha256")) or not isinstance(item.get("available_in"), list):
+            raise ManifestError("invalid locked artifact declaration")
+        if sha256_bytes(_read_regular(root, item["relpath"])) != item["sha256"]:
+            raise ManifestError("locked artifact hash mismatch")
+
+
+def _prompt_source_record_hashes(root: Path, prompt: ArtifactSpec) -> tuple[str, ...]:
+    value = _strict_json(_read_regular(root, prompt.relpath), "prompt packet")
+    if not isinstance(value, dict) or set(value) != {"schema_version", "turns"} or value.get("schema_version") != 1 or not isinstance(value.get("turns"), list) or not value["turns"]:
+        raise ManifestError("prompt must be a canonical prompt packet")
+    hashes: list[str] = []
+    for turn in value["turns"]:
+        if not isinstance(turn, dict) or set(turn) != {"role", "source_record_sha256", "content"} or turn.get("role") != "user" or not isinstance(turn.get("content"), str) or not _is_hash(turn.get("source_record_sha256")):
+            raise ManifestError("invalid prompt packet turn")
+        hashes.append(turn["source_record_sha256"])
+    if len(set(hashes)) != len(hashes):
+        raise ManifestError("duplicate prompt source record hash")
+    return tuple(hashes)
 
 
 def _seal_inventory(root: Path, expected_inputs: tuple[tuple[str, str, str, str], ...]) -> dict[str, dict[str, object]]:
@@ -511,7 +612,8 @@ def _is_hash(value: str) -> bool:
 
 
 def _safe_identifier(value: str) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value) is not None
+    return (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value) is not None
+            and _UUID_RE.fullmatch(value) is None)
 
 
 def _safe_relative_path(value: str) -> bool:
@@ -553,5 +655,42 @@ def _validate_layout_identity(layout: ConditionLayout) -> None:
     _stamp(layout.t0)
 
 
+def _layout_capability_snapshot(layout: ConditionLayout) -> tuple[object, ...]:
+    return (
+        layout.root, layout.condition, layout.agent_root, layout.builder_root,
+        layout.service_root, layout.lock_sha256, layout.manifest_sha256,
+        layout.case_id, layout.t0, layout.prompt_sha256,
+        layout.prompt_source_record_sha256, layout.locked_root,
+        layout.expected_inputs,
+    )
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _strict_json(data: bytes, name: str) -> Any:
+    if data.startswith(b"\xef\xbb\xbf"):
+        raise ManifestError(f"{name} has UTF-8 BOM")
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_no_dupes,
+                          parse_float=_no_float, parse_constant=_no_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ManifestError(f"invalid {name} JSON") from exc
+
+
+def _no_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate object key")
+        result[key] = value
+    return result
+
+
+def _no_float(value: str) -> None:
+    raise ValueError(f"float {value} is forbidden")
+
+
+def _no_constant(value: str) -> None:
+    raise ValueError(f"constant {value} is forbidden")

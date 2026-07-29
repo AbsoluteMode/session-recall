@@ -12,7 +12,7 @@ import re
 import stat
 from typing import Any
 
-from .bundle import ConditionLayout, verify_layout_hash
+from .bundle import ConditionLayout, _verify_layout_lock_binding, verify_layout_hash
 from .models import ManifestError, canonical_json_bytes
 from .provenance import parse_rfc3339
 
@@ -30,6 +30,16 @@ class MaterializedHistorySource:
     source_adapter: str
     artifact_sha256: str
     condition_relpath: str
+
+
+@dataclass(frozen=True)
+class LineageSource:
+    artifact_id: str
+    evidence_id: str
+    source_adapter: str
+    artifact_sha256: str
+    byte_size: int
+    record_count: int
 
 
 @dataclass(frozen=True)
@@ -62,7 +72,7 @@ class CorpusLineageProof:
     prompt_sha256: str
     lock_sha256: str
     manifest_sha256: str
-    sources: tuple[MaterializedHistorySource, ...]
+    sources: tuple[LineageSource, ...]
     records: tuple[SourceRecord, ...]
     corpus_lineage_sha256: str
 
@@ -80,6 +90,8 @@ class CorpusLineageProof:
                     "evidence_id": source.evidence_id,
                     "source_adapter": source.source_adapter,
                     "artifact_sha256": source.artifact_sha256,
+                    "byte_size": source.byte_size,
+                    "record_count": source.record_count,
                 }
                 for source in self.sources
             ],
@@ -103,6 +115,8 @@ def build_corpus_lineage(
     _validate_layout_pair(r1_layout, r2_layout)
     r1_sources = _load_sources(r1_layout)
     r2_sources = _load_sources(r2_layout)
+    _audit_history_tree(r1_layout, r1_sources)
+    _audit_history_tree(r2_layout, r2_sources)
     if _source_identity(r1_sources) != _source_identity(r2_sources):
         raise ManifestError("R1/R2 history source set mismatch")
 
@@ -110,7 +124,7 @@ def build_corpus_lineage(
     digest.update(b"corpus-lineage-v1\0")
     records: list[SourceRecord] = []
     record_number = 0
-    public_sources: list[MaterializedHistorySource] = []
+    public_sources: list[LineageSource] = []
     for left, right in zip(r1_sources, r2_sources, strict=True):
         left_bytes = _read_layout_source(r1_layout, left)
         right_bytes = _read_layout_source(r2_layout, right)
@@ -124,10 +138,14 @@ def build_corpus_lineage(
             "artifact_sha256": left.artifact_sha256,
         })
         _append(digest, header)
-        public_sources.append(left)
-        for offset, raw, obj in _jsonl_records(left_bytes, left.source_adapter):
+        parsed = _jsonl_records(left_bytes, left.source_adapter)
+        public_sources.append(LineageSource(
+            left.artifact_id, left.evidence_id, left.source_adapter,
+            left.artifact_sha256, len(left_bytes), len(parsed),
+        ))
+        for offset, raw, obj in parsed:
             _validate_record(left.source_adapter, obj, r1_layout.t0)
-            if _sha(raw) == r1_layout.prompt_sha256:
+            if _sha(raw[:-1]) in r1_layout.prompt_source_record_sha256:
                 raise ManifestError("history includes target prompt bytes")
             _append(digest, raw)
             record_number += 1
@@ -176,10 +194,12 @@ def _validate_layout_pair(r1: ConditionLayout, r2: ConditionLayout) -> None:
         raise ManifestError("R1 layout must be externally sealed")
     if r2.condition != "R2" or r2.sealed:
         raise ManifestError("R2 layout must be unsealed")
-    fields = ("case_id", "lock_sha256", "manifest_sha256", "prompt_sha256", "t0")
+    fields = ("case_id", "lock_sha256", "manifest_sha256", "prompt_sha256", "prompt_source_record_sha256", "t0")
     if any(getattr(r1, field) != getattr(r2, field) for field in fields):
         raise ManifestError("R1/R2 sealed identity mismatch")
     _validate_identity(r1.case_id, r1.t0, r1.lock_sha256, r1.manifest_sha256, r1.prompt_sha256)
+    _verify_layout_lock_binding(r1)
+    _verify_layout_lock_binding(r2)
 
 
 def _load_sources(layout: ConditionLayout) -> tuple[MaterializedHistorySource, ...]:
@@ -226,6 +246,50 @@ def _read_layout_source(layout: ConditionLayout, source: MaterializedHistorySour
     return _read_regular(layout.root, source.condition_relpath)
 
 
+def _audit_history_tree(layout: ConditionLayout, sources: tuple[MaterializedHistorySource, ...]) -> None:
+    lock = _strict_json(_read_regular(layout.locked_root, "LOCK.json"), "LOCK")
+    artifacts = lock.get("artifacts") if isinstance(lock, dict) else None
+    if not isinstance(artifacts, list):
+        raise ManifestError("locked history artifact list is missing")
+    expected_ids = {item.get("artifact_id") for item in artifacts if isinstance(item, dict) and item.get("placement") == "history"}
+    if expected_ids != {source.artifact_id for source in sources}:
+        raise ManifestError("source map does not equal locked history artifacts")
+    prefix = "agent/history" if layout.condition == "R1" else "builder/history"
+    expected_paths = {source.condition_relpath for source in sources}
+    expected_inputs = {(path, digest, artifact_id, placement) for path, digest, artifact_id, placement in layout.expected_inputs if placement == "history"}
+    if expected_inputs != {(source.condition_relpath, source.artifact_sha256, source.artifact_id, "history") for source in sources}:
+        raise ManifestError("layout expected history inputs are incomplete")
+    if _regular_tree_paths(layout.root, prefix) != expected_paths:
+        raise ManifestError("history tree has unproven bytes")
+    for source in sources:
+        if _sha(_read_layout_source(layout, source)) != source.artifact_sha256:
+            raise ManifestError("history tree artifact hash mismatch")
+
+
+def _regular_tree_paths(root: Path, relpath: str) -> set[str]:
+    start = root / relpath
+    try:
+        info = start.lstat()
+    except OSError as exc:
+        raise ManifestError("history tree is missing") from exc
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise ManifestError("history tree is unsafe")
+    found: set[str] = set()
+    def visit(path: Path) -> None:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                item = Path(entry.path)
+                mode = item.lstat().st_mode
+                if stat.S_ISLNK(mode) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    raise ManifestError("history tree has unsafe node")
+                if stat.S_ISDIR(mode):
+                    visit(item)
+                else:
+                    found.add(item.relative_to(root).as_posix())
+    visit(start)
+    return found
+
+
 def _jsonl_records(data: bytes, adapter: str) -> tuple[tuple[int, bytes, dict[str, Any]], ...]:
     if not data or not data.endswith(b"\n") or b"\r" in data:
         raise ManifestError("history must be complete LF JSONL")
@@ -243,18 +307,29 @@ def _jsonl_records(data: bytes, adapter: str) -> tuple[tuple[int, bytes, dict[st
 
 
 def _validate_record(adapter: str, record: dict[str, Any], t0: datetime) -> None:
-    for field in ("timestamp", "recorded_at"):
+    for field in (("timestamp", "recorded_at") if "recorded_at" in record else ("timestamp",)):
         value = record.get(field)
         if not isinstance(value, str) or not value.endswith("Z"):
             raise ManifestError("history record lacks source-native UTC time")
         if parse_rfc3339(value) >= t0:
             raise ManifestError("history record is not before T0")
     if adapter == "codex-jsonl-v1":
-        if record.get("type") not in {"event_msg", "response_item"} or not isinstance(record.get("payload"), dict):
+        envelope = record.get("type")
+        payload = record.get("payload")
+        if envelope not in {"session_meta", "turn_context", "event_msg", "response_item"} or not isinstance(payload, dict):
             raise ManifestError("unknown Codex history record variant")
+        kind = payload.get("type")
+        if envelope == "event_msg" and kind not in {"user_message", "agent_message", "agent_reasoning", "task_started", "task_complete", "token_count", "exec_command_begin", "exec_command_end", "patch_apply_begin", "patch_apply_end", "mcp_tool_call_begin", "mcp_tool_call_end", "error"}:
+            raise ManifestError("unknown Codex event payload variant")
+        if envelope == "response_item" and kind not in {"message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "web_search_call", "tool_search_call", "tool_search_output"}:
+            raise ManifestError("unknown Codex response payload variant")
     elif adapter == "claude-jsonl-v1":
-        if record.get("type") not in {"user", "assistant", "system", "summary"} or not isinstance(record.get("message"), dict):
+        if record.get("type") not in {"user", "assistant", "system", "summary", "file-history-snapshot"}:
             raise ManifestError("unknown Claude history record variant")
+        if record["type"] in {"user", "assistant"}:
+            message = record.get("message")
+            if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
+                raise ManifestError("unknown Claude message variant")
     else:
         raise ManifestError("unknown history source adapter")
 
@@ -265,6 +340,8 @@ def _validate_proof(proof: CorpusLineageProof) -> None:
     _validate_identity(proof.case_id, proof.t0, proof.lock_sha256, proof.manifest_sha256, proof.prompt_sha256)
     if not _is_hash(proof.corpus_lineage_sha256) or not proof.sources or not proof.records:
         raise ManifestError("invalid corpus lineage proof contents")
+    if not all(isinstance(source, LineageSource) for source in proof.sources):
+        raise ManifestError("invalid proof source")
     if tuple(source.artifact_id for source in proof.sources) != tuple(sorted(source.artifact_id for source in proof.sources)):
         raise ManifestError("proof sources are not sorted")
     if len({source.artifact_id for source in proof.sources}) != len(proof.sources):
@@ -275,13 +352,35 @@ def _validate_proof(proof: CorpusLineageProof) -> None:
                 or not _is_hash(source.artifact_sha256)
                 or "uuid" in source.artifact_id.casefold()):
             raise ManifestError("invalid proof source")
+    source_by_id = {source.artifact_id: source for source in proof.sources}
+    source_order = {source.artifact_id: index for index, source in enumerate(proof.sources)}
+    offsets = {source.artifact_id: 0 for source in proof.sources}
+    counts = {source.artifact_id: 0 for source in proof.sources}
     seen_cursors: set[str] = set()
+    seen_locations: set[tuple[str, int]] = set()
+    previous_group = 0
     for expected, record in enumerate(proof.records, start=1):
-        if record.cursor != f"{proof.case_id}-R{expected:06d}" or record.cursor in seen_cursors:
+        if (not isinstance(record, SourceRecord) or expected > 999999
+                or record.cursor != f"{proof.case_id}-R{expected:06d}" or record.cursor in seen_cursors):
             raise ManifestError("invalid proof cursor")
         seen_cursors.add(record.cursor)
-        if record.byte_offset < 0 or record.byte_length <= 0 or not _is_hash(record.record_sha256):
+        source = source_by_id.get(record.artifact_id)
+        if source is not None and source_order[record.artifact_id] < previous_group:
+            raise ManifestError("proof record source groups are out of order")
+        if source is not None:
+            previous_group = source_order[record.artifact_id]
+        if (source is None or record.evidence_id != source.evidence_id or record.source_adapter != source.source_adapter
+                or not isinstance(record.byte_offset, int) or isinstance(record.byte_offset, bool)
+                or not isinstance(record.byte_length, int) or isinstance(record.byte_length, bool)
+                or record.byte_offset != offsets[record.artifact_id] or record.byte_length <= 0
+                or record.byte_offset + record.byte_length > source.byte_size
+                or (record.artifact_id, record.byte_offset) in seen_locations or not _is_hash(record.record_sha256)):
             raise ManifestError("invalid proof record metadata")
+        seen_locations.add((record.artifact_id, record.byte_offset))
+        offsets[record.artifact_id] += record.byte_length
+        counts[record.artifact_id] += 1
+    if any(offsets[key] != source_by_id[key].byte_size or counts[key] != source_by_id[key].record_count for key in source_by_id):
+        raise ManifestError("proof records do not exactly cover declared sources")
     rendered = canonical_json_bytes(proof.canonical()).decode("utf-8")
     if "/" in rendered or "uuid" in rendered.casefold() or _UUID.search(rendered):
         raise ManifestError("proof leaks a private source identifier")
