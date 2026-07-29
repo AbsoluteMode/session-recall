@@ -203,8 +203,9 @@ def test_trace_sink_is_identity_bound_and_never_accepts_a_copy(tmp_path):
 
     sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl")
     clone = copy.copy(sink)
-    event = {"start_ns": 1, "end_ns": 1, "compute_ns": 0, "delay_ns": 0,
-             "tool": "x", "ok": True, "public_bytes": 0, "items": 0, "native": {}}
+    event = {"start_ns": 1, "end_ns": 1, "compute_ns": 0, "delay_ns": 0, "enforced_delay_ns": 0,
+             "tool": "x", "ok": True, "valid": True, "error_class": None,
+             "public_bytes": 0, "items": 0, "native": {}}
     with pytest.raises(ManifestError):
         clone.append(event)
     sink.append(event)

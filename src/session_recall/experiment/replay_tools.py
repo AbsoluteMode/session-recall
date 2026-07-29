@@ -63,6 +63,7 @@ _MAX_LIMIT = 100
 _HANDLE_CAPS: dict[str, tuple["ReplayServiceHandle", "_ServiceState"]] = {}
 _SINK_CAPS: dict[str, tuple["ReplayTraceSink", int, int]] = {}
 _RERANKER_CAPS: dict[str, tuple[object, str]] = {}
+_TRANSPORT_CAPS: dict[str, tuple[str, str, str]] = {}
 
 
 def register_in_process_reranker_backend(backend: object) -> str:
@@ -80,6 +81,23 @@ def _require_reranker_receipt(backend: object, expected: RerankerFingerprint, re
     if (bound is None or bound[0] is not backend or bound[1] != expected.digest
             or getattr(backend, "fingerprint", None) is not expected):
         raise ManifestError("reranker receipt is not evaluator-issued")
+
+
+def register_replay_transport(registry: ReplayToolRegistry) -> str:
+    """Issue a controller-owned receipt for this SDK and locked registry."""
+    if type(registry) is not ReplayToolRegistry:
+        raise ManifestError("invalid replay transport registry")
+    registry._validate_locked()
+    receipt = secrets.token_urlsafe(32)
+    _TRANSPORT_CAPS[receipt] = (_package_version("mcp"), _package_version("uvicorn"), registry.digest.sha256)
+    return receipt
+
+
+def _require_transport_receipt(registry: ReplayToolRegistry, receipt: object) -> None:
+    bound = _TRANSPORT_CAPS.get(receipt) if type(receipt) is str else None
+    if (bound is None or bound != ("1.28.0", "0.49.0", registry.digest.sha256)
+            or _package_version("mcp") != bound[0] or _package_version("uvicorn") != bound[1]):
+        raise ManifestError("transport receipt is not evaluator-issued or changed")
 
 
 class _PermissiveMcpArguments(ArgModelBase):
@@ -254,14 +272,15 @@ class ReplayTraceSink:
     def append(self, event: object) -> None:
         if type(event) is not dict:
             raise ManifestError("invalid replay trace event")
-        required = {"start_ns", "end_ns", "compute_ns", "delay_ns", "tool", "ok", "public_bytes", "items", "native"}
-        if set(event) != required:
+        required = {"start_ns", "end_ns", "compute_ns", "delay_ns", "enforced_delay_ns", "tool", "ok", "valid", "error_class", "public_bytes", "items", "native"}
+        if not required.issubset(event):
             raise ManifestError("invalid replay trace event")
-        for key in ("start_ns", "end_ns", "compute_ns", "delay_ns", "public_bytes", "items"):
+        for key in ("start_ns", "end_ns", "compute_ns", "delay_ns", "enforced_delay_ns", "public_bytes", "items"):
             _exact_int(event[key], f"trace {key}")
         if event["end_ns"] < event["start_ns"] or event["compute_ns"] > event["end_ns"] - event["start_ns"]:
             raise ManifestError("invalid replay trace timing")
-        if type(event["tool"]) is not str or type(event["ok"]) is not bool or type(event["native"]) is not dict:
+        if (type(event["tool"]) is not str or type(event["ok"]) is not bool or type(event["valid"]) is not bool
+                or event["error_class"] is not None and type(event["error_class"]) is not str or type(event["native"]) is not dict):
             raise ManifestError("invalid replay trace event")
         payload = _canonical(event, "replay trace")
         data = len(payload).to_bytes(8, "big") + payload
@@ -719,7 +738,8 @@ def _run_async(coro: object) -> object:
     return result[0] if result else None
 
 
-def _create_app(core: LiteralReplay, tools: object | None, sink: ReplayTraceSink, delay_ms: int) -> tuple[FastMCP, str]:
+def _create_app(core: LiteralReplay, tools: object | None, sink: ReplayTraceSink, delay_ms: int,
+                trace_identity: dict[str, object]) -> tuple[FastMCP, str]:
     app = FastMCP("session-recall-replay", streamable_http_path="/mcp", host="127.0.0.1", port=0,
                   log_level="ERROR", stateless_http=True)
     invalid = False
@@ -747,8 +767,9 @@ def _create_app(core: LiteralReplay, tools: object | None, sink: ReplayTraceSink
                 public_bytes, items = 0, 0
             try:
                 sink.append({"start_ns": start, "end_ns": end, "compute_ns": end_compute-start,
-                             "delay_ns": max(0, total-(end_compute-start)), "tool": name, "ok": ok,
-                             "public_bytes": public_bytes, "items": items, "native": native})
+                             "delay_ns": max(0, total-(end_compute-start)), "enforced_delay_ns": max(0, total-(end_compute-start)),
+                             "tool": name, "ok": ok, "valid": ok, "error_class": native.get("error_class"),
+                             "public_bytes": public_bytes, "items": items, "native": native, **trace_identity})
             except Exception:
                 invalid = True
                 raise ManifestError("replay trace append invalidated service")
@@ -867,7 +888,16 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
             local_store: ExperimentQueryStore | None = None
             try:
                 local_tools, local_store = make_tools()
-                mcp, catalog_hash = _create_app(core, local_tools, trace_sink, delay_ms)
+                identity = {
+                    "layout_sha256": layout.seal_sha256,
+                    "profile_sha256": profile_or_none.profile_sha256 if profile_or_none else None,
+                    "index_sha256": profile_or_none.index_sha256 if profile_or_none else None,
+                    "membership_sha256": profile_or_none.membership_sha256 if profile_or_none else None,
+                    "corpus_lineage_sha256": profile_or_none.corpus_lineage_sha256 if profile_or_none else None,
+                    "oracle_corpus_sha256": profile_or_none.oracle_corpus_sha256 if profile_or_none else None,
+                    "registry_digest": replay_registry.digest.sha256,
+                }
+                mcp, catalog_hash = _create_app(core, local_tools, trace_sink, delay_ms, identity)
                 local_server = uvicorn.Server(uvicorn.Config(mcp.streamable_http_app(), host=host, port=actual_port, log_level="critical", access_log=False))
                 bootstrap.update({"server": local_server, "store": local_store, "catalog": catalog_hash})
                 created.set()
