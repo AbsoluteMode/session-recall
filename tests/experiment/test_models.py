@@ -29,6 +29,7 @@ def _minimal_manifest():
             "relpath": "prompt.json",
             "kind": "prompt",
             "placement": "task",
+            "source_adapter": "prompt-packet-v1",
             "sha256": "0" * 64,
             "provenance_id": "PV-C01-P01",
             "source_version_sha256": "1" * 64,
@@ -78,6 +79,24 @@ def test_manifest_requires_closed_artifact_placement_compatible_with_exposure(tm
     path.write_text(json.dumps(payload))
 
     with pytest.raises(ManifestError, match="task placement"):
+        load_case_manifest(path)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda p: p["artifacts"][0].pop("source_adapter"), "missing artifact fields"),
+        (lambda p: p["artifacts"][0].update(source_adapter="untrusted-v9"), "invalid source adapter"),
+        (lambda p: p["artifacts"][0].update(source_adapter="codex-jsonl-v1"), "prompt artifact"),
+    ],
+)
+def test_manifest_requires_a_closed_adapter_compatible_with_placement(tmp_path, mutate, message):
+    payload = _minimal_manifest()
+    mutate(payload)
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ManifestError, match=message):
         load_case_manifest(path)
 
 
@@ -161,6 +180,7 @@ def test_manifest_rejects_post_t0_artifact_not_after_t0(tmp_path):
         "relpath": "evaluator.json",
         "kind": "evaluator-ledger",
         "placement": "evaluator",
+        "source_adapter": "evaluator-private-v1",
         "provenance_id": "PV-C01-E01",
         "temporal_class": "post_t0_evaluator",
         "available_in": ["evaluator"],
@@ -193,6 +213,7 @@ def test_manifest_rejects_any_second_prompt_looking_artifact(
         "relpath": "other.json",
         "kind": kind,
         "placement": "task",
+        "source_adapter": "opaque-file-v1",
         "sha256": "3" * 64,
         "provenance_id": "PV-C01-X01",
         "source_version_sha256": "4" * 64,
@@ -327,6 +348,7 @@ def test_manifest_rejects_pre_t0_artifact_at_t0(tmp_path):
         "relpath": "repo.txt",
         "kind": "repository",
         "placement": "task",
+        "source_adapter": "opaque-file-v1",
         "sha256": "3" * 64,
         "provenance_id": "PV-C01-A01",
         "source_version_sha256": "4" * 64,
@@ -368,6 +390,7 @@ def test_manifest_rejects_t0_attestation_for_non_prompt_artifact(tmp_path):
         "relpath": "repo.txt",
         "kind": "repository",
         "placement": "task",
+        "source_adapter": "opaque-file-v1",
         "sha256": "3" * 64,
         "provenance_id": "PV-C01-A01",
         "source_version_sha256": "4" * 64,
@@ -402,6 +425,7 @@ def test_manifest_rejects_post_t0_artifact_exposed_to_agent(tmp_path):
         "relpath": "evaluator.json",
         "kind": "evaluator-ledger",
         "placement": "evaluator",
+        "source_adapter": "evaluator-private-v1",
         "sha256": "3" * 64,
         "provenance_id": "PV-C01-E02",
         "source_version_sha256": "4" * 64,

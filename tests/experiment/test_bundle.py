@@ -68,14 +68,18 @@ def _valid_case(tmp_path: Path) -> tuple[CaseManifest, Path, Path]:
     artifacts: list[ArtifactSpec] = []
     attestations: list[ProvenanceAttestation] = []
     definitions = [
-        ("C01-P01", "task/prompt.json", "prompt", "task", {"R0", "R1", "R2", "oracle"}, "prompt"),
-        ("C01-R01", "repo/state.json", "repository", "task", {"R0", "R1", "R2", "oracle"}, "pre_t0"),
-        ("C01-H01", "history/archive.jsonl", "history", "history", {"R1", "R2"}, "pre_t0"),
-        ("C01-O01", "oracle/evidence.jsonl", "oracle-history", "oracle_history", {"oracle"}, "pre_t0"),
-        ("C01-E01", "evaluator/gold.json", "evaluator-ledger", "evaluator", {"evaluator"}, "post_t0_evaluator"),
+        ("C01-P01", "task/prompt.json", "prompt", "task", "prompt-packet-v1", {"R0", "R1", "R2", "oracle"}, "prompt"),
+        ("C01-R01", "repo/state.json", "repository", "task", "opaque-file-v1", {"R0", "R1", "R2", "oracle"}, "pre_t0"),
+        ("C01-H01", "history/archive.jsonl", "history", "history", "codex-jsonl-v1", {"R1", "R2"}, "pre_t0"),
+        ("C01-O01", "oracle/evidence.jsonl", "oracle-history", "oracle_history", "oracle-exact-v1", {"oracle"}, "pre_t0"),
+        ("C01-E01", "evaluator/gold.json", "evaluator-ledger", "evaluator", "evaluator-private-v1", {"evaluator"}, "post_t0_evaluator"),
     ]
-    for artifact_id, relpath, kind, placement, available, temporal in definitions:
-        data = canonical_json_bytes({"artifact": artifact_id})
+    for artifact_id, relpath, kind, placement, source_adapter, available, temporal in definitions:
+        data = (
+            b'{"recorded_at":"2026-07-21T13:27:29Z","timestamp":"2026-07-21T13:27:29Z","type":"event_msg","payload":{"message":"prior context","type":"user_message"}}\n'
+            if source_adapter == "codex-jsonl-v1"
+            else canonical_json_bytes({"artifact": artifact_id})
+        )
         destination = root / relpath
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
@@ -87,6 +91,7 @@ def _valid_case(tmp_path: Path) -> tuple[CaseManifest, Path, Path]:
             artifact_id, relpath, kind, placement, _sha(data), provenance_id, _sha(data), frozenset(available), temporal,
             T0 if temporal == "prompt" else (T0 + timedelta(seconds=1) if temporal == "post_t0_evaluator" else T0 - timedelta(seconds=1)),
             T0 if temporal == "prompt" else (T0 + timedelta(seconds=1) if temporal == "post_t0_evaluator" else T0 - timedelta(seconds=1)),
+            source_adapter,
         )
         envelope = {
             "schema_version": 1, "kind": "signed_export", "attestation_id": "AT-" + artifact_id,
@@ -188,6 +193,25 @@ def test_materialize_condition_places_history_on_the_correct_side(tmp_path, cond
     assert verify_layout_hash(layout) is (condition in {"R0", "R1"})
 
 
+def test_bundle_and_layout_seal_causal_identity_and_stable_history_ids(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    r1 = materialize_condition(locked, "R1", tmp_path / "r1")
+    r2 = materialize_condition(locked, "R2", tmp_path / "r2")
+
+    assert locked.case_id == r1.case_id == r2.case_id == manifest.case_id
+    assert locked.t0 == r1.t0 == r2.t0 == manifest.t0
+    prompt = next(item for item in manifest.artifacts if item.artifact_id == manifest.prompt_artifact_id)
+    assert locked.prompt_sha256 == r1.prompt_sha256 == r2.prompt_sha256 == prompt.sha256
+    assert json.loads((r1.agent_root / "artifact-map.json").read_bytes())["C01-H01"]["evidence_id"] == "C01-H01"
+    r1_sources = json.loads((r1.builder_root / "source-map.json").read_bytes())["sources"]
+    r2_sources = json.loads((r2.builder_root / "source-map.json").read_bytes())["sources"]
+    assert r1_sources[0]["artifact_id"] == r2_sources[0]["evidence_id"] == "C01-H01"
+    assert r1_sources[0]["source_adapter"] == r2_sources[0]["source_adapter"] == "codex-jsonl-v1"
+    assert json.loads((locked.root / "LOCK.json").read_bytes())["prompt_sha256"] == prompt.sha256
+    assert json.loads((r1.root / "LAYOUT.json").read_bytes())["t0"] == "2026-07-21T13:27:30Z"
+
+
 def test_materialization_refuses_nonempty_output_and_sealing_detects_mutation(tmp_path):
     manifest, root, capture_root = _valid_case(tmp_path)
     locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
@@ -248,7 +272,7 @@ def test_seal_rejects_projected_fixed_input_mutated_before_r2_profile_seal(tmp_p
     manifest, root, capture_root = _valid_case(tmp_path)
     locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
     layout = materialize_condition(locked, "R2", tmp_path / "layout")
-    target = next(path for path in layout.builder_root.rglob("*") if path.is_file() and path.name != "native-session-map.json")
+    target = next(path for path in layout.builder_root.rglob("*") if path.is_file() and path.name != "source-map.json")
     target.write_bytes(b"changed before profile seal")
 
     with pytest.raises(ManifestError, match="expected fixed input"):
@@ -259,7 +283,7 @@ def test_seal_rejects_generated_mapping_mutated_before_oracle_profile_seal(tmp_p
     manifest, root, capture_root = _valid_case(tmp_path)
     locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
     layout = materialize_condition(locked, "oracle", tmp_path / "layout")
-    target = layout.builder_root / "native-session-map.json"
+    target = layout.builder_root / "source-map.json"
     target.write_bytes(b"substituted generated map")
 
     with pytest.raises(ManifestError, match="expected fixed input"):
@@ -310,3 +334,13 @@ def test_materialize_rejects_direct_locked_bundle_path_escape_before_writing(tmp
     with pytest.raises(ManifestError, match="locked artifact invariant"):
         materialize_condition(unsafe, "R0", tmp_path / "layout")
     assert not (tmp_path / "escaped").exists()
+
+
+def test_seal_rejects_direct_layout_with_a_builder_outside_the_layout_root(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R2", tmp_path / "layout")
+    unsafe = replace(layout, builder_root=tmp_path / "outside")
+
+    with pytest.raises(ManifestError, match="layout roots"):
+        seal_layout(unsafe, "a" * 64)

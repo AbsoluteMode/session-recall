@@ -45,6 +45,8 @@ class LockedBundle:
     lock_sha256: str
     manifest_sha256: str
     case_id: str
+    t0: datetime
+    prompt_sha256: str
     artifacts: tuple[ArtifactSpec, ...]
     traces: tuple[VerificationTrace, ...]
 
@@ -58,6 +60,9 @@ class ConditionLayout:
     service_root: Path
     lock_sha256: str
     manifest_sha256: str
+    case_id: str
+    t0: datetime
+    prompt_sha256: str
     sealed: bool
     profile_hash: str | None = None
     seal_sha256: str | None = None
@@ -137,8 +142,10 @@ def lock_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registry
             captures[attestation.attestation_id] = attestation.capture_record_sha256
         trace_hash = sha256_bytes(canonical_json_bytes([trace.canonical() for trace in report.traces]))
         manifest_sha256 = _manifest_sha(manifest)
+        prompt = next(item for item in manifest.artifacts if item.artifact_id == manifest.prompt_artifact_id)
         lock = {
             "schema_version": 1, "case_id": manifest.case_id, "manifest_sha256": manifest_sha256,
+            "t0": _stamp(manifest.t0), "prompt_sha256": prompt.sha256,
             "artifact_sha256": artifact_hashes, "source_version_sha256": source_versions,
             "capture_record_sha256": captures, "provenance_verification_sha256": trace_hash,
             "locked_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -149,7 +156,7 @@ def lock_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registry
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)
         raise
-    return LockedBundle(target, sha256_path(lock_path), manifest_sha256, manifest.case_id, manifest.artifacts, report.traces)
+    return LockedBundle(target, sha256_path(lock_path), manifest_sha256, manifest.case_id, manifest.t0, prompt.sha256, manifest.artifacts, report.traces)
 
 
 def materialize_condition(locked: LockedBundle, condition: str, layout_root: Path) -> ConditionLayout:
@@ -164,8 +171,8 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
     builder = layout_root / "builder"
     agent.mkdir()
     builder.mkdir()
-    opaque_map: dict[str, dict[str, str]] = {}
-    native_map: dict[str, dict[str, str]] = {}
+    artifact_map: dict[str, dict[str, object]] = {}
+    source_entries: list[dict[str, str]] = []
     expected_inputs: list[tuple[str, str, str, str]] = []
     try:
         for artifact in locked.artifacts:
@@ -178,41 +185,50 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
                 continue
             if artifact.temporal_class == "post_t0_evaluator":
                 continue
-            source = locked.root / artifact.relpath
             destination_id = artifact.artifact_id
             if placement == "history":
                 destination_root = agent / "history" if condition == "R1" else builder / "history"
                 if condition not in {"R1", "R2"}:
                     continue
-                opaque_id = f"evidence-{len(opaque_map) + 1:03d}"
-                opaque_map[opaque_id] = {"sha256": artifact.sha256, "path": f"history/{opaque_id}"}
-                native_map[artifact.artifact_id] = {"opaque_id": opaque_id, "sha256": artifact.sha256}
-                destination_id = opaque_id
             elif placement == "oracle_history":
                 if condition != "oracle":
                     continue
                 destination_root = builder / "oracle-history"
-                opaque_id = f"evidence-{len(native_map) + 1:03d}"
-                native_map[artifact.artifact_id] = {"opaque_id": opaque_id, "sha256": artifact.sha256}
-                destination_id = opaque_id
             else:
                 destination_root = agent / "task"
-                if artifact.kind in {"repository", "repo"}:
-                    destination_root = agent / "repository"
-                    opaque_id = f"evidence-{len(opaque_map) + 1:03d}"
-                    opaque_map[opaque_id] = {"sha256": artifact.sha256, "path": f"repository/{opaque_id}"}
-                    native_map[artifact.artifact_id] = {"opaque_id": opaque_id, "sha256": artifact.sha256}
-                    destination_id = opaque_id
             destination = destination_root / destination_id / Path(artifact.relpath).name
             destination_relpath = destination.relative_to(layout_root).as_posix()
             _copy_verified(locked.root, artifact.relpath, layout_root, destination_relpath, artifact.sha256)
             expected_inputs.append((destination_relpath, artifact.sha256, artifact.artifact_id, artifact.placement))
-        (agent / "artifact-map.json").write_bytes(canonical_json_bytes(opaque_map))
-        (builder / "native-session-map.json").write_bytes(canonical_json_bytes(native_map))
+            if placement in {"history", "oracle_history"}:
+                source_entries.append({
+                    "artifact_id": artifact.artifact_id,
+                    "evidence_id": artifact.artifact_id,
+                    "source_adapter": artifact.source_adapter,
+                    "sha256": artifact.sha256,
+                    "condition_relpath": destination_relpath,
+                })
+                if condition == "R1":
+                    artifact_map[artifact.artifact_id] = {
+                        "evidence_id": artifact.artifact_id,
+                        "path": destination.relative_to(agent).as_posix(),
+                        "size": destination.stat().st_size,
+                        "sha256": artifact.sha256,
+                        "source_adapter": artifact.source_adapter,
+                    }
+        source_map = {
+            "schema_version": 1,
+            "case_id": locked.case_id,
+            "t0": _stamp(locked.t0),
+            "prompt_sha256": locked.prompt_sha256,
+            "sources": sorted(source_entries, key=lambda item: item["artifact_id"]),
+        }
+        (agent / "artifact-map.json").write_bytes(canonical_json_bytes(artifact_map))
+        (builder / "source-map.json").write_bytes(canonical_json_bytes(source_map))
         expected_inputs.append(("agent/artifact-map.json", sha256_path(agent / "artifact-map.json"), "generated-artifact-map", "generated"))
-        expected_inputs.append(("builder/native-session-map.json", sha256_path(builder / "native-session-map.json"), "generated-native-session-map", "generated"))
+        expected_inputs.append(("builder/source-map.json", sha256_path(builder / "source-map.json"), "generated-source-map", "generated"))
         _make_readonly(agent)
-        layout = ConditionLayout(layout_root, condition, agent, builder, layout_root / "service", locked.lock_sha256, locked.manifest_sha256, False, expected_inputs=tuple(expected_inputs))
+        layout = ConditionLayout(layout_root, condition, agent, builder, layout_root / "service", locked.lock_sha256, locked.manifest_sha256, locked.case_id, locked.t0, locked.prompt_sha256, False, expected_inputs=tuple(expected_inputs))
         if condition in {"R0", "R1"}:
             return seal_layout(layout)
         return layout
@@ -223,6 +239,7 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
 
 
 def seal_layout(layout: ConditionLayout, profile_hash: str | None = None) -> ConditionLayout:
+    _validate_layout_identity(layout)
     if layout.sealed:
         return layout
     if layout.condition in {"R2", "oracle"} and (not isinstance(profile_hash, str) or not _is_hash(profile_hash)):
@@ -238,7 +255,8 @@ def seal_layout(layout: ConditionLayout, profile_hash: str | None = None) -> Con
     layout_path.chmod(0o644)
     payload = {
         "schema_version": 1, "condition": layout.condition, "lock_sha256": layout.lock_sha256,
-        "manifest_sha256": layout.manifest_sha256,
+        "manifest_sha256": layout.manifest_sha256, "case_id": layout.case_id,
+        "t0": _stamp(layout.t0), "prompt_sha256": layout.prompt_sha256,
         "profile_hash": profile_hash, "sealed": True, "files": hashes,
     }
     layout_path.write_bytes(canonical_json_bytes(payload))
@@ -257,7 +275,11 @@ def verify_layout_hash(layout: ConditionLayout) -> bool:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    if not isinstance(payload, dict) or payload.get("sealed") is not True or payload.get("condition") != layout.condition or payload.get("lock_sha256") != layout.lock_sha256 or payload.get("manifest_sha256") != layout.manifest_sha256:
+    try:
+        _validate_layout_identity(layout)
+    except (ManifestError, ValueError):
+        return False
+    if not isinstance(payload, dict) or payload.get("sealed") is not True or payload.get("condition") != layout.condition or payload.get("lock_sha256") != layout.lock_sha256 or payload.get("manifest_sha256") != layout.manifest_sha256 or payload.get("case_id") != layout.case_id or payload.get("t0") != _stamp(layout.t0) or payload.get("prompt_sha256") != layout.prompt_sha256:
         return False
     if payload.get("profile_hash") != layout.profile_hash or not isinstance(payload.get("files"), dict):
         return False
@@ -404,7 +426,10 @@ def _verify_locked_bundle(locked: LockedBundle) -> None:
         payload = json.loads(lock_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ManifestError("invalid locked bundle control file") from exc
-    if payload.get("schema_version") != 1 or payload.get("case_id") != locked.case_id or payload.get("manifest_sha256") != locked.manifest_sha256:
+    if (payload.get("schema_version") != 1 or payload.get("case_id") != locked.case_id
+            or payload.get("manifest_sha256") != locked.manifest_sha256
+            or payload.get("t0") != _stamp(locked.t0)
+            or payload.get("prompt_sha256") != locked.prompt_sha256):
         raise ManifestError("locked bundle control mismatch")
     declared = payload.get("artifact_sha256")
     if not isinstance(declared, dict):
@@ -499,14 +524,33 @@ def _safe_relative_path(value: str) -> bool:
 
 def _placement_compatible(artifact: ArtifactSpec) -> bool:
     if artifact.placement == "task":
-        return artifact.temporal_class in {"pre_t0", "prompt"} and artifact.available_in <= _CONDITIONS
+        return (artifact.temporal_class in {"pre_t0", "prompt"} and artifact.available_in <= _CONDITIONS
+                and artifact.source_adapter == ("prompt-packet-v1" if artifact.temporal_class == "prompt" else "opaque-file-v1"))
     if artifact.placement == "history":
-        return artifact.temporal_class == "pre_t0" and artifact.available_in == frozenset({"R1", "R2"})
+        return (artifact.temporal_class == "pre_t0" and artifact.available_in == frozenset({"R1", "R2"})
+                and artifact.source_adapter in {"claude-jsonl-v1", "codex-jsonl-v1"})
     if artifact.placement == "oracle_history":
-        return artifact.temporal_class == "pre_t0" and artifact.available_in == frozenset({"oracle"})
+        return (artifact.temporal_class == "pre_t0" and artifact.available_in == frozenset({"oracle"})
+                and artifact.source_adapter == "oracle-exact-v1")
     if artifact.placement == "evaluator":
-        return artifact.temporal_class == "post_t0_evaluator" and artifact.available_in == frozenset({"evaluator"})
+        return (artifact.temporal_class == "post_t0_evaluator" and artifact.available_in == frozenset({"evaluator"})
+                and artifact.source_adapter == "evaluator-private-v1")
     return False
+
+
+def _stamp(value: datetime) -> str:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() != UTC.utcoffset(value):
+        raise ManifestError("sealed T0 must be aware UTC")
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _validate_layout_identity(layout: ConditionLayout) -> None:
+    if not _safe_identifier(layout.case_id) or not _is_hash(layout.lock_sha256) or not _is_hash(layout.manifest_sha256) or not _is_hash(layout.prompt_sha256):
+        raise ManifestError("invalid sealed layout identity")
+    if (layout.agent_root != layout.root / "agent" or layout.builder_root != layout.root / "builder"
+            or layout.service_root != layout.root / "service"):
+        raise ManifestError("layout roots must remain below the layout root")
+    _stamp(layout.t0)
 
 
 def sha256_bytes(data: bytes) -> str:

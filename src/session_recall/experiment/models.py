@@ -20,6 +20,14 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PROMPT_CONDITIONS = frozenset({"R0", "R1", "R2", "oracle"})
 _PLACEMENTS = frozenset({"task", "history", "oracle_history", "evaluator"})
+_SOURCE_ADAPTERS = frozenset({
+    "opaque-file-v1",
+    "prompt-packet-v1",
+    "claude-jsonl-v1",
+    "codex-jsonl-v1",
+    "oracle-exact-v1",
+    "evaluator-private-v1",
+})
 
 
 class ManifestError(ValueError):
@@ -39,6 +47,7 @@ class ArtifactSpec:
     temporal_class: str
     valid_time: datetime
     recorded_time: datetime
+    source_adapter: str | None = None
 
 
 @dataclass(frozen=True)
@@ -142,8 +151,9 @@ def load_case_manifest(path: Path) -> CaseManifest:
     prompt = by_artifact.get(prompt_artifact_id)
     if prompt is None:
         raise ManifestError(f"missing prompt artifact {prompt_artifact_id}")
-    if prompt.kind != "prompt" or prompt.temporal_class != "prompt" or prompt.placement != "task":
-        raise ManifestError(f"prompt artifact {prompt_artifact_id} must have task placement, kind, and temporal class prompt")
+    if (prompt.kind != "prompt" or prompt.temporal_class != "prompt"
+            or prompt.placement != "task" or prompt.source_adapter != "prompt-packet-v1"):
+        raise ManifestError(f"prompt artifact {prompt_artifact_id} must have task placement, prompt-packet adapter, kind, and temporal class prompt")
     if prompt.available_in != _PROMPT_CONDITIONS:
         raise ManifestError("prompt artifact must be available in all agent conditions")
     for artifact in artifacts:
@@ -210,7 +220,7 @@ def _attestation(raw: Any) -> ProvenanceAttestation:
 
 def _artifact(raw: Any) -> ArtifactSpec:
     _object(raw, {
-        "artifact_id", "relpath", "kind", "placement", "sha256", "provenance_id",
+        "artifact_id", "relpath", "kind", "placement", "source_adapter", "sha256", "provenance_id",
         "source_version_sha256", "available_in", "temporal_class", "valid_time",
         "recorded_time",
     }, "artifact")
@@ -226,6 +236,9 @@ def _artifact(raw: Any) -> ArtifactSpec:
     placement = _string(raw["placement"], "artifact placement")
     if placement not in _PLACEMENTS:
         raise ManifestError(f"invalid artifact placement {placement}")
+    source_adapter = _string(raw["source_adapter"], "source_adapter")
+    if source_adapter not in _SOURCE_ADAPTERS:
+        raise ManifestError(f"invalid source adapter {source_adapter}")
     return ArtifactSpec(
         artifact_id=_identifier(raw["artifact_id"], "artifact_id"),
         relpath=_relpath(raw["relpath"], "relpath"),
@@ -238,6 +251,7 @@ def _artifact(raw: Any) -> ArtifactSpec:
         temporal_class=temporal_class,
         valid_time=_timestamp(raw["valid_time"], "valid_time"),
         recorded_time=_timestamp(raw["recorded_time"], "recorded_time"),
+        source_adapter=source_adapter,
     )
 
 
@@ -298,15 +312,24 @@ def _validate_placement(artifact: ArtifactSpec) -> None:
     if artifact.placement == "task":
         if artifact.temporal_class not in {"pre_t0", "prompt"} or not artifact.available_in <= _PROMPT_CONDITIONS:
             raise ManifestError(f"task placement for artifact {artifact.artifact_id} must be agent-only pre-T0/prompt")
+        expected_adapter = "prompt-packet-v1" if artifact.temporal_class == "prompt" else "opaque-file-v1"
+        if artifact.source_adapter != expected_adapter:
+            raise ManifestError(f"task placement for artifact {artifact.artifact_id} has incompatible source adapter")
     elif artifact.placement == "history":
         if artifact.temporal_class != "pre_t0" or artifact.available_in != frozenset({"R1", "R2"}):
             raise ManifestError(f"history placement for artifact {artifact.artifact_id} must be pre-T0 and available exactly in R1/R2")
+        if artifact.source_adapter not in {"claude-jsonl-v1", "codex-jsonl-v1"}:
+            raise ManifestError(f"history placement for artifact {artifact.artifact_id} has incompatible source adapter")
     elif artifact.placement == "oracle_history":
         if artifact.temporal_class != "pre_t0" or artifact.available_in != frozenset({"oracle"}):
             raise ManifestError(f"oracle_history placement for artifact {artifact.artifact_id} must be pre-T0 and available only in oracle")
+        if artifact.source_adapter != "oracle-exact-v1":
+            raise ManifestError(f"oracle_history placement for artifact {artifact.artifact_id} has incompatible source adapter")
     elif artifact.placement == "evaluator":
         if artifact.temporal_class != "post_t0_evaluator" or artifact.available_in != frozenset({"evaluator"}):
             raise ManifestError(f"evaluator placement for artifact {artifact.artifact_id} must be post-T0 evaluator-only")
+        if artifact.source_adapter != "evaluator-private-v1":
+            raise ManifestError(f"evaluator placement for artifact {artifact.artifact_id} has incompatible source adapter")
 
 
 def _object(value: Any, fields: set[str], name: str) -> None:
