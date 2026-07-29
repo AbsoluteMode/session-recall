@@ -25,7 +25,12 @@ import unicodedata
 import weakref
 from typing import Any
 
-from .bundle import ConditionLayout, _verify_layout_lock_binding, verify_layout_hash
+from .bundle import (
+    ConditionLayout,
+    _LOCK_CAPABILITIES,
+    _MATERIALIZATION_CAPABILITIES,
+    _layout_capability_snapshot,
+)
 from .models import ManifestError, VirtualClock, canonical_json_bytes
 
 
@@ -923,16 +928,17 @@ def _trim_utf8(data: bytes, maximum: int) -> str:
     return data[:end].decode("utf-8")
 
 
-def _load_entries(bound: _BoundLayout, locked_root: Path) -> tuple[_FileEntry, ...]:
-    raw = _read_all(bound.root, "agent/artifact-map.json")
+def _entries_from_visible_snapshots(bound: _BoundLayout, inventory: dict[str, dict[str, object]],
+                                    snapshots: dict[str, object]) -> tuple[_FileEntry, ...]:
+    """Build public file entries from the admitted artifact-map snapshot only."""
+    map_handle = snapshots.get("artifact-map.json")
+    if map_handle is None:
+        raise ManifestError("visible replay artifact map is missing")
+    map_size = os.fstat(map_handle.fileno()).st_size
+    raw = os.pread(map_handle.fileno(), map_size, 0)
     mapping = _strict_json(raw, "artifact map")
-    if type(mapping) is not dict:
+    if _canonical_bytes(mapping, "artifact map") != raw or type(mapping) is not dict:
         raise ManifestError("invalid artifact map")
-    lock = _strict_json(_read_all(locked_root, "LOCK.json"), "LOCK")
-    artifacts = lock.get("artifacts") if type(lock) is dict else None
-    if type(artifacts) is not list:
-        raise ManifestError("invalid locked replay artifacts")
-    original = {item.get("artifact_id"): item.get("relpath") for item in artifacts if type(item) is dict}
     entries: list[_FileEntry] = []
     for artifact_id, item in mapping.items():
         if type(artifact_id) is not str or not _IDENTIFIER.fullmatch(artifact_id) or _UUID.fullmatch(artifact_id):
@@ -950,26 +956,21 @@ def _load_entries(bound: _BoundLayout, locked_root: Path) -> tuple[_FileEntry, .
         digest = item["sha256"]
         if type(size) is not int or size < 0 or type(digest) is not str or not _HASH.fullmatch(digest):
             raise ManifestError("invalid artifact map entry")
-        fd = _open_regular(bound.agent_root, disk_relpath)
-        try:
-            info = os.fstat(fd)
-            # The data file is deliberately not read here.  `_snapshot_entries`
-            # streams it once, via the descriptor, while it both validates the
-            # manifest digest and copies the bytes into an anonymous snapshot.
-            # A second validation pass here would reintroduce a TOCTOU window
-            # and violates the one-pass snapshot contract.
-            if info.st_size != size:
-                raise ManifestError("artifact map no longer matches sealed bytes")
-        finally:
-            os.close(fd)
+        handle = snapshots.get(disk_relpath)
+        expected = inventory.get("agent/" + disk_relpath)
+        if handle is None or expected is None or expected.get("type") != "file" or expected.get("sha256") != digest:
+            raise ManifestError("artifact map does not match visible inventory")
+        info = os.fstat(handle.fileno())
+        if info.st_size != size:
+            raise ManifestError("artifact map size does not match visible snapshot")
         if disk_relpath.startswith("history/"):
             area = "history"
             public = disk_relpath.removeprefix("history/")
         else:
-            source_relpath = original.get(artifact_id)
-            if type(source_relpath) is not str:
-                raise ManifestError("artifact map lacks locked source")
-            area = "repository" if source_relpath.startswith("repo/") else "task"
+            # Task3's sealed visible map deliberately omits the private locked
+            # source relpath.  Such projected task artifacts therefore remain
+            # in the public task area rather than reopening LOCK.json.
+            area = "task"
             public = disk_relpath.removeprefix("task/")
         entries.append(_FileEntry(area, artifact_id, _safe_relative(public, "public"), disk_relpath,
                                   size, digest, info.st_dev, info.st_ino, info.st_mtime_ns))
@@ -978,90 +979,184 @@ def _load_entries(bound: _BoundLayout, locked_root: Path) -> tuple[_FileEntry, .
     return tuple(sorted(entries, key=lambda item: (item.area, item.path)))
 
 
-def _read_all(root: Path, relpath: str) -> bytes:
-    fd = _open_regular(root, relpath)
+def _layout_inventory(payload: object, layout: ConditionLayout) -> dict[str, dict[str, object]]:
+    """Validate the externally sealed, canonical visible-layout inventory."""
+    required = {"schema_version", "condition", "lock_sha256", "manifest_sha256", "case_id", "t0",
+                "prompt_sha256", "prompt_source_record_sha256", "profile_hash", "sealed", "files"}
+    if type(payload) is not dict or set(payload) != required:
+        raise ManifestError("invalid sealed replay layout control")
+    expected = {
+        "schema_version": 1, "condition": layout.condition, "lock_sha256": layout.lock_sha256,
+        "manifest_sha256": layout.manifest_sha256, "case_id": layout.case_id,
+        "t0": _stamp(layout.t0), "prompt_sha256": layout.prompt_sha256,
+        "prompt_source_record_sha256": list(layout.prompt_source_record_sha256),
+        "profile_hash": layout.profile_hash, "sealed": True,
+    }
+    if any(payload.get(name) != value for name, value in expected.items()) or type(payload["files"]) is not dict:
+        raise ManifestError("sealed replay layout control mismatch")
+    inventory: dict[str, dict[str, object]] = {}
+    for relpath, entry in payload["files"].items():
+        if type(relpath) is not str or (relpath != "." and _safe_relative(relpath, "layout inventory") != relpath):
+            raise ManifestError("invalid sealed replay inventory path")
+        if type(entry) is not dict or type(entry.get("type")) is not str or type(entry.get("mode")) is not int or isinstance(entry.get("mode"), bool):
+            raise ManifestError("invalid sealed replay inventory entry")
+        if entry["mode"] < 0 or entry["mode"] > 0o777:
+            raise ManifestError("invalid sealed replay inventory mode")
+        if entry["type"] == "directory":
+            if set(entry) != {"type", "mode"}:
+                raise ManifestError("invalid sealed replay inventory entry")
+        elif entry["type"] == "file":
+            allowed = {"type", "mode"} if relpath == "LAYOUT.json" else {"type", "mode", "sha256"}
+            if set(entry) != allowed or ("sha256" in entry and (type(entry["sha256"]) is not str or not _HASH.fullmatch(entry["sha256"]))):
+                raise ManifestError("invalid sealed replay inventory entry")
+        else:
+            raise ManifestError("invalid sealed replay inventory entry")
+        inventory[relpath] = dict(entry)
+    if inventory.get(".", {}).get("type") != "directory" or inventory.get("agent", {}).get("type") != "directory" or inventory.get("LAYOUT.json", {}).get("type") != "file":
+        raise ManifestError("sealed replay inventory lacks visible roots")
+    return inventory
+
+
+def _admit_visible_layout(layout: ConditionLayout) -> tuple[_BoundLayout, dict[str, dict[str, object]]]:
+    """Admit one materialized layout without rereading Task3 private inputs."""
+    if type(layout) is not ConditionLayout:
+        raise ManifestError("invalid replay layout")
+    if (type(layout.condition) is not str or layout.condition not in {"R0", "R1", "R2", "oracle"}
+            or layout.sealed is not True or type(layout.seal_sha256) is not str or not _HASH.fullmatch(layout.seal_sha256)
+            or type(layout.lock_sha256) is not str or not _HASH.fullmatch(layout.lock_sha256)
+            or type(layout.manifest_sha256) is not str or not _HASH.fullmatch(layout.manifest_sha256)
+            or type(layout.prompt_sha256) is not str or not _HASH.fullmatch(layout.prompt_sha256)
+            or type(layout.case_id) is not str or not _IDENTIFIER.fullmatch(layout.case_id)
+            or type(layout.materialization_capability) is not str
+            or layout.agent_root != layout.root / "agent" or layout.builder_root != layout.root / "builder"
+            or layout.service_root != layout.root / "service"):
+        raise ManifestError("invalid sealed replay layout identity")
+    _stamp(layout.t0)
+    if ((layout.condition in {"R0", "R1"} and layout.profile_hash is not None)
+            or (layout.condition in {"R2", "oracle"} and (type(layout.profile_hash) is not str or not _HASH.fullmatch(layout.profile_hash)))):
+        raise ManifestError("invalid sealed replay profile")
+    if (_LOCK_CAPABILITIES.get(layout.materialization_capability) is None
+            or _layout_capability_snapshot(layout) not in _MATERIALIZATION_CAPABILITIES.get(layout.materialization_capability, set())):
+        raise ManifestError("layout lacks a materialization capability")
+    layout_fd = _open_regular(Path(str(layout.root)), "LAYOUT.json")
     try:
-        return _read_fd(fd)
+        layout_bytes = _read_fd(layout_fd)
     finally:
-        os.close(fd)
-
-
-def _control_private_strings(value: object, field: str = "") -> tuple[str, ...]:
-    found: set[str] = set()
-    def visit(item: object, key: str) -> None:
-        if type(item) is str and len(item) >= 3:
-            normalized = re.sub(r"[^a-z0-9]", "", key.casefold())
-            if (_PATH_TEXT.search(item) or _UUID.search(item) or _COMPACT_NATIVE.search(item)
-                    or _PRIVATE_KEY.search(normalized)):
-                found.add(item)
-        elif type(item) is list:
-            for child in item:
-                visit(child, key)
-        elif type(item) is dict:
-            for child_key, child in item.items():
-                if type(child_key) is str:
-                    visit(child, child_key)
-    visit(value, field)
-    return tuple(sorted(found))
-
-
-def _bound_layout(layout: ConditionLayout) -> _BoundLayout:
-    layout_control = _read_all(layout.root, "LAYOUT.json")
-    lock_control = _read_all(layout.locked_root, "LOCK.json")
-    source_control = _read_all(layout.builder_root, "source-map.json")
-    controls = (_strict_json(layout_control, "LAYOUT"), _strict_json(lock_control, "LOCK"),
-                _strict_json(source_control, "source map"))
-    root_info = os.stat(layout.root, follow_symlinks=False)
-    agent_info = os.stat(layout.agent_root, follow_symlinks=False)
-    if not stat.S_ISDIR(root_info.st_mode) or not stat.S_ISDIR(agent_info.st_mode):
-        raise ManifestError("sealed replay root is unsafe")
-    markers = set()
-    for control in controls:
-        markers.update(_control_private_strings(control))
-    markers.update({str(layout.root), str(layout.agent_root), str(layout.builder_root),
-                    str(layout.service_root), str(layout.locked_root)})
-    return _BoundLayout(Path(str(layout.root)), Path(str(layout.agent_root)), _sha(layout_control),
-                        root_info.st_dev, root_info.st_ino, agent_info.st_dev, agent_info.st_ino,
-                        str(layout.condition), str(layout.case_id), layout.t0,
-                        tuple(sorted(marker for marker in markers if len(marker) >= 3)))
-
-
-def _snapshot_entries(bound: _BoundLayout, entries: tuple[_FileEntry, ...]) -> dict[tuple[str, str], object]:
-    snapshots: dict[tuple[str, str], object] = {}
+        os.close(layout_fd)
+    if _sha(layout_bytes) != layout.seal_sha256:
+        raise ManifestError("sealed replay layout external hash mismatch")
+    payload = _strict_json(layout_bytes, "LAYOUT")
+    if _canonical_bytes(payload, "LAYOUT") != layout_bytes:
+        raise ManifestError("sealed replay layout is not canonical")
+    inventory = _layout_inventory(payload, layout)
+    root_fd = _open_root(Path(str(layout.root)))
     try:
-        for entry in entries:
-            source = _open_regular(bound.agent_root, entry.disk_relpath)
-            handle = tempfile.TemporaryFile(mode="w+b")
-            digest = hashlib.sha256()
-            decoder = codecs.getincrementaldecoder("utf-8")("strict")
-            size = 0
+        root_info = os.fstat(root_fd)
+        agent_fd = os.open("agent", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+        try:
+            agent_info = os.fstat(agent_fd)
+        finally:
+            os.close(agent_fd)
+    except OSError as exc:
+        raise ManifestError("sealed replay visible root is unsafe") from exc
+    finally:
+        os.close(root_fd)
+    if (not stat.S_ISDIR(root_info.st_mode) or not stat.S_ISDIR(agent_info.st_mode)
+            or stat.S_IMODE(root_info.st_mode) != inventory["."]["mode"]
+            or stat.S_IMODE(agent_info.st_mode) != inventory["agent"]["mode"]):
+        raise ManifestError("sealed replay visible root changed")
+    markers = (str(layout.root), str(layout.agent_root), str(layout.builder_root), str(layout.service_root),
+               str(layout.locked_root), layout.case_id)
+    bound = _BoundLayout(Path(str(layout.root)), Path(str(layout.agent_root)), _sha(layout_bytes),
+                         root_info.st_dev, root_info.st_ino, agent_info.st_dev, agent_info.st_ino,
+                         layout.condition, layout.case_id, layout.t0, markers)
+    return bound, inventory
+
+
+def _snapshot_visible_agent(bound: _BoundLayout, inventory: dict[str, dict[str, object]]) -> dict[str, object]:
+    """Enumerate and copy exactly the agent-visible sealed files once."""
+    expected = {path: entry for path, entry in inventory.items() if path == "agent" or path.startswith("agent/")}
+    actual: set[str] = set()
+    snapshots: dict[str, object] = {}
+
+    def copy_regular(parent_fd: int, name: str, relpath: str, entry: dict[str, object]) -> None:
+        try:
+            source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+        except OSError as exc:
+            raise ManifestError("unsafe visible replay file") from exc
+        handle = tempfile.TemporaryFile(mode="w+b")
+        digest = hashlib.sha256()
+        decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        try:
+            info = os.fstat(source)
+            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != entry["mode"]:
+                raise ManifestError("sealed replay layout visible file type or mode changed")
             try:
-                info = os.fstat(source)
-                if not stat.S_ISREG(info.st_mode) or info.st_size != entry.size:
-                    raise ManifestError("sealed replay source changed before snapshot")
+                while block := os.read(source, _SCAN_BLOCK):
+                    digest.update(block)
+                    decoder.decode(block, final=False)
+                    handle.write(block)
+                decoder.decode(b"", final=True)
+            except UnicodeDecodeError as exc:
+                raise ManifestError("replay file is not strict UTF-8") from exc
+            if digest.hexdigest() != entry["sha256"]:
+                raise ManifestError("sealed replay layout visible file bytes changed")
+            handle.flush()
+            handle.seek(0)
+            snapshots[relpath.removeprefix("agent/")] = handle
+        except BaseException:
+            handle.close()
+            raise
+        finally:
+            os.close(source)
+
+    def walk(directory_fd: int, relpath: str) -> None:
+        actual.add(relpath)
+        entry = expected.get(relpath)
+        info = os.fstat(directory_fd)
+        if entry is None or entry.get("type") != "directory" or stat.S_IMODE(info.st_mode) != entry["mode"]:
+            raise ManifestError("sealed replay layout visible directory inventory mismatch")
+        with os.scandir(directory_fd) as children:
+            for child in children:
+                child_relpath = f"{relpath}/{child.name}"
+                child_entry = expected.get(child_relpath)
                 try:
-                    while block := os.read(source, _SCAN_BLOCK):
-                        digest.update(block)
-                        decoder.decode(block, final=False)
-                        handle.write(block)
-                        size += len(block)
-                    decoder.decode(b"", final=True)
-                except UnicodeDecodeError as exc:
-                    raise ManifestError("replay file is not strict UTF-8") from exc
-                if digest.hexdigest() != entry.sha256 or size != entry.size:
-                    raise ManifestError("sealed replay source bytes changed before snapshot")
-                handle.flush()
-                handle.seek(0)
-                snapshots[(entry.area, entry.path)] = handle
-            except BaseException:
-                handle.close()
-                raise
-            finally:
-                os.close(source)
-        return snapshots
-    except BaseException:
-        _close_snapshots(snapshots)
-        raise
+                    child_info = child.stat(follow_symlinks=False)
+                except OSError as exc:
+                    raise ManifestError("unsafe visible replay node") from exc
+                if child_entry is None:
+                    raise ManifestError("sealed replay layout has an extra visible node")
+                if stat.S_ISDIR(child_info.st_mode):
+                    try:
+                        child_fd = os.open(child.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+                    except OSError as exc:
+                        raise ManifestError("unsafe visible replay directory") from exc
+                    try:
+                        walk(child_fd, child_relpath)
+                    finally:
+                        os.close(child_fd)
+                elif stat.S_ISREG(child_info.st_mode):
+                    actual.add(child_relpath)
+                    if child_entry.get("type") != "file":
+                        raise ManifestError("sealed replay layout visible file inventory mismatch")
+                    copy_regular(directory_fd, child.name, child_relpath, child_entry)
+                else:
+                    raise ManifestError("sealed replay layout visible node is not regular")
+
+    root_fd = _open_root(bound.root)
+    try:
+        agent_fd = os.open("agent", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+        try:
+            walk(agent_fd, "agent")
+        finally:
+            os.close(agent_fd)
+    except OSError as exc:
+        raise ManifestError("unsafe visible replay root") from exc
+    finally:
+        os.close(root_fd)
+    if actual != set(expected):
+        raise ManifestError("sealed replay layout is missing a visible node")
+    return snapshots
 
 
 def _runtime_specs(registry: ReplayToolRegistry, t0: datetime) -> dict[str, _RuntimeSpec]:
@@ -1080,23 +1175,28 @@ def build_replay_core(layout: ConditionLayout, clock: VirtualClock, registry: Re
     """Bind a closed file/fixture interface to one externally sealed layout."""
     if type(layout) is not ConditionLayout:
         raise ManifestError("invalid replay layout")
-    if not layout.sealed or not verify_layout_hash(layout):
-        raise ManifestError("replay layout external seal is invalid")
-    _verify_layout_lock_binding(layout)
     if type(clock) is not VirtualClock or type(clock.now) is not datetime or clock.now.tzinfo is not UTC or clock.now != layout.t0:
         raise ManifestError("replay clock does not equal sealed T0")
     if type(registry) is not ReplayToolRegistry:
         raise ManifestError("invalid replay registry")
     registry._validate_locked()
-    bound = _bound_layout(layout)
-    entries = _load_entries(bound, Path(str(layout.locked_root)))
+    bound, inventory = _admit_visible_layout(layout)
     # All registry receipts and T0 bindings are checked before opening any
     # payload descriptor.  A bad tool setup must never allocate a snapshot.
     specs = _runtime_specs(registry, bound.t0)
     registry_digest = registry.digest
     snapshots: dict[tuple[str, str], object] = {}
+    visible_snapshots: dict[str, object] = {}
     try:
-        snapshots = _snapshot_entries(bound, entries)
+        visible_snapshots = _snapshot_visible_agent(bound, inventory)
+        entries = _entries_from_visible_snapshots(bound, inventory, visible_snapshots)
+        for entry in entries:
+            handle = visible_snapshots.pop(entry.disk_relpath, None)
+            if handle is None:
+                raise ManifestError("visible replay snapshot is missing")
+            snapshots[(entry.area, entry.path)] = handle
+        _close_snapshots(visible_snapshots)
+        visible_snapshots = {}
         snapshot = _sha(_canonical_bytes({
             "layout": bound.layout_control_sha256,
             "entries": [{"area": item.area, "evidence_id": item.evidence_id, "path": item.path,
@@ -1112,5 +1212,6 @@ def build_replay_core(layout: ConditionLayout, clock: VirtualClock, registry: Re
         snapshots = {}
         return core
     except BaseException:
+        _close_snapshots(visible_snapshots)
         _close_snapshots(snapshots)
         raise

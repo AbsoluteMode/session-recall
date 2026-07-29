@@ -3,10 +3,12 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import gc
+import hashlib
 import json
 import os
 import base64
 from pathlib import Path
+import shutil
 import subprocess
 import time
 import weakref
@@ -490,7 +492,7 @@ def test_registry_validation_is_manifest_only_and_precedes_snapshot_creation(tmp
         called = True
         pytest.fail("wrong tool receipt allocated a snapshot")
 
-    monkeypatch.setattr("session_recall.experiment.replay_core._snapshot_entries", no_snapshot)
+    monkeypatch.setattr("session_recall.experiment.replay_core._snapshot_visible_agent", no_snapshot)
     with pytest.raises(ManifestError, match="receipt clock"):
         build_replay_core(layout, VirtualClock(T0), ReplayToolRegistry().register(_spec(clock=VirtualClock(T0 + timedelta(seconds=1)))).lock())
     assert called is False
@@ -527,3 +529,107 @@ def test_abandoned_core_weakref_cleanup_closes_snapshots(tmp_path):
     assert reference() is None
     assert capability not in _CORE_CAPABILITIES
     assert all(handle.closed for handle in state.snapshots.values())
+
+
+def test_visible_admission_reads_large_source_bytes_once_total(tmp_path, monkeypatch):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core
+
+    payload = (b'{"recorded_at":"2026-07-21T13:27:29Z","timestamp":"2026-07-21T13:27:29Z",'
+               b'"type":"event_msg","payload":{"message":"' + b"x" * 500_000 + b'","type":"user_message"}}\n')
+    layout = _layout(tmp_path, history_bytes=payload)
+    archive = layout.agent_root / "history/C01-H01/archive.jsonl"
+    source_inode = archive.stat().st_ino
+    original_read = os.read
+    source_bytes = 0
+
+    def counted_read(fd, amount):
+        nonlocal source_bytes
+        if os.fstat(fd).st_ino == source_inode:
+            block = original_read(fd, amount)
+            source_bytes += len(block)
+            return block
+        return original_read(fd, amount)
+
+    monkeypatch.setattr(os, "read", counted_read)
+    core = build_replay_core(layout, VirtualClock(T0), ReplayToolRegistry().lock())
+    assert source_bytes == len(payload)
+    assert core.search_text("history", "x" * 128).items
+
+
+def test_visible_admission_fifo_replacement_fails_promptly(tmp_path, monkeypatch):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core
+
+    layout = _layout(tmp_path)
+    archive = layout.agent_root / "history/C01-H01/archive.jsonl"
+    archive.parent.chmod(0o755)
+    archive.chmod(0o644)
+    real_open = os.open
+
+    def replace_final(name, flags, *args, **kwargs):
+        if name == archive.name and kwargs.get("dir_fd") is not None and archive.exists():
+            archive.unlink()
+            os.mkfifo(archive)
+        return real_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", replace_final)
+    started = time.monotonic()
+    with pytest.raises(ManifestError, match="layout|visible|unsafe"):
+        build_replay_core(layout, VirtualClock(T0), ReplayToolRegistry().lock())
+    assert time.monotonic() - started < 1
+
+
+def test_visible_admission_rejects_fabricated_and_tampered_layout_controls(tmp_path):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core
+
+    layout = _layout(tmp_path)
+    copied_root = tmp_path / "copied"
+    shutil.copytree(layout.root, copied_root)
+    copied = replace(layout, root=copied_root, agent_root=copied_root / "agent",
+                     builder_root=copied_root / "builder", service_root=copied_root / "service")
+    with pytest.raises(ManifestError, match="capability"):
+        build_replay_core(copied, VirtualClock(T0), ReplayToolRegistry().lock())
+
+    layout_path = layout.root / "LAYOUT.json"
+    layout_path.chmod(0o644)
+    raw = layout_path.read_bytes()
+    layout_path.write_bytes(raw + b" ")
+    with pytest.raises(ManifestError, match="external hash"):
+        build_replay_core(layout, VirtualClock(T0), ReplayToolRegistry().lock())
+
+    payload = json.loads(raw)
+    payload["condition"] = "R0"
+    control = canonical_json_bytes(payload)
+    layout_path.write_bytes(control)
+    forged = replace(layout, seal_sha256=hashlib.sha256(control).hexdigest())
+    with pytest.raises(ManifestError, match="control mismatch"):
+        build_replay_core(forged, VirtualClock(T0), ReplayToolRegistry().lock())
+
+    payload = json.loads(raw)
+    del payload["files"]["agent/artifact-map.json"]
+    inventory = canonical_json_bytes(payload)
+    layout_path.write_bytes(inventory)
+    forged = replace(layout, seal_sha256=hashlib.sha256(inventory).hexdigest())
+    with pytest.raises(ManifestError, match="extra visible|missing a visible|inventory"):
+        build_replay_core(forged, VirtualClock(T0), ReplayToolRegistry().lock())
+
+
+def test_visible_admission_rejects_missing_and_extra_agent_nodes(tmp_path):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core
+
+    missing_root = tmp_path / "missing"
+    missing_root.mkdir()
+    missing = _layout(missing_root)
+    archive = missing.agent_root / "history/C01-H01/archive.jsonl"
+    archive.parent.chmod(0o755)
+    archive.chmod(0o644)
+    archive.unlink()
+    with pytest.raises(ManifestError, match="missing a visible|layout"):
+        build_replay_core(missing, VirtualClock(T0), ReplayToolRegistry().lock())
+
+    extra_root = tmp_path / "extra"
+    extra_root.mkdir()
+    extra = _layout(extra_root)
+    extra.agent_root.chmod(0o755)
+    (extra.agent_root / "unexpected.txt").write_text("extra")
+    with pytest.raises(ManifestError, match="extra visible|layout"):
+        build_replay_core(extra, VirtualClock(T0), ReplayToolRegistry().lock())
