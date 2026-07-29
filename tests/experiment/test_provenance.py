@@ -113,3 +113,86 @@ def test_validate_artifact_times_requires_both_times_before_t0():
 
     with pytest.raises(ManifestError, match="recorded time is not before T0"):
         validate_artifact_times(spec, T0)
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_cut_rejects_non_finite_json_constants(tmp_path, constant):
+    source = tmp_path / "source.jsonl"
+    source.write_text(
+        '{"timestamp":' + constant + ',"recorded_at":"2026-07-21T13:27:29Z"}\n'
+    )
+
+    with pytest.raises(ManifestError, match="invalid JSON"):
+        cut_jsonl(
+            source,
+            tmp_path / "cut.jsonl",
+            t0=T0,
+            timestamp_pointer=("timestamp",),
+            recorded_pointer=("recorded_at",),
+        )
+
+
+def test_parse_rfc3339_rejects_fractional_seconds_beyond_microseconds():
+    with pytest.raises(ManifestError, match="fractional seconds"):
+        parse_rfc3339("2026-07-21T13:27:29.1234567Z")
+
+
+def test_cut_preserves_existing_destination_when_late_source_record_is_invalid(tmp_path):
+    source = tmp_path / "source.jsonl"
+    source.write_text(
+        '{"timestamp":"2026-07-21T13:27:29Z","recorded_at":"2026-07-21T13:27:29Z"}\n'
+        '{"timestamp":"2026-07-21T13:27:29Z"}\n'
+    )
+    destination = tmp_path / "cut.jsonl"
+    destination.write_bytes(b"existing destination\n")
+
+    with pytest.raises(ManifestError, match="recorded_at"):
+        cut_jsonl(
+            source,
+            destination,
+            t0=T0,
+            timestamp_pointer=("timestamp",),
+            recorded_pointer=("recorded_at",),
+        )
+
+    assert destination.read_bytes() == b"existing destination\n"
+    assert not list(tmp_path.glob(".cut.jsonl.*.tmp"))
+
+
+def test_cut_rejects_naive_t0(tmp_path):
+    source = tmp_path / "source.jsonl"
+    source.write_text(
+        '{"timestamp":"2026-07-21T13:27:29Z","recorded_at":"2026-07-21T13:27:29Z"}\n'
+    )
+
+    with pytest.raises(ManifestError, match="naive T0"):
+        cut_jsonl(
+            source,
+            tmp_path / "cut.jsonl",
+            t0=datetime(2026, 7, 21, 13, 27, 30),
+            timestamp_pointer=("timestamp",),
+            recorded_pointer=("recorded_at",),
+        )
+
+
+@pytest.mark.parametrize("time_field", ["valid_time", "recorded_time"])
+def test_validate_artifact_times_rejects_naive_artifact_times(time_field):
+    times = {
+        "valid_time": T0 - timedelta(seconds=1),
+        "recorded_time": T0 - timedelta(seconds=1),
+    }
+    times[time_field] = datetime(2026, 7, 21, 13, 27, 29)
+    spec = ArtifactSpec(
+        artifact_id="C01-A01",
+        relpath="a.json",
+        kind="evidence",
+        sha256="0" * 64,
+        provenance_id="PV-C01-A01",
+        source_version_sha256="1" * 64,
+        available_in=frozenset({"R0"}),
+        temporal_class="pre_t0",
+        **times,
+    )
+
+    with pytest.raises(ManifestError, match=f"naive {time_field.replace('_', ' ')}"):
+        validate_artifact_times(spec, T0)
