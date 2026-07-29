@@ -863,6 +863,14 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
             _entries, membership_bytes = _membership(db_path, relative_mapping, proof, records,
                                                       oracle=False, expected_fingerprint=fingerprint.digest)
             (layout.service_root / "MEMBERSHIP.json").write_bytes(membership_bytes)
+            # Membership describes indexed chunks only.  Preserve the complete
+            # Task3.5 proof record set as a separately sealed service member so
+            # replay wrappers can account for raw-only transcript records too.
+            (layout.service_root / "LINEAGE.json").write_bytes(canonical_json_bytes({
+                "schema_version": 1,
+                "corpus_lineage_sha256": proof.corpus_lineage_sha256,
+                "records": [record.canonical() for record in proof.records],
+            }))
             corpus_lineage = proof.corpus_lineage_sha256
             oracle_corpus = None
             index_digest = sha256_path(db_path)

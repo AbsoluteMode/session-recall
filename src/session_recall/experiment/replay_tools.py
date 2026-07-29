@@ -322,6 +322,26 @@ class _PublicMap:
                     or any(type(value) is not str or not _HASH.fullmatch(value) for value in records) or cid in by_chunk):
                 raise ManifestError("invalid profile membership")
             by_chunk[cid] = (evidence, cursor)
+        lineage = _strict_json(profile.service_root / "LINEAGE.json", "sealed profile lineage")
+        if (type(lineage) is not dict or set(lineage) != {"schema_version", "corpus_lineage_sha256", "records"}
+                or lineage["schema_version"] != 1 or lineage["corpus_lineage_sha256"] != profile.corpus_lineage_sha256
+                or type(lineage["records"]) is not list or not lineage["records"]):
+            raise ManifestError("sealed profile lineage is invalid")
+        complete: dict[str, tuple[str, str, str]] = {}
+        for record in lineage["records"]:
+            if type(record) is not dict or set(record) != {"cursor", "artifact_id", "evidence_id", "source_adapter", "byte_offset", "byte_length", "record_sha256"}:
+                raise ManifestError("sealed profile lineage record is invalid")
+            cursor = record["cursor"]
+            if (type(cursor) is not str or not _CURSOR.fullmatch(cursor) or cursor in complete
+                    or type(record["evidence_id"]) is not str or not _CURSOR.fullmatch(record["evidence_id"])
+                    or record["source_adapter"] not in {"claude-jsonl-v1", "codex-jsonl-v1"}
+                    or any(type(record[name]) is not int or record[name] < 0 for name in ("byte_offset", "byte_length"))
+                    or type(record["record_sha256"]) is not str or not _HASH.fullmatch(record["record_sha256"])):
+                raise ManifestError("sealed profile lineage record is invalid")
+            complete[cursor] = (record["evidence_id"], record["source_adapter"], record["record_sha256"])
+        if any(cursor not in complete or complete[cursor][0] != evidence for evidence, cursor in by_chunk.values()):
+            raise ManifestError("profile membership is not a subset of complete lineage")
+        self._complete = complete
         native: dict[tuple[str, str, str], tuple[str, str, str, int]] = {}
         try:
             rows = store.db.execute("SELECT id, source, session_id, uuid, role, text, ts FROM chunks ORDER BY id").fetchall()

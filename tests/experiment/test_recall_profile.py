@@ -97,6 +97,7 @@ def test_r2_profile_is_self_contained_then_sealed_query_only(tmp_path):
     built = build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage, indexer=indexer)
     assert seen and not built.sealed
     assert built.service_root.is_dir()
+    assert (built.service_root / "LINEAGE.json").is_file()
     assert all(not str(value).startswith("/") for value in built.metadata.values() if isinstance(value, str))
     with pytest.raises(ManifestError):
         open_query_only_profile(built, _Embedder())
