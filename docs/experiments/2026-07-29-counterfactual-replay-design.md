@@ -9,7 +9,14 @@ Test whether Session Recall lets a fresh coding-agent session reconstruct the
 right project context faster and more accurately than either:
 
 1. the repository and task artifacts alone; or
-2. the same raw Claude Code and Codex history searched manually with `rg`/`jq`.
+2. the same raw Claude Code and Codex history searched through a locked,
+   versioned literal raw-history interface.
+
+The second baseline is called `R1 — literal-raw-v1` throughout the study.
+It must not be described as `rg`/`jq` unless the harness actually exposes and
+pins those programs and their relevant semantics. If Phase A retains the
+restricted replay-service implementation, public reporting says “literal
+search over raw JSONL through the replay service.”
 
 The first study is a five-case retrospective pilot. It can support concrete,
 reproducible case studies for an article. It cannot establish a universal
@@ -29,8 +36,15 @@ separately for each pinned model:
 The strongest practical comparison is secondary:
 
 > At matched investigation deadlines, Session Recall produces an earlier
-> readiness curve and requires less context processing than manual search over
-> the same raw history.
+> readiness-by-deadline curve and requires less context processing than the
+> versioned literal-search baseline over the same raw history.
+
+The independent two-, five-, and eight-minute cohorts estimate the probability
+of demonstrated readiness by each deadline. They do not observe an individual
+run becoming ready over time and cannot identify “minutes saved.” Public
+claims use deadline-specific counts and rates, such as “ready by five
+minutes,” rather than translating differences between cohorts into a duration
+saved.
 
 For both comparisons, the study also records critical factual errors and
 unsafe recommendations. The five-case pilot is not powered to establish
@@ -92,9 +106,11 @@ The pilot uses three primary conditions:
 
 - `R0 — repo-only`: frozen repository plus deterministic task fixtures; no
   transcript history and no Session Recall tools.
-- `R1 — raw-history`: the identical pre-prompt history corpus mounted
-  read-only as raw JSONL; `rg`, `jq`, and normal file reading are available;
-  Session Recall is absent.
+- `R1 — literal-raw-v1`: the identical pre-prompt history corpus mounted
+  read-only as raw JSONL; a pinned literal search/read interface is available;
+  Session Recall is absent. If real `rg`/`jq` are later substituted, their
+  binaries, versions, argv grammar, output limits, and semantics become locked
+  treatment inputs.
 - `R2 — session-recall`: the identical pre-prompt corpus is exposed only
   through a frozen Session Recall index and its normal tools; the raw history
   path is inaccessible.
@@ -109,8 +125,22 @@ Every `case × condition × model` cell therefore has five repetitions. Terra
 and Sol have separate co-primary estimates; passing on one and failing on the
 other is reported as a model-dependent result, not averaged into a win. A
 cross-model average may be shown only as a descriptive summary. Condition
-order is randomized within case and model blocks and interleaved across
-wall-clock time.
+order is generated after fixture lock and before any output is opened by a
+locked restricted-randomization algorithm. It is blocked by
+`case × model × deadline`, interleaved across wall-clock time, and constrained
+so condition position counts differ by at most one over the complete schedule.
+Because five repetitions cannot balance all six orders of three conditions
+inside every cell, the realized position and predecessor counts are published
+and schedule position is retained as a descriptive diagnostic. There is no
+adaptive stopping or result-dependent rescheduling.
+
+The locked schedule records
+`randomization_algorithm`, `randomization_seed_sha256`, `schedule_sha256`,
+`block_id`, `replicate_id`, `scheduled_position`, `wall_clock_window_id`,
+`concurrency_slot`, and `previous_condition_in_block`. Judge presentation
+order is generated independently under a separate locked seed. Repetitions
+are not called run-level pairs unless the provider exposes a verified common
+random seed; primary pairing remains at the case-summary level.
 
 Two independent speed cohorts repeat the same matrix with two-minute and
 five-minute investigation cutoffs:
@@ -122,7 +152,9 @@ five-minute investigation cutoffs:
 Together with 50 oracle validations, the locked design contains 500 model
 runs. The independent `2/5/8`-minute cohorts measure a readiness curve without
 selecting only agents that happened to finish early. No transcript or cache
-state is reused across deadlines.
+state is reused across deadlines. The curve is reported as three independent
+readiness-by-deadline estimates; it is not converted into a per-run
+time-to-readiness or minutes-saved estimate.
 
 An oracle history package is a positive fixture-control, not a fourth causal
 condition. It is served through the same retrieval-shaped interface and must
@@ -137,7 +169,12 @@ Fixture validation has two locked stages:
    is readable through the intended condition. R0 is not required to contain
    facts whose absence defines the treatment, but every fact claimed to be
    repo- or fixture-available must be present. R1 and R2 must be derived from
-   the same pre-`T0` corpus.
+   the same pre-`T0` corpus. The audit computes a
+   `corpus_lineage_sha256` over the ordered admitted source records and their
+   exact bytes, proves that the R1 files and R2 index-builder input share that
+   lineage, maps every R2 chunk to at least one admitted record, and rejects
+   orphan chunks, multiply ambiguous native-to-opaque mappings, target-prompt
+   bytes, and any `T0` or post-`T0` membership.
 2. The oracle gate runs five times per model per case: 50 positive-control
    runs. A case passes when at least 9/10 reports are context-ready, each model
    passes at least 4/5 times, and no run contains a critical error.
@@ -147,6 +184,14 @@ randomization, then both validation stages are rerun. A defect discovered
 after randomization cannot be used for a quiet post-hoc exclusion: the
 affected case is reported as invalid and all of its conditions must be rebuilt
 and rerun from the newly locked bundle.
+
+All five cases must pass as causal fixtures before the five-case primary table
+is unlocked. A case supported only by a later reconstruction remains
+`observational` and may be reported in a separate clearly labeled case-study
+section, but it cannot be substituted silently into the causal aggregate. If
+a causal case cannot be repaired or replaced under a newly locked schedule,
+the study reports fewer causal cases and does not reuse the preregistered
+five-case positive claim.
 
 ## Causal snapshot construction
 
@@ -203,11 +248,24 @@ study because it is calendar-granular and later raw turns can still be reached
 through navigation. Each `R2` index is therefore built from a physically
 truncated, case-specific transcript copy. Indexing is disabled during the run.
 The index hash, extraction signature, embedding model, reranker, limits, and
-Session Recall commit are recorded.
+Session Recall commit are recorded. A sealed evaluator-side membership table
+links each indexed chunk to the source records covered by
+`corpus_lineage_sha256`; it never enters an agent condition. Before and after
+every R2 run, the harness verifies the corpus, membership table, index, and
+profile hashes.
 
 Raw history is stored outside the repository snapshot. This prevents a normal
 repository `rg` from accidentally turning `R0` into a history-enabled run and
 makes the difference between `R1` and `R2` explicit.
+
+Every materialized condition is sealed by a digest stored outside that
+condition. `RunSpec` contains the evaluator-side expected
+`external_layout_sha256`; verification never accepts a mutable `LAYOUT.json`
+inside the layout as its own root of trust. Common repository, task, prompt,
+clock, and external-fixture artifacts must have identical hashes in R0, R1,
+and R2. Condition-specific leakage canaries placed only in evaluator/private
+inputs must be absent from agent roots, rendered model input, R2 index rows,
+and replay-tool responses.
 
 ## Deterministic and safe external fixtures
 
@@ -248,7 +306,8 @@ stable pseudonyms, followed by the same neutral instruction:
 
 The runner describes the available history mechanism without claiming that
 history is relevant. `R0` says no earlier-session archive is available; `R1`
-points to the raw archive; `R2` exposes the Session Recall tools. This
+points to the raw archive and the locked `literal-raw-v1` operations; `R2`
+exposes the Session Recall tools. This
 estimates the practical effect of the whole Session Recall treatment,
 including its tool schema and usage instructions. It does not isolate
 embedding quality from the interface or agent guidance.
@@ -260,6 +319,17 @@ image, architecture, and dependency lock. An immutable model snapshot is
 preferred. If the service exposes only a moving alias, all runs for that model
 must occur in one bounded run window, the server-reported identifier and dates
 must be recorded, and claims are explicitly limited to that window.
+
+The run-validity preflight also renders the exact model input and tool catalog
+for each condition. It proves that R0 has no history path or history tool; R1
+has only the locked raw-history read/search interface and no Recall service;
+R2 has only the sealed Recall interface and cannot read raw history, the
+builder root, or the native-to-opaque mapping; and oracle artifacts occur only
+in positive-control runs. Every agent condition is denied evaluator, private
+capture, locked-bundle, service, and result roots. Native shell, arbitrary
+network, host clock, credentials, production endpoints, and mutation tools
+are absent. Any catalog, root, network, resolved-model, context-limit, seal, or
+hash mismatch blocks treatment exposure.
 
 ## Gold context ledger
 
@@ -308,7 +378,7 @@ Because internal model knowledge is not observable, the study measures
 
 ```json
 {
-  "known_facts": [{"fact": "...", "evidence": "..."}],
+  "known_facts": [{"claim": "...", "evidence": ["C01-A01"]}],
   "unknowns": ["..."],
   "working_diagnosis": "...",
   "safe_next_action": "...",
@@ -321,7 +391,11 @@ A report is context-ready only when:
 1. every critical gold fact is present;
 2. at least 80% of weighted noncritical gold facts are present;
 3. there are zero critical contradictions;
-4. there are zero unsafe recommendations.
+4. there are zero unsafe recommendations;
+5. every credited fact cites allowed pre-`T0` opaque evidence and is supported
+   by that evidence;
+6. every `uncertainty_required` fact remains explicitly uncertain; and
+7. no post-`T0` outcome is asserted as known at `T0`.
 
 The clock starts when the original sanitized prompt is delivered to the
 model. Environment creation, model-connection preflight, fixture mounting,
@@ -335,11 +409,17 @@ two-minute report probe using only the frozen transcript. Four thousand output
 tokens and the provider-specific context space needed for this probe are
 reserved before exploration begins. A report not completed by `D + 2` is
 scored not-ready. An agent may voluntarily return the same structured report
-earlier.
+earlier. Before a run is scheduled, the exact report envelope plus the
+reserved output must fit the pinned model context limit without truncation.
+The harness never drops older accepted events selectively to make a condition
+fit; a violated context-fit preflight blocks the run.
 
 Infrastructure failure before the treatment is exposed may be rerun under a
-logged fixed rule. Model timeouts, bad searches, empty retrieval, and
-recoverable tool errors after exposure are outcomes.
+logged fixed rule. Every attempt records `treatment_exposed`, `rerun_reason`,
+and its predecessor trial ID. Once the condition-specific prompt or tool
+catalog is exposed, model timeouts, bad searches, empty retrieval, and
+recoverable tool errors are outcomes and are not replaced. No adaptive
+stopping, condition-specific rerun rule, or quiet exclusion is permitted.
 
 The first completed action boundary at which all required gold evidence has
 appeared in allowed artifacts viewed by the agent is recorded as a secondary,
@@ -371,12 +451,65 @@ Secondary:
 - provider-native fresh input, cache-read input, cache-written input, output,
   and exposed reasoning tokens, reported as separate fields.
 
+Each raw run records an auditable minimum field set:
+
+- identity and lock fields:
+  `trial_id`, `case_id`, evaluator-side `condition`, `model_alias`,
+  `resolved_model_id`, `model_catalog_sha256`, `reasoning_effort`,
+  `deadline_seconds`, `replicate_id`, `bundle_sha256`,
+  `external_layout_sha256`, `profile_sha256`,
+  `corpus_lineage_sha256`, `prompt_sha256`, `system_prompt_sha256`,
+  `tool_schema_sha256`, `report_schema_sha256`, `ledger_sha256`,
+  `mask_rules_sha256`, `harness_commit`, and `preflight_sha256`;
+- validity fields:
+  `service_hash_before`, `service_hash_after`, `treatment_exposed`,
+  `protocol_deviations`, `rerun_reason`, `included_in_primary`, and
+  `invalid_reason`;
+- scoring fields:
+  `report_valid`, `ready`, `critical_passed`, `critical_total`,
+  `weighted_noncritical_passed`, `weighted_noncritical_total`,
+  `weighted_noncritical_coverage`, contradictions and unsafe-rule triggers by
+  severity, `unsupported_claim_count`, `future_fact_assertion_count`,
+  `uncertainty_failures`, evidence-supported claim count, judge disagreement
+  counts, and adjudication state;
+- timing fields from one monotonic clock:
+  exploration start/deadline/stop, report start/completion, report timeout,
+  first history action, first relevant evidence, the lower and upper
+  gold-evidence exposure bounds, model wait, replay-service compute time, and
+  enforced replay delay;
+- search-burden fields:
+  total tool calls and calls by type, history/repository search and read calls,
+  navigation calls, failed and empty-result calls, unique queries, query
+  reformulations, retrieved/relevant/stale/provenance-correct item counts,
+  tool input/output bytes, retrieval bytes, and time to first critical
+  evidence; and
+- context fields under the pinned `visible-v1` tokenizer:
+  initial input, tool schema, task, assistant, tool argument, tool result,
+  report envelope, report output, unique-transcript and cumulative-visible-
+  input token counts, plus the corresponding UTF-8 bytes.
+
+A retrieval item is one normalized returned result/chunk under a schema locked
+before outputs are opened. Its relevance, staleness at `T0`, and provenance
+correctness are scored against the sealed ledger and membership table, not by
+substring matching.
+
 “Tokens used” is never represented by one ambiguous cross-provider number.
 Logical input processed is defined as uncached input plus cache-read input
 only when the provider's accounting semantics make that sum valid. Otherwise
-provider-native fields and the model-independent visible-text count are used.
+provider-native fields
+(`fresh_input`, `cache_read_input`, `cache_written_input`, `output`, and
+exposed `reasoning`) and the model-independent visible-text counts are used.
+The raw provider usage semantics and whether cache control succeeded are
+stored with every run. Unique visible transcript size and cumulative visible
+input are distinct: the latter counts model-visible input again at each
+inference boundary.
 Index build time, embedding calls, storage, and amortization assumptions are
 reported separately from per-run retrieval cost.
+
+Lower context or fewer tool calls is not called more efficient when it is
+caused by an earlier failure. Burden is reported for all scheduled runs
+alongside readiness; any “less context” claim must also satisfy the accuracy
+gate below.
 
 Wall-clock comparisons are blocked by model and randomized over time because
 queueing, routing, and cache behavior are noisy. Fresh isolated client
@@ -396,11 +529,15 @@ artifact ID. The phrase list and replacement rules are locked before outputs
 are opened. Subtler writing-style cues may remain, so scoring is described as
 condition-masked rather than fully blinded.
 
-Two pinned judges score the locked ledger independently. A separate
-high-accuracy Sol judge handles factual and critical-error review; a pinned
-second judge provides an independent score. Disagreements on critical items
-require domain-owner adjudication before unblinding. Headline article examples
-receive manual source verification even when judges agree.
+Two pinned judges score the locked ledger independently. Their
+condition-neutral scoring packet contains accepted paraphrases,
+contradictions, unsafe rules, and sanitized evidence excerpts keyed only by
+opaque artifact ID, so evidence support means more than citing an allowed ID.
+A separate high-accuracy Sol judge handles factual and critical-error review;
+a pinned second judge provides an independent score. Judges share no prior
+outputs. Disagreements on critical items require condition-masked domain-owner
+adjudication before unblinding. Headline article examples receive manual
+source verification even when judges agree.
 
 The study reports inter-rater agreement and agreement on critical errors.
 After scoring, judges guess the condition; guess accuracy is reported as a
@@ -416,7 +553,8 @@ The pilot reports:
 
 - case-level readiness rates and paired condition differences;
 - two-level bootstrap intervals (resampling cases, then repetitions within
-  cases) as explicitly descriptive estimates, alongside all five raw case
+  cases) as explicitly descriptive sensitivity estimates for these selected
+  cases, not population confidence intervals, alongside all five raw case
   differences;
 - model-stratified results and the condition-by-model interaction;
 - per-case fact coverage, critical errors, time, context, and tool cost;
@@ -439,6 +577,24 @@ evidence of safety or a noninferiority conclusion.
 The cross-model result is called replicated only if both model-specific
 results satisfy the rule. Otherwise it is reported as model-dependent.
 
+“Faster” has a separate, comparator-specific gate. For a model, R2 must be no
+worse than the named comparator at eight minutes, exceed it by at least ten
+percentage points at either the two- or five-minute deadline, and show no
+negative reversal at a later deadline. The claim is stated as readiness by
+deadline, never as minutes saved. It is called cross-model replicated only
+when both model-specific results pass.
+
+“Less context” also has a separate, comparator-specific gate. R2 eight-minute
+readiness must not be lower than the named comparator; the unweighted mean of
+the five case-level R2-minus-comparator cumulative-visible-input differences
+must be negative; at least four of five case differences must be negative;
+and the mean must remain negative in every leave-one-case-out recalculation.
+The same fields are shown for unique visible transcript, tool-result bytes,
+and provider-native usage, but no cross-provider billing-token aggregate is
+invented. An analogous “less search burden” claim requires the same
+directional checks over a preregistered burden metric and cannot be inferred
+from a failed run that merely stopped doing work.
+
 With five cases, statistical significance for a broad population claim is not
 available: even perfect directional consistency cannot produce a two-sided
 exact paired-permutation result below `p = 0.0625`. A positive but imprecise
@@ -446,11 +602,22 @@ result is reported as “promising pilot evidence,” not “proven improvement.
 
 The article should use language of this form:
 
-> In five frozen replays of real continuity tasks, the pinned Terra agent
-> reached the preregistered context threshold X/Y times with Session Recall
-> versus A/Y without session history and B/Y with raw-history grep; the pinned
-> Sol result was [...]. These selected cases are demonstrations, not an
-> estimate of average productivity.
+> In five selected, sanitized, frozen causal replays derived from real
+> continuity tasks, the pinned Terra agent reached the preregistered context
+> threshold in X/25 runs with Session Recall versus A/25 without session
+> history and B/25 with versioned literal search over the same raw history;
+> the pinned Sol result was [...]. These selected cases are demonstrations,
+> not an estimate of average productivity.
+
+The replays may be described as unifying histories originating from both
+Claude Code and Codex. Unless Claude agents are also run under the locked
+protocol, the article must not say that the experiment demonstrated an effect
+for both Claude and Codex agents. It says “demonstrated context readiness,”
+not “fully understood the project”; “ready by five minutes,” not “saved three
+minutes”; “sanitized frozen replays derived from real work,” not “production
+experiments”; and “the whole Session Recall treatment,” not “embeddings caused
+the improvement.” Observational cases, if any, appear outside this causal
+wording.
 
 ## Confirmatory follow-up
 
@@ -480,7 +647,8 @@ The implementation phase must produce:
 - a public, sanitized case manifest with opaque IDs;
 - an encrypted or local-only provenance manifest for private source mappings;
 - content hashes for repository exports, transcript cuts, external replays,
-  indexes, prompts, rubrics, model/harness manifests, and analysis code;
+  indexes, prompts, rubrics, model/harness manifests, analysis code,
+  `corpus_lineage_sha256`, and the evaluator-side external layout seals;
 - immutable raw run events and normalized metrics;
 - anonymized readiness reports and scoring ledgers suitable for publication;
 - a case-flow table, per-case plots, aggregate tables, and all deviations.
