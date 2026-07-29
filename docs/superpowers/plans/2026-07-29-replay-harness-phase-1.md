@@ -690,7 +690,7 @@ git commit -m "feat(experiment): lock and project replay bundles"
   (`C01-H01`, not a condition-local counter such as `evidence-002`). A
   source-record cursor is deterministic within the case (`C01-R000042`).
 
-- [ ] **Step 1: Write failing adapter and sealed-causal-identity tests**
+- [x] **Step 1: Write failing adapter and sealed-causal-identity tests**
 
 Add manifest tests that reject a history artifact without a source adapter,
 an unknown adapter, a Claude/Codex adapter on a non-history placement, and an
@@ -710,7 +710,7 @@ mutation of any field fails external-seal verification, and the R1/R2 private
 source maps name the same artifact IDs, adapters, and hashes while pointing to
 their condition-local paths.
 
-- [ ] **Step 2: Write failing corpus-lineage tests**
+- [x] **Step 2: Write failing corpus-lineage tests**
 
 `build_corpus_lineage` accepts one sealed R1 layout and one unsealed R2 layout
 from the same locked bundle. It rejects different case IDs, lock/manifest
@@ -732,7 +732,7 @@ while a byte change, source reorder, adapter mismatch, target-prompt artifact,
 or record at/after `T0` is rejected. The proof contains no absolute path,
 native session ID, UUID, capture path, or evaluator content.
 
-- [ ] **Step 3: Implement the sealed source-map handoff**
+- [x] **Step 3: Implement the sealed source-map handoff**
 
 Precompute stable artifact evidence IDs once from the locked manifest. Write a
 private canonical `source-map.json` below every `builder_root` with only:
@@ -762,7 +762,7 @@ Propagate `case_id`, `t0`, and `prompt_sha256` through the locked and
 materialized dataclasses and seals. `VirtualClock` remains an input value, but
 Task 4B must reject it unless it equals the sealed `T0`.
 
-- [ ] **Step 4: Implement and verify `CorpusLineageProof`**
+- [x] **Step 4: Implement and verify `CorpusLineageProof`**
 
 Parse records with the declared closed adapter, rechecking strict JSONL,
 source-native time, and the pre-`T0` boundary. Compare the R1 and R2 source
@@ -777,14 +777,14 @@ capture attestation. A later reconstruction or otherwise observational case
 does not become causal merely because it has a source adapter, `T0`, or
 matching lineage hashes.
 
-- [ ] **Step 5: Run Task 3.5 tests**
+- [x] **Step 5: Run Task 3.5 tests**
 
 Run:
 `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_models.py tests/experiment/test_bundle.py tests/experiment/test_lineage.py -q`
 
 Expected: all selected tests pass.
 
-- [ ] **Step 6: Commit Task 3.5**
+- [x] **Step 6: Commit Task 3.5**
 
 ```bash
 git add src/session_recall/experiment/models.py \
