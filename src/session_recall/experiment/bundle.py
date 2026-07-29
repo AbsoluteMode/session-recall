@@ -124,10 +124,9 @@ def lock_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registry
         source_versions: dict[str, str] = {}
         captures: dict[str, str] = {}
         for artifact in manifest.artifacts:
-            source = Path(root) / artifact.relpath
             destination = target / artifact.relpath
             destination.parent.mkdir(parents=True, exist_ok=True)
-            _copy_regular(source, destination)
+            _copy_verified(root, artifact.relpath, destination, artifact.sha256)
             artifact_hashes[artifact.artifact_id] = artifact.sha256
             source_versions[artifact.provenance_id] = artifact.source_version_sha256
             attestation = next(item for item in manifest.provenance_attestations if item.provenance_id == artifact.provenance_id)
@@ -152,6 +151,7 @@ def lock_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registry
 def materialize_condition(locked: LockedBundle, condition: str, layout_root: Path) -> ConditionLayout:
     if condition not in _CONDITIONS:
         raise ValueError("unknown replay condition")
+    _verify_locked_bundle(locked)
     layout_root = Path(layout_root)
     if layout_root.exists() and (not layout_root.is_dir() or layout_root.is_symlink() or any(layout_root.iterdir())):
         raise ValueError("layout output must be fresh")
@@ -187,7 +187,9 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
                 if condition != "oracle":
                     continue
                 destination_root = builder / "oracle-history"
-                native_map[artifact.artifact_id] = {"opaque_id": f"evidence-{len(native_map) + 1:03d}", "sha256": artifact.sha256}
+                opaque_id = f"evidence-{len(native_map) + 1:03d}"
+                native_map[artifact.artifact_id] = {"opaque_id": opaque_id, "sha256": artifact.sha256}
+                destination_id = opaque_id
             else:
                 destination_root = agent / "task"
                 if artifact.kind in {"repository", "repo"}:
@@ -198,7 +200,7 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
                     destination_id = opaque_id
             destination = destination_root / destination_id / Path(artifact.relpath).name
             destination.parent.mkdir(parents=True, exist_ok=True)
-            _copy_regular(source, destination)
+            _copy_verified(locked.root, artifact.relpath, destination, artifact.sha256)
         (agent / "artifact-map.json").write_bytes(canonical_json_bytes(opaque_map))
         (builder / "native-session-map.json").write_bytes(canonical_json_bytes(native_map))
         _make_readonly(agent)
@@ -222,15 +224,18 @@ def seal_layout(layout: ConditionLayout, profile_hash: str | None = None) -> Con
     layout_path = layout.root / "LAYOUT.json"
     if layout_path.exists():
         raise ValueError("layout already has a seal")
+    layout_path.write_bytes(b"")
+    _make_readonly(layout.root)
     hashes = _layout_hashes(layout.root)
+    layout_path.chmod(0o644)
     payload = {
         "schema_version": 1, "condition": layout.condition, "lock_sha256": layout.lock_sha256,
         "manifest_sha256": layout.manifest_sha256,
         "profile_hash": profile_hash, "sealed": True, "files": hashes,
     }
     layout_path.write_bytes(canonical_json_bytes(payload))
+    layout_path.chmod(0o444)
     seal_sha256 = sha256_path(layout_path)
-    _make_readonly(layout.root)
     return replace(layout, sealed=True, profile_hash=profile_hash, seal_sha256=seal_sha256)
 
 
@@ -248,7 +253,10 @@ def verify_layout_hash(layout: ConditionLayout) -> bool:
         return False
     if payload.get("profile_hash") != layout.profile_hash or not isinstance(payload.get("files"), dict):
         return False
-    return payload["files"] == _layout_hashes(layout.root)
+    try:
+        return payload["files"] == _layout_hashes(layout.root)
+    except (OSError, ValueError):
+        return False
 
 
 def _validate_temporal_class(artifact: ArtifactSpec, manifest: CaseManifest) -> None:
@@ -304,13 +312,64 @@ def _read_regular(root: Path, relpath: str) -> bytes:
         os.close(current)
 
 
-def _copy_regular(source: Path, destination: Path) -> None:
-    if source.is_symlink() or not source.is_file() or destination.exists():
+def _copy_verified(root: Path, relpath: str, destination: Path, expected_sha256: str) -> None:
+    """Copy from a no-follow descriptor and verify both ends before use."""
+    if destination.exists() or destination.is_symlink():
         raise ManifestError("unsafe copy target")
-    with source.open("rb") as read_handle, destination.open("xb") as write_handle:
-        shutil.copyfileobj(read_handle, write_handle)
-        write_handle.flush()
-        os.fsync(write_handle.fileno())
+    source_fd = _open_regular(root, relpath)
+    try:
+        digest = hashlib.sha256()
+        with destination.open("xb") as write_handle:
+            while block := os.read(source_fd, 1024 * 1024):
+                digest.update(block)
+                write_handle.write(block)
+            write_handle.flush()
+            os.fsync(write_handle.fileno())
+        if digest.hexdigest() != expected_sha256 or sha256_path(destination) != expected_sha256:
+            raise ManifestError("artifact changed during verified copy")
+    finally:
+        os.close(source_fd)
+
+
+def _open_regular(root: Path, relpath: str) -> int:
+    components = Path(relpath).parts
+    current = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in components[:-1]:
+            next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+            os.close(current)
+            current = next_fd
+        final = os.open(components[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current)
+        if not stat.S_ISREG(os.fstat(final).st_mode):
+            os.close(final)
+            raise ManifestError("not a regular file")
+        return final
+    except OSError as exc:
+        raise ManifestError("unsafe artifact path") from exc
+    finally:
+        os.close(current)
+
+
+def _verify_locked_bundle(locked: LockedBundle) -> None:
+    if not locked.root.is_dir() or locked.root.is_symlink():
+        raise ManifestError("invalid locked bundle root")
+    lock_path = locked.root / "LOCK.json"
+    if not lock_path.is_file() or lock_path.is_symlink() or sha256_path(lock_path) != locked.lock_sha256:
+        raise ManifestError("locked bundle seal mismatch")
+    try:
+        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ManifestError("invalid locked bundle control file") from exc
+    if payload.get("schema_version") != 1 or payload.get("case_id") != locked.case_id or payload.get("manifest_sha256") != locked.manifest_sha256:
+        raise ManifestError("locked bundle control mismatch")
+    declared = payload.get("artifact_sha256")
+    if not isinstance(declared, dict):
+        raise ManifestError("invalid locked artifact hashes")
+    for artifact in locked.artifacts:
+        if declared.get(artifact.artifact_id) != artifact.sha256:
+            raise ManifestError("locked artifact declaration mismatch")
+        if sha256_bytes(_read_regular(locked.root, artifact.relpath)) != artifact.sha256:
+            raise ManifestError("locked artifact hash mismatch")
 
 
 def _manifest_sha(manifest: CaseManifest) -> str:
@@ -329,14 +388,25 @@ def _manifest_sha(manifest: CaseManifest) -> str:
     return sha256_bytes(canonical_json_bytes(normalize(manifest)))
 
 
-def _layout_hashes(root: Path) -> dict[str, str]:
-    hashes: dict[str, str] = {}
+def _layout_hashes(root: Path) -> dict[str, dict[str, object]]:
+    inventory: dict[str, dict[str, object]] = {}
+    root_info = root.lstat()
+    if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
+        raise ValueError("layout root is unsafe")
+    inventory["."] = {"type": "directory", "mode": stat.S_IMODE(root_info.st_mode)}
     for path in sorted(root.rglob("*")):
-        if path.is_symlink():
-            raise ValueError("layout contains symlink")
-        if path.is_file() and path.name != "LAYOUT.json":
-            hashes[path.relative_to(root).as_posix()] = sha256_path(path)
-    return hashes
+        relative = path.relative_to(root).as_posix()
+        info = path.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise ValueError("layout contains unsafe filesystem node")
+        if stat.S_ISDIR(info.st_mode):
+            inventory[relative] = {"type": "directory", "mode": mode}
+        elif path.name == "LAYOUT.json":
+            inventory[relative] = {"type": "file", "mode": mode}
+        else:
+            inventory[relative] = {"type": "file", "mode": mode, "sha256": sha256_path(path)}
+    return inventory
 
 
 def _make_readonly(root: Path) -> None:

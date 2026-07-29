@@ -226,3 +226,34 @@ def test_prompt_redaction_rejects_chaining_instead_of_applying_sequentially(tmp_
 
     with pytest.raises(ManifestError, match="introduces source literal"):
         verify_provenance(manifest, artifact, attestation, capture_root, _plugin(tmp_path), _sandbox())
+
+
+def test_attestation_rejects_sandbox_comment_bypass_and_registry_key_mismatch(tmp_path):
+    manifest, artifact, attestation, capture_root = _prompt_case(tmp_path)
+    with pytest.raises(ManifestError, match="sandbox runner"):
+        verify_provenance(manifest, artifact, attestation, capture_root, _plugin(tmp_path), replace(_sandbox(), profile="; (deny network)"))
+    registry = _plugin(tmp_path)
+    registry["fake-time-v1"] = replace(registry["fake-time-v1"], plugin_id="different")
+    with pytest.raises(ManifestError, match="untrusted verifier plugin"):
+        verify_provenance(manifest, artifact, attestation, capture_root, registry, _sandbox())
+
+
+def test_codex_web_search_is_prompt_boundary_and_claude_text_blocks_are_user_surface(tmp_path):
+    manifest, artifact, attestation, capture_root = _prompt_case(tmp_path)
+    source = capture_root / "sources/session.jsonl"
+    records = [json.loads(line) for line in source.read_text().splitlines()]
+    records[-1]["payload"]["type"] = "web_search_call"
+    source.write_bytes(b"".join(canonical_json_bytes(item) + b"\n" for item in records))
+    envelope_path = capture_root / attestation.capture_relpath
+    envelope = json.loads(envelope_path.read_text())
+    envelope["subject"]["source_blob_sha256"] = sha256_path(source)
+    envelope["subject"]["cutoff"]["boundary_record_sha256"] = _sha(canonical_json_bytes(records[-1]))
+    envelope_path.write_bytes(canonical_json_bytes(envelope))
+    attestation = replace(attestation, capture_record_sha256=sha256_path(envelope_path))
+    manifest = replace(manifest, provenance_attestations=(attestation,))
+    assert verify_provenance(manifest, artifact, attestation, capture_root, _plugin(tmp_path), _sandbox()).ok
+
+    from session_recall.experiment.attestation import _user_text
+    assert _user_text("claude-jsonl-v1", {"type": "user", "message": {"content": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]}}) == "one\ntwo"
+    with pytest.raises(ManifestError, match="unsupported Claude"):
+        _user_text("claude-jsonl-v1", {"type": "user", "message": {"content": [{"type": "image"}]}})

@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import unicodedata
 from typing import Any
 
 
@@ -130,6 +131,7 @@ def load_case_manifest(path: Path) -> CaseManifest:
     _unique((item.attestation_id for item in attestations), "attestation")
     _unique((item.provenance_id for item in attestations), "provenance")
     _unique((item.artifact_id for item in artifacts), "artifact")
+    _unique((item.relpath for item in artifacts), "artifact relpath")
     _unique((item.fact_id for item in facts), "fact")
     _unique((item.rule_id for item in rules), "unsafe rule")
 
@@ -348,8 +350,12 @@ def _sha256(value: Any, name: str) -> str:
 
 def _relpath(value: Any, name: str) -> str:
     value = _string(value, name)
+    if unicodedata.normalize("NFC", value) != value or value.endswith("/") or "\\" in value or "\0" in value:
+        raise ManifestError(f"{name} must be bundle-relative")
+    if any(part in {"", ".", ".."} for part in value.split("/")):
+        raise ManifestError(f"{name} must be bundle-relative")
     candidate = PurePosixPath(value)
-    if "\\" in value or candidate.is_absolute() or ".." in candidate.parts or value in {".", "/"}:
+    if candidate.is_absolute() or ".." in candidate.parts or value in {".", "/", "LOCK.json", "LAYOUT.json"}:
         raise ManifestError(f"{name} must be bundle-relative")
     return value
 

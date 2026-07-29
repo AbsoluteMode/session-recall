@@ -22,6 +22,7 @@ from session_recall.experiment.bundle import (
 from session_recall.experiment.models import (
     ArtifactSpec,
     CaseManifest,
+    ManifestError,
     ProvenanceAttestation,
     canonical_json_bytes,
     sha256_path,
@@ -208,3 +209,36 @@ def test_materialization_refuses_nonempty_output_and_sealing_detects_mutation(tm
     payload["files"] = {path.relative_to(sealed.root).as_posix(): sha256_path(path) for path in sealed.root.rglob("*") if path.is_file() and path.name != "LAYOUT.json"}
     layout_file.write_bytes(canonical_json_bytes(payload))
     assert verify_layout_hash(sealed) is False
+
+
+def test_lock_rechecks_mutation_after_audit_and_materialize_rechecks_locked_bytes(tmp_path, monkeypatch):
+    import session_recall.experiment.bundle as bundle
+
+    manifest, root, capture_root = _valid_case(tmp_path)
+    original_audit = bundle.audit_bundle
+    def mutate_after_audit(*args, **kwargs):
+        report = original_audit(*args, **kwargs)
+        (root / manifest.artifacts[1].relpath).write_bytes(b"mutated after audit")
+        return report
+    monkeypatch.setattr(bundle, "audit_bundle", mutate_after_audit)
+    with pytest.raises(ManifestError, match="changed during verified copy"):
+        lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+
+    monkeypatch.setattr(bundle, "audit_bundle", original_audit)
+    second = tmp_path / "second"
+    second.mkdir()
+    manifest, root, capture_root = _valid_case(second)
+    locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path / "second"), _sandbox(), tmp_path / "second/locked")
+    target = locked.root / manifest.artifacts[1].relpath
+    target.chmod(0o644)
+    target.write_bytes(b"tampered locked bytes")
+    with pytest.raises(ManifestError, match="locked artifact hash"):
+        materialize_condition(locked, "R0", tmp_path / "second/layout")
+
+
+def test_layout_inventory_detects_mode_mutation(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    layout.agent_root.chmod(0o755)
+    assert verify_layout_hash(layout) is False

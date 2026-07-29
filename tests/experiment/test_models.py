@@ -81,7 +81,7 @@ def test_manifest_requires_closed_artifact_placement_compatible_with_exposure(tm
         load_case_manifest(path)
 
 
-@pytest.mark.parametrize("relpath", ["/tmp/x", "../x", "safe/../../x"])
+@pytest.mark.parametrize("relpath", ["/tmp/x", "../x", "safe/../../x", "safe//x", "safe/", ".", "LOCK.json"])
 def test_manifest_rejects_paths_outside_bundle(tmp_path, relpath):
     payload = _minimal_manifest()
     payload["artifacts"][0]["relpath"] = relpath
@@ -144,6 +144,7 @@ def test_manifest_rejects_post_t0_artifact_not_after_t0(tmp_path):
     payload["artifacts"].append({
         **payload["artifacts"][0],
         "artifact_id": "C01-E01",
+        "relpath": "evaluator.json",
         "kind": "evaluator-ledger",
         "placement": "evaluator",
         "provenance_id": "PV-C01-E01",

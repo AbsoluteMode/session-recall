@@ -28,6 +28,8 @@ from .provenance import parse_rfc3339
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _MAX_JSON = 1024 * 1024
 _MAX_STDOUT = 64 * 1024
+_MAX_REQUEST = 64 * 1024
+_SANDBOX_POLICY = "(version 1) (deny default) (allow process*) (allow file-read*) (allow file-write*) (deny network*)"
 _PLUGIN_ENV = {
     "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file", "GIT_NO_REPLACE_OBJECTS": "1",
@@ -160,6 +162,8 @@ def _verify_jsonl(manifest: CaseManifest, artifact: ArtifactSpec, subject: dict[
     if not prefix.endswith(b"\n") or b"\r" in prefix:
         raise ManifestError("JSONL prefix must end at LF without CRLF")
     records = _jsonl_records(prefix, "prefix")
+    for _, record in _jsonl_records(source, "source"):
+        _validate_adapter_record(source_format, record)
     if len(records) != count:
         raise ManifestError("prefix record count mismatch")
     for raw, obj in records:
@@ -237,7 +241,7 @@ def _verify_git_object(artifact: ArtifactSpec, subject: dict[str, Any], root: Pa
         raise ManifestError("thin or invalid git bundle")
     with tempfile.TemporaryDirectory(prefix="replay-git-") as temporary:
         repo = Path(temporary) / "repo"
-        _git(runner, ["git", "init", "--bare", str(repo)])
+        _git(runner, ["git", "init", "--bare", f"--object-format={subject['object_format']}", str(repo)])
         bundle_path = Path(temporary) / "capture.bundle"
         bundle_path.write_bytes(bundle)
         _git(runner, ["git", "-C", str(repo), "bundle", "verify", str(bundle_path)])
@@ -245,7 +249,7 @@ def _verify_git_object(artifact: ArtifactSpec, subject: dict[str, Any], root: Pa
         kind = _git(runner, ["git", "-C", str(repo), "cat-file", "-t", oid]).stdout.decode().strip()
         if kind != subject["object_type"]:
             raise ManifestError("git object type mismatch")
-        content = _git(runner, ["git", "-C", str(repo), "cat-file", "-p", oid]).stdout
+        content = _git(runner, ["git", "-C", str(repo), "cat-file", subject["object_type"], oid]).stdout
     canonical = kind.encode() + b" " + str(len(content)).encode() + b"\0" + content
     digest = _sha(canonical)
     if digest != _hash(subject["object_content_sha256"], "object_content_sha256") or digest != artifact.source_version_sha256:
@@ -261,7 +265,7 @@ def _verify_time_proof(proof: dict[str, Any], root: Path, registry: Mapping[str,
         raise ManifestError("unsupported time proof")
     plugin_id = proof["plugin_id"]
     verifier = registry.get(plugin_id) if isinstance(plugin_id, str) else None
-    if verifier is None:
+    if verifier is None or verifier.plugin_id != plugin_id:
         raise ManifestError("untrusted verifier plugin")
     if proof["policy_id"] != verifier.policy_id:
         raise ManifestError("trusted verifier policy mismatch")
@@ -321,13 +325,16 @@ def _validate_runner(runner: SandboxRunner) -> None:
         raise ManifestError("missing sandbox runner") from exc
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or _sha(Path(runner.executable).read_bytes()) != _hash(runner.executable_sha256, "sandbox runner hash"):
         raise ManifestError("invalid sandbox runner")
-    if "(deny network" not in runner.profile:
+    if runner.profile != _SANDBOX_POLICY:
         raise ManifestError("sandbox runner does not deny network")
 
 
 def _run_bounded(runner: SandboxRunner, argv: list[str], request: bytes, receipt_fd: int | None = None) -> subprocess.CompletedProcess[bytes]:
     """Capture verifier stdout incrementally and kill its process group on excess."""
     command = [str(runner.executable), "-p", runner.profile, *argv]
+    if len(request) > _MAX_REQUEST:
+        raise ManifestError("trusted verifier request exceeds limit")
+    deadline = time.monotonic() + 5
     try:
         kwargs: dict[str, Any] = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL,
                                   "shell": False, "env": _PLUGIN_ENV, "start_new_session": True}
@@ -338,12 +345,13 @@ def _run_bounded(runner: SandboxRunner, argv: list[str], request: bytes, receipt
         raise ManifestError("trusted verifier execution failed") from exc
     assert process.stdin is not None and process.stdout is not None
     try:
-        process.stdin.write(request)
-        process.stdin.close()
+        os.set_blocking(process.stdin.fileno(), False)
+        os.set_blocking(process.stdout.fileno(), False)
         output = bytearray()
         selector = selectors.DefaultSelector()
         selector.register(process.stdout, selectors.EVENT_READ)
-        deadline = time.monotonic() + 5
+        selector.register(process.stdin, selectors.EVENT_WRITE)
+        written = 0
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -353,14 +361,21 @@ def _run_bounded(runner: SandboxRunner, argv: list[str], request: bytes, receipt
             if not events and process.poll() is not None:
                 break
             for key, _ in events:
-                chunk = os.read(key.fd, 8192)
-                if not chunk:
-                    selector.unregister(key.fileobj)
-                    continue
-                output.extend(chunk)
-                if len(output) > _MAX_STDOUT:
-                    _kill_process_group(process)
-                    raise ManifestError("trusted verifier stdout exceeds limit")
+                if key.fileobj is process.stdin:
+                    if written == len(request):
+                        selector.unregister(process.stdin)
+                        process.stdin.close()
+                    else:
+                        written += os.write(key.fd, request[written:])
+                else:
+                    chunk = os.read(key.fd, 8192)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    output.extend(chunk)
+                    if len(output) > _MAX_STDOUT:
+                        _kill_process_group(process)
+                        raise ManifestError("trusted verifier stdout exceeds limit")
         returncode = process.wait(timeout=max(0.01, deadline - time.monotonic()))
         return subprocess.CompletedProcess(command, returncode, bytes(output), b"")
     except (BrokenPipeError, OSError, subprocess.TimeoutExpired) as exc:
@@ -428,7 +443,21 @@ def _user_text(source_format: str, record: dict[str, Any]) -> str | None:
         return record.get("content") if record.get("role") == "user" and isinstance(record.get("content"), str) else None
     if source_format == "claude-jsonl-v1":
         message = record.get("message")
-        return message.get("content") if record.get("type") == "user" and isinstance(message, dict) and isinstance(message.get("content"), str) else None
+        if record.get("type") != "user":
+            return None
+        if not isinstance(message, dict):
+            raise ManifestError("invalid Claude user event")
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list) or not content:
+            raise ManifestError("invalid Claude user content")
+        parts: list[str] = []
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "text" or not isinstance(block.get("text"), str):
+                raise ManifestError("unsupported Claude user content block")
+            parts.append(block["text"])
+        return "\n".join(parts)
     payload = record.get("payload")
     return payload.get("message") if record.get("type") == "event_msg" and isinstance(payload, dict) and payload.get("type") == "user_message" and isinstance(payload.get("message"), str) else None
 
@@ -440,7 +469,23 @@ def _is_boundary(source_format: str, record: dict[str, Any]) -> bool:
         content = record.get("message", {}).get("content") if isinstance(record.get("message"), dict) else None
         return isinstance(content, list) and any(isinstance(item, dict) and item.get("type") == "tool_use" for item in content)
     payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
-    return (record.get("type") == "response_item" and payload.get("type") in {"function_call", "custom_tool_call"}) or (record.get("type") == "event_msg" and payload.get("type") in {"exec_command_begin", "mcp_tool_call_begin", "patch_apply_begin"})
+    return (record.get("type") == "response_item" and payload.get("type") in {"function_call", "custom_tool_call", "web_search_call", "tool_search_call"}) or (record.get("type") == "event_msg" and payload.get("type") in {"exec_command_begin", "mcp_tool_call_begin", "patch_apply_begin"})
+
+
+def _validate_adapter_record(source_format: str, record: dict[str, Any]) -> None:
+    """Reject unclassified native operational calls instead of silently skipping them."""
+    if source_format != "codex-jsonl-v1":
+        return
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return
+    kind = payload.get("type")
+    if not isinstance(kind, str):
+        return
+    if record.get("type") == "response_item" and kind.endswith("_call") and kind not in {"function_call", "custom_tool_call", "web_search_call", "tool_search_call"}:
+        raise ManifestError("unknown Codex operational action variant")
+    if record.get("type") == "event_msg" and kind.endswith("_begin") and ("command" in kind or "tool" in kind or "patch" in kind) and kind not in {"exec_command_begin", "mcp_tool_call_begin", "patch_apply_begin"}:
+        raise ManifestError("unknown Codex operational action variant")
 
 
 def _jsonl_records(data: bytes, name: str) -> list[tuple[bytes, dict[str, Any]]]:
