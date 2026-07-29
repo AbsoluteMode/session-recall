@@ -639,7 +639,8 @@ def test_visible_admission_rejects_missing_and_extra_agent_nodes(tmp_path):
     extra = _layout(extra_root)
     extra.agent_root.chmod(0o755)
     (extra.agent_root / "unexpected.txt").write_text("extra")
-    with pytest.raises(ManifestError, match="extra visible|layout"):
+    extra.agent_root.chmod(0o555)
+    with pytest.raises(ManifestError, match="extra visible"):
         build_replay_core(extra, VirtualClock(T0), ReplayToolRegistry().lock())
 
 
