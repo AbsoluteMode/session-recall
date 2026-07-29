@@ -856,11 +856,6 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
     if type(layout) is not ConditionLayout or type(clock) is not VirtualClock or clock.now != layout.t0 or type(replay_registry) is not ReplayToolRegistry or type(trace_sink) is not ReplayTraceSink:
         raise ManifestError("invalid replay service configuration")
     replay_registry._validate_locked()
-    # Legacy controller call sites are upgraded through this exact
-    # process-local issuance path; explicit receipts are still required for a
-    # caller wishing to reuse a receipt across preflight/start.
-    if transport_receipt is None:
-        transport_receipt = register_replay_transport(replay_registry, condition=layout.condition)
     receipt_schema_hash = _require_transport_receipt(replay_registry, layout.condition, transport_receipt)
     core = build_replay_core(layout, clock, replay_registry)
     store: ExperimentQueryStore | None = None
