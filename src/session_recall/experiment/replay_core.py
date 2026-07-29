@@ -929,6 +929,7 @@ def _trim_utf8(data: bytes, maximum: int) -> str:
 
 
 def _entries_from_visible_snapshots(bound: _BoundLayout, inventory: dict[str, dict[str, object]],
+                                    expected_inputs: dict[str, tuple[str, str, str]],
                                     snapshots: dict[str, object]) -> tuple[_FileEntry, ...]:
     """Build public file entries from the admitted artifact-map snapshot only."""
     map_handle = snapshots.get("artifact-map.json")
@@ -943,9 +944,10 @@ def _entries_from_visible_snapshots(bound: _BoundLayout, inventory: dict[str, di
     for artifact_id, item in mapping.items():
         if type(artifact_id) is not str or not _IDENTIFIER.fullmatch(artifact_id) or _UUID.fullmatch(artifact_id):
             raise ManifestError("invalid artifact map evidence id")
-        if type(item) is not dict or set(item) != {"evidence_id", "path", "size", "sha256", "source_adapter"}:
+        if type(item) is not dict or set(item) != {"evidence_id", "path", "size", "sha256", "source_adapter", "area"}:
             raise ManifestError("invalid artifact map entry")
-        if item["evidence_id"] != artifact_id or type(item["path"]) is not str or type(item["source_adapter"]) is not str:
+        if (item["evidence_id"] != artifact_id or type(item["path"]) is not str
+                or type(item["source_adapter"]) is not str or type(item["area"]) is not str):
             raise ManifestError("invalid artifact map entry")
         disk_relpath = _safe_relative(item["path"], "artifact map")
         if not (disk_relpath.startswith("task/") or disk_relpath.startswith("history/")):
@@ -958,19 +960,21 @@ def _entries_from_visible_snapshots(bound: _BoundLayout, inventory: dict[str, di
             raise ManifestError("invalid artifact map entry")
         handle = snapshots.get(disk_relpath)
         expected = inventory.get("agent/" + disk_relpath)
-        if handle is None or expected is None or expected.get("type") != "file" or expected.get("sha256") != digest:
+        expected_input = expected_inputs.get("agent/" + disk_relpath)
+        if (handle is None or expected is None or expected.get("type") != "file" or expected.get("sha256") != digest
+                or expected_input is None or expected_input[0] != digest or expected_input[1] != artifact_id):
             raise ManifestError("artifact map does not match visible inventory")
         info = os.fstat(handle.fileno())
         if info.st_size != size:
             raise ManifestError("artifact map size does not match visible snapshot")
+        area = item["area"]
         if disk_relpath.startswith("history/"):
-            area = "history"
+            if area != "history" or bound.condition != "R1":
+                raise ManifestError("artifact map history area is invalid")
             public = disk_relpath.removeprefix("history/")
         else:
-            # Task3's sealed visible map deliberately omits the private locked
-            # source relpath.  Such projected task artifacts therefore remain
-            # in the public task area rather than reopening LOCK.json.
-            area = "task"
+            if area not in {"task", "repository"}:
+                raise ManifestError("artifact map task area is invalid")
             public = disk_relpath.removeprefix("task/")
         entries.append(_FileEntry(area, artifact_id, _safe_relative(public, "public"), disk_relpath,
                                   size, digest, info.st_dev, info.st_ino, info.st_mtime_ns))
@@ -1017,7 +1021,51 @@ def _layout_inventory(payload: object, layout: ConditionLayout) -> dict[str, dic
     return inventory
 
 
-def _admit_visible_layout(layout: ConditionLayout) -> tuple[_BoundLayout, dict[str, dict[str, object]]]:
+def _expected_visible_inputs(layout: ConditionLayout) -> dict[str, tuple[str, str, str]]:
+    """Extract the immutable Task3 capability-bound public agent file set."""
+    if type(layout.expected_inputs) is not tuple or not layout.expected_inputs:
+        raise ManifestError("invalid materialized replay inputs")
+    visible: dict[str, tuple[str, str, str]] = {}
+    relpaths: set[str] = set()
+    artifact_ids: set[str] = set()
+    for item in layout.expected_inputs:
+        if type(item) is not tuple or len(item) != 4:
+            raise ManifestError("invalid materialized replay input")
+        relpath, digest, artifact_id, placement = item
+        if (type(relpath) is not str or _safe_relative(relpath, "materialized input") != relpath
+                or type(digest) is not str or not _HASH.fullmatch(digest)
+                or type(artifact_id) is not str or not _IDENTIFIER.fullmatch(artifact_id)
+                or type(placement) is not str or placement not in {"task", "history", "oracle_history", "generated"}
+                or relpath in relpaths or artifact_id in artifact_ids):
+            raise ManifestError("invalid materialized replay input")
+        relpaths.add(relpath)
+        artifact_ids.add(artifact_id)
+        if relpath.startswith("agent/"):
+            visible[relpath] = (digest, artifact_id, placement)
+    if "agent/artifact-map.json" not in visible or visible["agent/artifact-map.json"][1:] != ("generated-artifact-map", "generated"):
+        raise ManifestError("materialized replay artifact map is not capability-bound")
+    return visible
+
+
+def _validate_visible_inventory(inventory: dict[str, dict[str, object]], expected_inputs: dict[str, tuple[str, str, str]]) -> None:
+    visible_files = {path: entry.get("sha256") for path, entry in inventory.items()
+                     if path.startswith("agent/") and entry.get("type") == "file"}
+    expected_hashes = {path: item[0] for path, item in expected_inputs.items()}
+    if visible_files != expected_hashes:
+        raise ManifestError("sealed replay visible file inventory does not match capability inputs")
+    expected_dirs = {"agent"}
+    for relpath in expected_inputs:
+        parent = relpath.rsplit("/", 1)[0]
+        while parent != "agent":
+            expected_dirs.add(parent)
+            parent = parent.rsplit("/", 1)[0]
+    visible_dirs = {path for path, entry in inventory.items()
+                    if path == "agent" or (path.startswith("agent/") and entry.get("type") == "directory")}
+    if visible_dirs != expected_dirs:
+        raise ManifestError("sealed replay visible directory inventory does not match capability inputs")
+
+
+def _admit_visible_layout(layout: ConditionLayout) -> tuple[_BoundLayout, dict[str, dict[str, object]], dict[str, tuple[str, str, str]]]:
     """Admit one materialized layout without rereading Task3 private inputs."""
     if type(layout) is not ConditionLayout:
         raise ManifestError("invalid replay layout")
@@ -1038,8 +1086,10 @@ def _admit_visible_layout(layout: ConditionLayout) -> tuple[_BoundLayout, dict[s
     if (_LOCK_CAPABILITIES.get(layout.materialization_capability) is None
             or _layout_capability_snapshot(layout) not in _MATERIALIZATION_CAPABILITIES.get(layout.materialization_capability, set())):
         raise ManifestError("layout lacks a materialization capability")
+    expected_inputs = _expected_visible_inputs(layout)
     layout_fd = _open_regular(Path(str(layout.root)), "LAYOUT.json")
     try:
+        layout_info = os.fstat(layout_fd)
         layout_bytes = _read_fd(layout_fd)
     finally:
         os.close(layout_fd)
@@ -1049,6 +1099,9 @@ def _admit_visible_layout(layout: ConditionLayout) -> tuple[_BoundLayout, dict[s
     if _canonical_bytes(payload, "LAYOUT") != layout_bytes:
         raise ManifestError("sealed replay layout is not canonical")
     inventory = _layout_inventory(payload, layout)
+    if not stat.S_ISREG(layout_info.st_mode) or stat.S_IMODE(layout_info.st_mode) != inventory["LAYOUT.json"]["mode"]:
+        raise ManifestError("sealed replay LAYOUT mode changed")
+    _validate_visible_inventory(inventory, expected_inputs)
     root_fd = _open_root(Path(str(layout.root)))
     try:
         root_info = os.fstat(root_fd)
@@ -1070,7 +1123,7 @@ def _admit_visible_layout(layout: ConditionLayout) -> tuple[_BoundLayout, dict[s
     bound = _BoundLayout(Path(str(layout.root)), Path(str(layout.agent_root)), _sha(layout_bytes),
                          root_info.st_dev, root_info.st_ino, agent_info.st_dev, agent_info.st_ino,
                          layout.condition, layout.case_id, layout.t0, markers)
-    return bound, inventory
+    return bound, inventory, expected_inputs
 
 
 def _snapshot_visible_agent(bound: _BoundLayout, inventory: dict[str, dict[str, object]]) -> dict[str, object]:
@@ -1180,7 +1233,7 @@ def build_replay_core(layout: ConditionLayout, clock: VirtualClock, registry: Re
     if type(registry) is not ReplayToolRegistry:
         raise ManifestError("invalid replay registry")
     registry._validate_locked()
-    bound, inventory = _admit_visible_layout(layout)
+    bound, inventory, expected_inputs = _admit_visible_layout(layout)
     # All registry receipts and T0 bindings are checked before opening any
     # payload descriptor.  A bad tool setup must never allocate a snapshot.
     specs = _runtime_specs(registry, bound.t0)
@@ -1189,7 +1242,7 @@ def build_replay_core(layout: ConditionLayout, clock: VirtualClock, registry: Re
     visible_snapshots: dict[str, object] = {}
     try:
         visible_snapshots = _snapshot_visible_agent(bound, inventory)
-        entries = _entries_from_visible_snapshots(bound, inventory, visible_snapshots)
+        entries = _entries_from_visible_snapshots(bound, inventory, expected_inputs, visible_snapshots)
         for entry in entries:
             handle = visible_snapshots.pop(entry.disk_relpath, None)
             if handle is None:

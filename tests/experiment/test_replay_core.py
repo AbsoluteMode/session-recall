@@ -57,6 +57,11 @@ def test_literal_raw_lists_reads_and_searches_only_allowlisted_history(tmp_path)
     assert search.items[0]["byte_offset"] > 0
     assert "prior context" in search.items[0]["preview"]
 
+    repository = core.list_files("repository")
+    task = core.list_files("task")
+    assert [item["evidence_id"] for item in repository.items] == ["C01-R01"]
+    assert [item["evidence_id"] for item in task.items] == ["C01-T01"]
+
 
 @pytest.mark.parametrize("area", ["history", "builder", "evaluator", "R1"])
 def test_area_is_closed_and_history_is_absent_outside_r1(tmp_path, area):
@@ -600,6 +605,7 @@ def test_visible_admission_rejects_fabricated_and_tampered_layout_controls(tmp_p
     payload["condition"] = "R0"
     control = canonical_json_bytes(payload)
     layout_path.write_bytes(control)
+    layout_path.chmod(0o444)
     forged = replace(layout, seal_sha256=hashlib.sha256(control).hexdigest())
     with pytest.raises(ManifestError, match="control mismatch"):
         build_replay_core(forged, VirtualClock(T0), ReplayToolRegistry().lock())
@@ -607,7 +613,9 @@ def test_visible_admission_rejects_fabricated_and_tampered_layout_controls(tmp_p
     payload = json.loads(raw)
     del payload["files"]["agent/artifact-map.json"]
     inventory = canonical_json_bytes(payload)
+    layout_path.chmod(0o644)
     layout_path.write_bytes(inventory)
+    layout_path.chmod(0o444)
     forged = replace(layout, seal_sha256=hashlib.sha256(inventory).hexdigest())
     with pytest.raises(ManifestError, match="extra visible|missing a visible|inventory"):
         build_replay_core(forged, VirtualClock(T0), ReplayToolRegistry().lock())
@@ -633,3 +641,34 @@ def test_visible_admission_rejects_missing_and_extra_agent_nodes(tmp_path):
     (extra.agent_root / "unexpected.txt").write_text("extra")
     with pytest.raises(ManifestError, match="extra visible|layout"):
         build_replay_core(extra, VirtualClock(T0), ReplayToolRegistry().lock())
+
+
+def test_capability_bound_inputs_reject_caller_resealed_evil_visible_layout(tmp_path):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core
+
+    layout = _layout(tmp_path)
+    layout_path = layout.root / "LAYOUT.json"
+    payload = json.loads(layout_path.read_bytes())
+    layout.agent_root.chmod(0o755)
+    evil = layout.agent_root / "EVIL.txt"
+    evil.write_text("evil")
+    payload["files"]["agent/EVIL.txt"] = {
+        "type": "file", "mode": 0o644, "sha256": hashlib.sha256(b"evil").hexdigest(),
+    }
+    resealed = canonical_json_bytes(payload)
+    layout_path.chmod(0o644)
+    layout_path.write_bytes(resealed)
+    layout_path.chmod(0o444)
+    forged = replace(layout, seal_sha256=hashlib.sha256(resealed).hexdigest())
+    with pytest.raises(ManifestError, match="capability inputs"):
+        build_replay_core(forged, VirtualClock(T0), ReplayToolRegistry().lock())
+
+
+def test_visible_admission_rejects_layout_mode_mutation(tmp_path):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core
+
+    layout = _layout(tmp_path)
+    layout_path = layout.root / "LAYOUT.json"
+    layout_path.chmod(0o644)
+    with pytest.raises(ManifestError, match="LAYOUT mode"):
+        build_replay_core(layout, VirtualClock(T0), ReplayToolRegistry().lock())

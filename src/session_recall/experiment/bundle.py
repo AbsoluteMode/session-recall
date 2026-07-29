@@ -217,12 +217,14 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
             _copy_verified(locked.root, artifact.relpath, layout_root, destination_relpath, artifact.sha256)
             expected_inputs.append((destination_relpath, artifact.sha256, artifact.artifact_id, artifact.placement))
             if placement == "task" and artifact.artifact_id != prompt_id:
+                area = "repository" if artifact.kind == "repository" else "task"
                 artifact_map[artifact.artifact_id] = {
                     "evidence_id": artifact.artifact_id,
                     "path": destination.relative_to(agent).as_posix(),
                     "size": destination.stat().st_size,
                     "sha256": artifact.sha256,
                     "source_adapter": artifact.source_adapter,
+                    "area": area,
                 }
             if placement in {"history", "oracle_history"}:
                 source_entries.append({
@@ -239,6 +241,7 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
                         "size": destination.stat().st_size,
                         "sha256": artifact.sha256,
                         "source_adapter": artifact.source_adapter,
+                        "area": "history",
                     }
         source_map = {
             "schema_version": 1,

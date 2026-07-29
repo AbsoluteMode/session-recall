@@ -71,6 +71,7 @@ def _valid_case(tmp_path: Path, history_bytes: bytes | None = None) -> tuple[Cas
     definitions = [
         ("C01-P01", "task/prompt.json", "prompt", "task", "prompt-packet-v1", {"R0", "R1", "R2", "oracle"}, "prompt"),
         ("C01-R01", "repo/state.json", "repository", "task", "opaque-file-v1", {"R0", "R1", "R2", "oracle"}, "pre_t0"),
+        ("C01-T01", "task/context.json", "task", "task", "opaque-file-v1", {"R0", "R1", "R2", "oracle"}, "pre_t0"),
         ("C01-H01", "history/archive.jsonl", "history", "history", "codex-jsonl-v1", {"R1", "R2"}, "pre_t0"),
         ("C01-O01", "oracle/evidence.jsonl", "oracle-history", "oracle_history", "oracle-exact-v1", {"oracle"}, "pre_t0"),
         ("C01-E01", "evaluator/gold.json", "evaluator-ledger", "evaluator", "evaluator-private-v1", {"evaluator"}, "post_t0_evaluator"),
@@ -205,7 +206,11 @@ def test_bundle_and_layout_seal_causal_identity_and_stable_history_ids(tmp_path)
     assert locked.t0 == r1.t0 == r2.t0 == manifest.t0
     prompt = next(item for item in manifest.artifacts if item.artifact_id == manifest.prompt_artifact_id)
     assert locked.prompt_sha256 == r1.prompt_sha256 == r2.prompt_sha256 == prompt.sha256
-    assert json.loads((r1.agent_root / "artifact-map.json").read_bytes())["C01-H01"]["evidence_id"] == "C01-H01"
+    artifact_map = json.loads((r1.agent_root / "artifact-map.json").read_bytes())
+    assert artifact_map["C01-H01"]["evidence_id"] == "C01-H01"
+    assert artifact_map["C01-H01"]["area"] == "history"
+    assert artifact_map["C01-R01"]["area"] == "repository"
+    assert artifact_map["C01-T01"]["area"] == "task"
     r1_sources = json.loads((r1.builder_root / "source-map.json").read_bytes())["sources"]
     r2_sources = json.loads((r2.builder_root / "source-map.json").read_bytes())["sources"]
     assert r1_sources[0]["artifact_id"] == r2_sources[0]["evidence_id"] == "C01-H01"
