@@ -85,7 +85,32 @@ class _TransportReceipt:
         return type(self)(self._nonce)
 
 
-_TRANSPORT_CAPS: dict[_TransportReceipt, tuple[ReplayToolRegistry, str, str, str, str, str]] = {}
+@dataclass
+class _PreflightDescriptor:
+    """Fully built, socketless service state owned by an evaluator receipt."""
+
+    layout: ConditionLayout
+    profile: FrozenRecallProfile | None
+    clock: VirtualClock
+    embedder: object | None
+    reranker: object | None
+    reranker_receipt: object
+    registry: ReplayToolRegistry
+    sink: "ReplayTraceSink"
+    host: str
+    port: int
+    delay_ms: int
+    core: LiteralReplay
+    store: ExperimentQueryStore | None
+    tools: object | None
+    app: FastMCP
+    asgi: object
+    catalog_sha256: str
+    identity: dict[str, object]
+    claimed: bool = False
+
+
+_TRANSPORT_CAPS: dict[_TransportReceipt, _PreflightDescriptor] = {}
 
 
 def register_in_process_reranker_backend(backend: object) -> str:
@@ -105,33 +130,16 @@ def _require_reranker_receipt(backend: object, expected: RerankerFingerprint, re
         raise ManifestError("reranker receipt is not evaluator-issued")
 
 
-def _transport_schema_hash(condition: str) -> str:
-    names = ["list_files", "read_file", "literal_search", "current_time", "replay_invoke"]
-    if condition in {"R2", "oracle"}:
-        names += ["search", "expand", "step", "grep", "recent_sessions"]
-    return _sha(canonical_json_bytes({"streamable_http_path": "/mcp", "host": "127.0.0.1", "tools": names}))
-
-
 def register_replay_transport(registry: ReplayToolRegistry, *, condition: str) -> object:
-    """Issue a controller-owned receipt for this SDK and locked registry."""
-    if type(registry) is not ReplayToolRegistry:
-        raise ManifestError("invalid replay transport registry")
-    registry._validate_locked()
-    if condition not in {"R0", "R1", "R2", "oracle"}:
-        raise ManifestError("invalid replay transport condition")
-    receipt = _TransportReceipt(secrets.token_urlsafe(32))
-    _TRANSPORT_CAPS[receipt] = (registry, _package_version("mcp"), _package_version("uvicorn"),
-                                registry.digest.sha256, _transport_schema_hash(condition), condition)
-    return receipt
+    """Retired names-only issuer; callers must preflight exact start inputs."""
+    raise ManifestError("transport receipts require preflight_replay_transport")
 
 
-def _require_transport_receipt(registry: ReplayToolRegistry, condition: str, receipt: object) -> str:
+def _require_transport_receipt(receipt: object) -> _PreflightDescriptor:
     bound = _TRANSPORT_CAPS.get(receipt) if type(receipt) is _TransportReceipt else None
-    if (bound is None or bound[0] is not registry
-            or bound[1:] != ("1.28.0", "0.49.0", registry.digest.sha256, _transport_schema_hash(condition), condition)
-            or _package_version("mcp") != bound[1] or _package_version("uvicorn") != bound[2]):
+    if bound is None or bound.claimed:
         raise ManifestError("transport receipt is not evaluator-issued or changed")
-    return bound[4]
+    return bound
 
 
 class _PermissiveMcpArguments(ArgModelBase):
@@ -883,13 +891,19 @@ def _stop_replay_service(capability: str, handle: ReplayServiceHandle | None = N
     if state.thread.is_alive():
         raise ManifestError("replay service did not stop within bound")
     cleanup_error: BaseException | None = None
-    for closer in (state.sock.close, state.core.close, state.sink.close):
+    try:
+        state.sock.close()
+    except BaseException as exc:
+        cleanup_error = exc
+    descriptor = _TRANSPORT_CAPS.get(state.transport_receipt)
+    if descriptor is None:
+        cleanup_error = cleanup_error or ManifestError("transport receipt disappeared during shutdown")
+    else:
         try:
-            closer()
+            _release_preflight(state.transport_receipt, descriptor, close_sink=True)
         except BaseException as exc:
             cleanup_error = cleanup_error or exc
     _HANDLE_CAPS.pop(capability, None)
-    _LIVE_TRANSPORTS.discard(state.transport_receipt)
     if cleanup_error is not None:
         raise ManifestError("replay service cleanup failed") from cleanup_error
     if state.profile is not None and not verify_profile_hash(state.profile):
@@ -1058,170 +1072,186 @@ async def _ready(url: str, expected_hash: str) -> None:
                 raise ManifestError("MCP readiness catalog mismatch")
 
 
+def _validate_start_arguments(layout: ConditionLayout, profile: FrozenRecallProfile | None,
+                              clock: VirtualClock, embedder: object | None,
+                              reranker: object | None, registry: ReplayToolRegistry,
+                              sink: ReplayTraceSink, host: str, port: int) -> int:
+    if type(host) is not str or host != "127.0.0.1" or type(port) is not int or port < 0 or port > 65535:
+        raise ManifestError("replay service accepts only numeric IPv4 loopback and an exact port")
+    if (type(layout) is not ConditionLayout or type(clock) is not VirtualClock or clock.now != layout.t0
+            or type(registry) is not ReplayToolRegistry or type(sink) is not ReplayTraceSink):
+        raise ManifestError("invalid replay service configuration")
+    registry._validate_locked()
+    if layout.condition in {"R0", "R1"}:
+        if profile is not None or embedder is not None or reranker is not None:
+            raise ManifestError("R0/R1 accept no Recall backend")
+        return 0
+    if layout.condition == "R2":
+        if type(profile) is not FrozenRecallProfile or profile.layout is not layout:
+            raise ManifestError("R2 profile does not match layout")
+        if type(getattr(embedder, "fingerprint", None)) is not EmbeddingFingerprint:
+            raise ManifestError("R2 query embedder is malformed")
+        _require_preflight(embedder, profile.settings)
+        if profile.reranker_fingerprint.backend_kind == "none":
+            if reranker is not None: raise ManifestError("R2 none reranker must not receive a backend")
+        return profile.settings.service_delay_ms
+    if layout.condition == "oracle":
+        if type(profile) is not FrozenRecallProfile or profile.layout is not layout or embedder is not None or reranker is not None:
+            raise ManifestError("oracle backend combination is invalid")
+        return profile.settings.service_delay_ms
+    raise ManifestError("unknown replay condition")
+
+
+def _release_preflight(receipt: _TransportReceipt, descriptor: _PreflightDescriptor,
+                       *, close_sink: bool) -> None:
+    _TRANSPORT_CAPS.pop(receipt, None)
+    _TRANSPORT_BINDINGS.pop(receipt, None)
+    _LIVE_TRANSPORTS.discard(receipt)
+    _LIVE_SINKS.discard(descriptor.sink._capability)
+    try:
+        if descriptor.store is not None:
+            descriptor.store.close()
+    finally:
+        try: descriptor.core.close()
+        finally:
+            if close_sink:
+                descriptor.sink.close()
+
+
+def preflight_replay_transport(layout: ConditionLayout, profile_or_none: FrozenRecallProfile | None,
+                               clock: VirtualClock, query_embedder_or_none: object | None,
+                               query_reranker_or_none: object | None, replay_registry: ReplayToolRegistry,
+                               trace_sink: ReplayTraceSink, *, host: str = "127.0.0.1", port: int = 0,
+                               query_reranker_receipt: object = None) -> object:
+    """Issue a single-use exact receipt after all fallible service setup.
+
+    It deliberately does not bind or connect a socket.  The descriptor owns
+    the immutable core/store/tools/app that ``start`` will serve verbatim.
+    """
+    # Reranker receipt is part of the exact preflight, rather than an omitted
+    # optional assertion in the start path.
+    if (type(profile_or_none) is FrozenRecallProfile and profile_or_none.condition == "R2"
+            and profile_or_none.reranker_fingerprint.backend_kind != "none"):
+        _require_reranker_receipt(query_reranker_or_none, profile_or_none.reranker_fingerprint,
+                                  query_reranker_receipt)
+    delay = _validate_start_arguments(layout, profile_or_none, clock, query_embedder_or_none,
+                                      query_reranker_or_none, replay_registry, trace_sink, host, port)
+    trace_sink._fd()
+    core: LiteralReplay | None = None
+    store: ExperimentQueryStore | None = None
+    try:
+        core = build_replay_core(layout, clock, replay_registry)
+        tools: object | None = None
+        if layout.condition == "R2":
+            store = open_query_only_profile(profile_or_none, query_embedder_or_none, cross_thread_read_only=True)  # type: ignore[arg-type]
+            tools = NormalizedRecallTools(profile_or_none, store, clock, query_embedder_or_none,
+                                          query_reranker_or_none, query_reranker_receipt)  # type: ignore[arg-type]
+        elif layout.condition == "oracle":
+            store = open_query_only_profile(profile_or_none, None, cross_thread_read_only=True)  # type: ignore[arg-type]
+            tools = OracleExactTools(profile_or_none, store, clock)  # type: ignore[arg-type]
+        identity = {
+            "layout_sha256": layout.seal_sha256,
+            "profile_sha256": profile_or_none.profile_sha256 if profile_or_none else None,
+            "index_sha256": profile_or_none.index_sha256 if profile_or_none else None,
+            "membership_sha256": profile_or_none.membership_sha256 if profile_or_none else None,
+            "corpus_lineage_sha256": profile_or_none.corpus_lineage_sha256 if profile_or_none else None,
+            "oracle_corpus_sha256": profile_or_none.oracle_corpus_sha256 if profile_or_none else None,
+            "registry_digest": replay_registry.digest.sha256,
+            "t0": _stamp(clock.now), "delay_ms": delay,
+            "embedding_fingerprint": (profile_or_none.embedding_fingerprint.digest if profile_or_none and profile_or_none.embedding_fingerprint else None),
+            "reranker_fingerprint": (profile_or_none.reranker_fingerprint.digest if profile_or_none else None),
+            "host": host, "path": "/mcp", "mcp": _package_version("mcp"), "uvicorn": _package_version("uvicorn"),
+        }
+        trace_identity = {**identity, "transport_schema_sha256": "pending"}
+        app, catalog = _create_app(core, tools, trace_sink, delay, trace_identity)
+        identity["catalog_sha256"] = catalog
+        identity["transport_schema_sha256"] = catalog
+        trace_identity["transport_schema_sha256"] = catalog
+        # The ASGI object is built before bind too, so the service thread has
+        # no hidden bootstrap work besides the controlled Uvicorn loop.
+        asgi = app.streamable_http_app()
+        receipt = _TransportReceipt(secrets.token_urlsafe(32))
+        descriptor = _PreflightDescriptor(layout, profile_or_none, clock, query_embedder_or_none,
+            query_reranker_or_none, query_reranker_receipt, replay_registry, trace_sink, host, port,
+            delay, core, store, tools, app, asgi, catalog, identity)
+        _TRANSPORT_CAPS[receipt] = descriptor
+        _TRANSPORT_BINDINGS[receipt] = dict(identity)
+        return receipt
+    except BaseException as exc:
+        if store is not None:
+            try: store.close()
+            except BaseException: pass
+        if core is not None:
+            try: core.close()
+            except BaseException: pass
+        if isinstance(exc, ManifestError): raise
+        raise ManifestError("replay transport preflight failed") from exc
+
+
 def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallProfile | None,
                          clock: VirtualClock, query_embedder_or_none: object | None,
                          query_reranker_or_none: object | None, replay_registry: ReplayToolRegistry,
                          trace_sink: ReplayTraceSink, *, host: str = "127.0.0.1", port: int = 0,
                          query_reranker_receipt: object = None, transport_receipt: object = None) -> ReplayServiceHandle:
-    if type(host) is not str or host != "127.0.0.1" or type(port) is not int or port < 0 or port > 65535:
-        raise ManifestError("replay service accepts only numeric IPv4 loopback and an exact port")
-    if type(layout) is not ConditionLayout or type(clock) is not VirtualClock or clock.now != layout.t0 or type(replay_registry) is not ReplayToolRegistry or type(trace_sink) is not ReplayTraceSink:
-        raise ManifestError("invalid replay service configuration")
-    replay_registry._validate_locked()
-    receipt_schema_hash = _require_transport_receipt(replay_registry, layout.condition, transport_receipt)
+    descriptor = _require_transport_receipt(transport_receipt)
+    # Compare every mutable caller input with the preflight descriptor.  Do
+    # not upgrade or rewrite a receipt here.
+    if (descriptor.layout is not layout or descriptor.profile is not profile_or_none or type(clock) is not VirtualClock or descriptor.clock.now != clock.now
+            or descriptor.embedder is not query_embedder_or_none or descriptor.reranker is not query_reranker_or_none
+            or descriptor.reranker_receipt != query_reranker_receipt or descriptor.registry is not replay_registry
+            or descriptor.sink is not trace_sink or descriptor.host != host or descriptor.port != port):
+        raise ManifestError("transport receipt is not evaluator-issued or changed")
+    delay = _validate_start_arguments(layout, profile_or_none, clock, query_embedder_or_none,
+                                      query_reranker_or_none, replay_registry, trace_sink, host, port)
+    if delay != descriptor.delay_ms or not verify_layout_hash(layout) or (profile_or_none is not None and not verify_profile_hash(profile_or_none)):
+        raise ManifestError("transport receipt is not evaluator-issued or changed")
+    if descriptor.identity.get("catalog_sha256") != descriptor.catalog_sha256 or descriptor.identity.get("registry_digest") != replay_registry.digest.sha256 or descriptor.identity.get("t0") != _stamp(clock.now) or descriptor.identity.get("mcp") != _package_version("mcp") or descriptor.identity.get("uvicorn") != _package_version("uvicorn"):
+        raise ManifestError("transport receipt is not evaluator-issued or changed")
+    trace_sink._fd()
     if transport_receipt in _LIVE_TRANSPORTS or trace_sink._capability in _LIVE_SINKS:
         raise ManifestError("replay transport receipt or trace sink is already owned by a live service")
-    # The evaluator trace is part of the experiment contract.  Refuse a dead
-    # descriptor before creating core snapshots or a listening socket.
-    trace_sink._fd()
-    core: LiteralReplay | None = None
-    store: ExperimentQueryStore | None = None
     sock: socket.socket | None = None
     server: uvicorn.Server | None = None
     thread: threading.Thread | None = None
-    claimed = False
+    descriptor.claimed = True; _LIVE_TRANSPORTS.add(transport_receipt); _LIVE_SINKS.add(trace_sink._capability)
     try:
-        core = build_replay_core(layout, clock, replay_registry)
-        delay_ms = 0
-        make_tools: Callable[[], tuple[object | None, ExperimentQueryStore | None]]
-        if layout.condition in {"R0", "R1"}:
-            if profile_or_none is not None or query_embedder_or_none is not None or query_reranker_or_none is not None: raise ManifestError("R0/R1 accept no Recall backend")
-            make_tools = lambda: (None, None)
-        elif layout.condition == "R2":
-            if type(profile_or_none) is not FrozenRecallProfile or profile_or_none.layout is not layout: raise ManifestError("R2 profile does not match layout")
-            if type(getattr(query_embedder_or_none, "fingerprint", None)) is not EmbeddingFingerprint:
-                raise ManifestError("R2 query embedder is malformed")
-            _require_preflight(query_embedder_or_none, profile_or_none.settings)
-            if profile_or_none.reranker_fingerprint.backend_kind != "none":
-                _require_reranker_receipt(query_reranker_or_none, profile_or_none.reranker_fingerprint,
-                                          query_reranker_receipt)
-            def make_tools() -> tuple[object, ExperimentQueryStore]:
-                opened = open_query_only_profile(profile_or_none, query_embedder_or_none)
-                return NormalizedRecallTools(profile_or_none, opened, clock, query_embedder_or_none,
-                                             query_reranker_or_none, query_reranker_receipt), opened
-            delay_ms = profile_or_none.settings.service_delay_ms
-        elif layout.condition == "oracle":
-            if type(profile_or_none) is not FrozenRecallProfile or profile_or_none.layout is not layout or query_embedder_or_none is not None or query_reranker_or_none is not None: raise ManifestError("oracle backend combination is invalid")
-            def make_tools() -> tuple[object, ExperimentQueryStore]:
-                opened = open_query_only_profile(profile_or_none, None)
-                return OracleExactTools(profile_or_none, opened, clock), opened
-            delay_ms = profile_or_none.settings.service_delay_ms
-        else: raise ManifestError("unknown replay condition")
-        # Validate the *actual* query store, complete public map/oracle corpus,
-        # and generated MCP catalog before a socket exists.  The temporary
-        # store is deliberately closed before service-thread startup to retain
-        # SQLite's thread affinity.
-        validation_store: ExperimentQueryStore | None = None
-        try:
-            if layout.condition == "R2":
-                validation_store = open_query_only_profile(profile_or_none, query_embedder_or_none)  # type: ignore[arg-type]
-                validation_tools: object | None = NormalizedRecallTools(profile_or_none, validation_store, clock,
-                    query_embedder_or_none, query_reranker_or_none, query_reranker_receipt)  # type: ignore[arg-type]
-            elif layout.condition == "oracle":
-                validation_store = open_query_only_profile(profile_or_none, None)  # type: ignore[arg-type]
-                validation_tools = OracleExactTools(profile_or_none, validation_store, clock)  # type: ignore[arg-type]
-            else:
-                validation_tools = None
-            assert core is not None
-            _pre_app, actual_catalog_hash = _create_app(core, validation_tools, trace_sink, delay_ms, {
-                "layout_sha256": layout.seal_sha256, "profile_sha256": profile_or_none.profile_sha256 if profile_or_none else None,
-                "registry_digest": replay_registry.digest.sha256, "transport_schema_sha256": receipt_schema_hash,
-            })
-        finally:
-            if validation_store is not None:
-                validation_store.close()
-        # The controller receipt now pins this concrete live catalog, rather
-        # than a name-only prediction made before profile/backend validation.
-        bound = _TRANSPORT_CAPS.get(transport_receipt) if type(transport_receipt) is _TransportReceipt else None
-        if bound is None:
-            raise ManifestError("transport receipt disappeared during preflight")
-        _TRANSPORT_CAPS[transport_receipt] = (*bound[:4], actual_catalog_hash, bound[5])
-        receipt_schema_hash = actual_catalog_hash
-        _TRANSPORT_BINDINGS[transport_receipt] = {
-            "catalog_sha256": actual_catalog_hash, "condition": layout.condition,
-            "layout_sha256": layout.seal_sha256, "profile_sha256": profile_or_none.profile_sha256 if profile_or_none else None,
-            "t0": _stamp(clock.now), "delay_ms": delay_ms,
-            "embedding_fingerprint": (profile_or_none.embedding_fingerprint.digest
-                                        if profile_or_none and profile_or_none.embedding_fingerprint else None),
-            "reranker_fingerprint": (profile_or_none.reranker_fingerprint.digest if profile_or_none else None),
-            "registry_identity": id(replay_registry), "registry_digest": replay_registry.digest.sha256,
-            "host": host, "path": "/mcp", "mcp": _package_version("mcp"), "uvicorn": _package_version("uvicorn"),
-        }
-        _LIVE_TRANSPORTS.add(transport_receipt)
-        _LIVE_SINKS.add(trace_sink._capability)
-        claimed = True
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((host, port)); sock.listen(128)
-        except OSError as exc:
-            raise ManifestError("replay loopback bind failed") from exc
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port)); sock.listen(128)
         actual_port = sock.getsockname()[1]
-        created = threading.Event(); bootstrap: dict[str, object] = {}
+        server = uvicorn.Server(uvicorn.Config(descriptor.asgi, host=host, port=actual_port, log_level="critical", access_log=False))
+        entered = threading.Event(); boot_error: list[BaseException] = []
         def serve() -> None:
-            local_store: ExperimentQueryStore | None = None
             try:
-                local_tools, local_store = make_tools()
-                identity = {
-                    "layout_sha256": layout.seal_sha256,
-                    "profile_sha256": profile_or_none.profile_sha256 if profile_or_none else None,
-                    "index_sha256": profile_or_none.index_sha256 if profile_or_none else None,
-                    "membership_sha256": profile_or_none.membership_sha256 if profile_or_none else None,
-                    "corpus_lineage_sha256": profile_or_none.corpus_lineage_sha256 if profile_or_none else None,
-                    "oracle_corpus_sha256": profile_or_none.oracle_corpus_sha256 if profile_or_none else None,
-                    "registry_digest": replay_registry.digest.sha256,
-                    "transport_schema_sha256": receipt_schema_hash,
-                    "t0": _stamp(clock.now), "delay_ms": delay_ms,
-                    "embedding_fingerprint": (profile_or_none.embedding_fingerprint.digest
-                                                if profile_or_none and profile_or_none.embedding_fingerprint else None),
-                    "reranker_fingerprint": profile_or_none.reranker_fingerprint.digest if profile_or_none else None,
-                }
-                assert core is not None
-                mcp, catalog_hash = _create_app(core, local_tools, trace_sink, delay_ms, identity)
-                if catalog_hash != actual_catalog_hash:
-                    raise ManifestError("live MCP catalog differs from pre-bind catalog")
-                local_server = uvicorn.Server(uvicorn.Config(mcp.streamable_http_app(), host=host, port=actual_port, log_level="critical", access_log=False))
-                bootstrap.update({"server": local_server, "store": local_store, "catalog": catalog_hash})
-                created.set()
-                asyncio.run(local_server.serve(sockets=[sock]))
+                if descriptor.store is not None: descriptor.store.handoff_to_current_thread()
+                entered.set()
+                asyncio.run(server.serve(sockets=[sock]))
             except BaseException as exc:
-                bootstrap["error"] = exc; created.set()
+                boot_error.append(exc); entered.set()
             finally:
-                if local_store is not None:
-                    local_store.close()
-        thread = threading.Thread(target=serve, daemon=True); thread.start()
-        if not created.wait(10): raise ManifestError("replay service startup timed out")
-        if "error" in bootstrap: raise ManifestError("replay service startup failed") from bootstrap["error"]
-        server = bootstrap.get("server")
-        store = bootstrap.get("store")
-        catalog_hash = bootstrap.get("catalog")
-        if type(server) is not uvicorn.Server or (store is not None and type(store) is not ExperimentQueryStore) or type(catalog_hash) is not str:
-            raise ManifestError("replay service bootstrap is malformed")
-        url = f"http://127.0.0.1:{actual_port}/mcp"; _run_async(_ready(url, catalog_hash))
-        versions = {"mcp": _package_version("mcp"), "uvicorn": _package_version("uvicorn"),
-                    "fastmcp": "mcp.server.fastmcp@" + _package_version("mcp")}
-        assert core is not None
-        state = _ServiceState(layout, profile_or_none, clock, replay_registry.digest.sha256, catalog_hash, url, actual_port, server, sock, thread, core, store, trace_sink, True, versions, transport_receipt)
+                if descriptor.store is not None:
+                    try: descriptor.store.release_replay_owner()
+                    except BaseException as exc: boot_error.append(exc)
+        thread = threading.Thread(target=serve, daemon=False); thread.start()
+        if not entered.wait(5):
+            raise ManifestError("replay service startup timed out")
+        if boot_error: raise ManifestError("replay service startup failed") from boot_error[0]
+        url = f"http://127.0.0.1:{actual_port}/mcp"; _run_async(_ready(url, descriptor.catalog_sha256))
+        versions = {"mcp": _package_version("mcp"), "uvicorn": _package_version("uvicorn"), "fastmcp": "mcp.server.fastmcp@" + _package_version("mcp")}
+        state = _ServiceState(layout, profile_or_none, clock, replay_registry.digest.sha256, descriptor.catalog_sha256,
+            url, actual_port, server, sock, thread, descriptor.core, descriptor.store, trace_sink, True, versions, transport_receipt)
         return ReplayServiceHandle(state)
     except BaseException as exc:
         if server is not None: server.should_exit = True
-        if thread is not None: thread.join(timeout=5)
         if sock is not None:
             try: sock.close()
             except OSError: pass
-        try:
-            if core is not None:
-                core.close()
-        finally:
-            try:
-                trace_sink.close()
-            except BaseException:
-                pass
-        if claimed:
-            _LIVE_TRANSPORTS.discard(transport_receipt)
-            _LIVE_SINKS.discard(trace_sink._capability)
-        if isinstance(exc, ManifestError):
-            raise
+        if thread is not None:
+            # Never close a store/core below an active service thread.  This
+            # loop is only reached after a controlled no-bootstrap serve path.
+            while thread.is_alive(): thread.join(timeout=.1)
+        _release_preflight(transport_receipt, descriptor, close_sink=True)
+        if isinstance(exc, ManifestError): raise
         raise ManifestError("replay service startup failed") from exc
 
 
@@ -1232,6 +1262,16 @@ def write_mcp_config(service: ReplayServiceHandle, destination: Path) -> None:
         if destination.parent.resolve(strict=False).is_relative_to(root.resolve(strict=False)): raise ManifestError("MCP config destination is inside a replay root")
     parent = destination.parent
     if not parent.is_dir() or parent.is_symlink(): raise ManifestError("MCP config parent is unsafe")
+    # Capture path identity *before* opening it.  A replacement at the first
+    # os.open otherwise gives us a valid descriptor for an attacker-selected
+    # directory and makes the later fstat/stat comparison meaningless.
+    try:
+        preopen_parent = os.lstat(parent)
+    except OSError as exc:
+        raise ManifestError("MCP config parent is unsafe") from exc
+    if not stat.S_ISDIR(preopen_parent.st_mode) or stat.S_ISLNK(preopen_parent.st_mode):
+        raise ManifestError("MCP config parent is unsafe")
+    expected_parent = (preopen_parent.st_dev, preopen_parent.st_ino)
     data = f'[mcp_servers.replay]\nurl = "{state.url}"\n'.encode("utf-8")
     created = False
     fd_parent: int | None = None
@@ -1239,8 +1279,7 @@ def write_mcp_config(service: ReplayServiceHandle, destination: Path) -> None:
     try:
         fd_parent = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         parent_identity = os.fstat(fd_parent)
-        current = os.stat(parent, follow_symlinks=False)
-        if (current.st_dev, current.st_ino) != (parent_identity.st_dev, parent_identity.st_ino):
+        if (parent_identity.st_dev, parent_identity.st_ino) != expected_parent:
             raise ManifestError("MCP config parent changed")
         fd = os.open(destination.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd_parent)
         created = True
@@ -1254,8 +1293,7 @@ def write_mcp_config(service: ReplayServiceHandle, destination: Path) -> None:
         os.fsync(fd)
         if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
             raise ManifestError("MCP config mode is unsafe")
-        current = os.stat(parent, follow_symlinks=False)
-        if (current.st_dev, current.st_ino) != (parent_identity.st_dev, parent_identity.st_ino):
+        if (parent_identity.st_dev, parent_identity.st_ino) != expected_parent:
             raise ManifestError("MCP config parent changed")
         os.fsync(fd_parent)
     except (OSError, ManifestError) as exc:

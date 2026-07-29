@@ -20,6 +20,7 @@ import secrets
 import shutil
 import stat
 import struct
+import threading
 from typing import Any, Callable, Protocol
 from urllib.parse import quote
 from urllib.parse import urlparse
@@ -1126,9 +1127,10 @@ class _QueryCursor:
 
 
 class _QueryConnection:
-    def __init__(self, connection: Any, service_root: Path):
+    def __init__(self, connection: Any, service_root: Path, assert_owner: Callable[[], None] | None = None):
         self._connection = connection
         self._service_root = service_root
+        self._assert_owner = assert_owner
 
     def _parameter(self, value: object) -> object:
         if isinstance(value, str):
@@ -1138,6 +1140,8 @@ class _QueryConnection:
         return value
 
     def execute(self, sql: str, parameters: tuple[object, ...] | list[object] = ()) -> _QueryCursor:
+        if self._assert_owner is not None:
+            self._assert_owner()
         return _QueryCursor(self._connection.execute(sql, tuple(self._parameter(value) for value in parameters)),
                             self._service_root)
 
@@ -1148,7 +1152,8 @@ class _QueryConnection:
 class ExperimentQueryStore:
     """Read-only profile DB handle. It intentionally has no Store API for writes."""
 
-    def __init__(self, profile: FrozenRecallProfile, query_embedder: EmbeddingBackend | None):
+    def __init__(self, profile: FrozenRecallProfile, query_embedder: EmbeddingBackend | None,
+                 *, cross_thread_read_only: bool = False):
         # The service profile is deliberately independent from the builder tree.
         # Layout verification was required at sealing time; requiring it here
         # would make a correctly frozen service unusable after the private
@@ -1169,7 +1174,14 @@ class ExperimentQueryStore:
         db_path = _served_db_path(profile)
         _check_auxiliary(db_path)
         uri = "file:" + quote(str(db_path), safe="/") + "?mode=ro&immutable=1"
-        self._conn = sqlite3.connect(uri, uri=True)
+        # Replay preflight builds the exact read-only store before a listener
+        # exists, then hands it to its one Uvicorn owner thread.  SQLite's
+        # default thread affinity would otherwise force a second, post-bind
+        # open.  ``check_same_thread=False`` is safe here only because the
+        # replay wrapper performs a one-way exclusive handoff before serving.
+        self._cross_thread_read_only = cross_thread_read_only
+        self._owner_thread: int | None = threading.get_ident()
+        self._conn = sqlite3.connect(uri, uri=True, check_same_thread=not cross_thread_read_only)
         self._conn.enable_load_extension(True)
         sqlite_vec.load(self._conn)
         self._conn.enable_load_extension(False)
@@ -1177,9 +1189,28 @@ class ExperimentQueryStore:
         if self._conn.execute("PRAGMA query_only").fetchone()[0] != 1:
             self._conn.close()
             raise ManifestError("query-only pragma was not accepted")
-        self.db = _QueryConnection(self._conn, profile.service_root)
+        self.db = _QueryConnection(self._conn, profile.service_root, self._assert_owner)
         self.profile = profile
         self._assert_dimension()
+
+    def handoff_to_current_thread(self) -> None:
+        """Transfer an explicitly cross-thread read-only store once.
+
+        The preflight/controller thread must not use the store after this
+        point; every DB operation is confined to the Uvicorn owner thread.
+        """
+        if not self._cross_thread_read_only or self._owner_thread is None:
+            raise ManifestError("query store cannot be handed off")
+        self._owner_thread = threading.get_ident()
+
+    def release_replay_owner(self) -> None:
+        if not self._cross_thread_read_only or self._owner_thread != threading.get_ident():
+            raise ManifestError("query store owner release is invalid")
+        self._owner_thread = None
+
+    def _assert_owner(self) -> None:
+        if self._cross_thread_read_only and self._owner_thread != threading.get_ident():
+            raise ManifestError("query store used outside its replay owner thread")
 
     def _assert_dimension(self) -> None:
         if self.profile.vector_dimension is None:
@@ -1205,6 +1236,7 @@ class ExperimentQueryStore:
     def knn(self, query_vec: list[float], n: int, scope_root: str | None = None,
             source: str | None = None, start_ts: int | None = None,
             end_ts: int | None = None) -> list[tuple[int, float]]:
+        self._assert_owner()
         if self.profile.vector_dimension is None:
             return []
         if (not isinstance(query_vec, list) or len(query_vec) != self.profile.vector_dimension
@@ -1217,11 +1249,15 @@ class ExperimentQueryStore:
         raise RuntimeError("experiment query stores never commit")
 
     def close(self) -> None:
+        if self._cross_thread_read_only and self._owner_thread is not None:
+            self._assert_owner()
         self._conn.close()
 
 
 def open_query_only_profile(profile: FrozenRecallProfile,
-                            query_embedder_or_none: EmbeddingBackend | None) -> ExperimentQueryStore:
+                            query_embedder_or_none: EmbeddingBackend | None,
+                            *, cross_thread_read_only: bool = False) -> ExperimentQueryStore:
     if type(profile) is not FrozenRecallProfile:
         raise ManifestError("a writable profile cannot be served")
-    return ExperimentQueryStore(profile, query_embedder_or_none)
+    return ExperimentQueryStore(profile, query_embedder_or_none,
+                                cross_thread_read_only=cross_thread_read_only)
