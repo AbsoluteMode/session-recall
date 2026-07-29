@@ -67,7 +67,7 @@
   `load_case_manifest(path)`.
 - `CaseManifest.t0` is an aware UTC `datetime`; `ArtifactSpec.available_in` is a frozen subset of `{"R0", "R1", "R2", "oracle", "evaluator"}` and `temporal_class` is one of `{"pre_t0", "prompt", "post_t0_evaluator"}`.
 
-- [ ] **Step 1: Write failing tests for canonicalization and strict manifest loading**
+- [x] **Step 1: Write failing tests for canonicalization and strict manifest loading**
 
 ```python
 import json
@@ -142,13 +142,13 @@ def test_load_manifest_rejects_unknown_fields(tmp_path):
         load_case_manifest(path)
 ```
 
-- [ ] **Step 2: Run the model tests and verify RED**
+- [x] **Step 2: Run the model tests and verify RED**
 
 Run: `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_models.py -q`
 
 Expected: collection fails with `ModuleNotFoundError: No module named 'session_recall.experiment'`.
 
-- [ ] **Step 3: Implement minimal frozen dataclasses and canonical JSON**
+- [x] **Step 3: Implement minimal frozen dataclasses and canonical JSON**
 
 ```python
 class ManifestError(ValueError):
@@ -244,14 +244,16 @@ unknown condition names, prompt artifacts not timestamped exactly at `T0`,
 pre-`T0` artifacts at/after `T0`, and post-`T0` artifacts exposed to anything
 except `evaluator`. Every artifact provenance ID must have exactly one
 attestation with the same source-version hash and a system time before `T0`
-(the prompt packet alone may be attested at `T0`). The prompt artifact is an
-ordered packet of user-authored turns only; its source ledger proves every
-included turn preceded the first history lookup/action, and audit rejects
-assistant/tool/result events. A fact with `uncertainty_required=true` can pass
+(the prompt packet alone may be attested at `T0`). At this metadata-only layer,
+the prompt ID must resolve to exactly one `kind="prompt"` /
+`temporal_class="prompt"` artifact at T0 available in all four agent
+conditions. Task 3 opens its private capture and verifies the ordered
+user-only packet plus first-history-action boundary. A fact with
+`uncertainty_required=true` can pass
 only when the final report explicitly preserves the corresponding unknown;
 confident causal attribution fails it.
 
-- [ ] **Step 4: Add literal boundary tests**
+- [x] **Step 4: Add literal boundary tests**
 
 Add independent tests proving rejection of:
 
@@ -286,13 +288,13 @@ def test_manifest_rejects_gold_reference_to_unknown_artifact(tmp_path):
 
 Each fixture contains literal expected error text; it does not compute expectations with loader helpers.
 
-- [ ] **Step 5: Run tests and verify GREEN**
+- [x] **Step 5: Run tests and verify GREEN**
 
 Run: `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_models.py -q`
 
 Expected: all model tests pass.
 
-- [ ] **Step 6: Commit Task 1**
+- [x] **Step 6: Commit Task 1**
 
 ```bash
 git add src/session_recall/experiment/__init__.py \
@@ -504,6 +506,12 @@ The private capture record and verifier trace are never materialized for the
 agent. An artifact without a passing pre-T0 capture attestation is ineligible
 for the causal experiment; it may be reported separately as observational but
 cannot be quietly admitted.
+
+For the prompt attestation, `jsonl_prefix` additionally reconstructs the
+declared prompt packet from source-native events, requires every included
+event role to be `user`, preserves source order, proves each event precedes the
+first history lookup/operational action boundary, and rejects any omitted
+intervening user clarification or included assistant/tool/result event.
 
 `lock_bundle` first requires
 `audit_bundle(root, manifest, capture_root).ok`; no default or optional capture
