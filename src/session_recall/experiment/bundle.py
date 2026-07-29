@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import stat
 import re
+import unicodedata
 from typing import Any, Mapping
 
 from .attestation import SandboxRunner, TrustedVerifier, VerificationTrace, verify_provenance
@@ -208,6 +209,8 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
             expected_inputs.append((destination_relpath, artifact.sha256, artifact.artifact_id, artifact.placement))
         (agent / "artifact-map.json").write_bytes(canonical_json_bytes(opaque_map))
         (builder / "native-session-map.json").write_bytes(canonical_json_bytes(native_map))
+        expected_inputs.append(("agent/artifact-map.json", sha256_path(agent / "artifact-map.json"), "generated-artifact-map", "generated"))
+        expected_inputs.append(("builder/native-session-map.json", sha256_path(builder / "native-session-map.json"), "generated-native-session-map", "generated"))
         _make_readonly(agent)
         layout = ConditionLayout(layout_root, condition, agent, builder, layout_root / "service", locked.lock_sha256, locked.manifest_sha256, False, expected_inputs=tuple(expected_inputs))
         if condition in {"R0", "R1"}:
@@ -229,10 +232,9 @@ def seal_layout(layout: ConditionLayout, profile_hash: str | None = None) -> Con
     layout_path = layout.root / "LAYOUT.json"
     if layout_path.exists():
         raise ValueError("layout already has a seal")
-    _validate_expected_inputs(layout)
     layout_path.write_bytes(b"")
     _make_readonly(layout.root)
-    hashes = _layout_hashes(layout.root)
+    hashes = _seal_inventory(layout.root, layout.expected_inputs)
     layout_path.chmod(0o644)
     payload = {
         "schema_version": 1, "condition": layout.condition, "lock_sha256": layout.lock_sha256,
@@ -351,6 +353,8 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def _open_destination(root: Path, relpath: str) -> int:
+    if not _safe_relative_path(relpath):
+        raise ManifestError("unsafe destination path")
     components = Path(relpath).parts
     current = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -389,6 +393,8 @@ def _open_regular(root: Path, relpath: str) -> int:
 
 
 def _verify_locked_bundle(locked: LockedBundle) -> None:
+    if not _safe_identifier(locked.case_id):
+        raise ManifestError("invalid locked bundle identifier")
     if not locked.root.is_dir() or locked.root.is_symlink():
         raise ManifestError("invalid locked bundle root")
     lock_path = locked.root / "LOCK.json"
@@ -404,22 +410,24 @@ def _verify_locked_bundle(locked: LockedBundle) -> None:
     if not isinstance(declared, dict):
         raise ManifestError("invalid locked artifact hashes")
     for artifact in locked.artifacts:
+        if not _safe_identifier(artifact.artifact_id) or not _safe_relative_path(artifact.relpath) or not _placement_compatible(artifact):
+            raise ManifestError("invalid locked artifact invariant")
         if declared.get(artifact.artifact_id) != artifact.sha256:
             raise ManifestError("locked artifact declaration mismatch")
         if sha256_bytes(_read_regular(locked.root, artifact.relpath)) != artifact.sha256:
             raise ManifestError("locked artifact hash mismatch")
 
 
-def _validate_expected_inputs(layout: ConditionLayout) -> None:
-    for relpath, expected_sha256, artifact_id, placement in layout.expected_inputs:
-        if not _safe_identifier(artifact_id) or placement not in {"task", "history", "oracle_history"}:
+def _seal_inventory(root: Path, expected_inputs: tuple[tuple[str, str, str, str], ...]) -> dict[str, dict[str, object]]:
+    """Build the committed inventory and validate fixed inputs from the same reads."""
+    inventory = _layout_hashes(root)
+    for relpath, expected_sha256, artifact_id, placement in expected_inputs:
+        if not _safe_identifier(artifact_id) or placement not in {"task", "history", "oracle_history", "generated"}:
             raise ManifestError("invalid expected fixed input")
-        try:
-            actual = sha256_bytes(_read_regular(layout.root, relpath))
-        except ManifestError as exc:
-            raise ManifestError("missing expected fixed input") from exc
-        if actual != expected_sha256:
+        entry = inventory.get(relpath)
+        if not isinstance(entry, dict) or entry.get("type") != "file" or entry.get("sha256") != expected_sha256:
             raise ManifestError("expected fixed input changed before seal")
+    return inventory
 
 
 def _manifest_sha(manifest: CaseManifest) -> str:
@@ -455,7 +463,7 @@ def _layout_hashes(root: Path) -> dict[str, dict[str, object]]:
         elif path.name == "LAYOUT.json":
             inventory[relative] = {"type": "file", "mode": mode}
         else:
-            inventory[relative] = {"type": "file", "mode": mode, "sha256": sha256_path(path)}
+            inventory[relative] = {"type": "file", "mode": mode, "sha256": sha256_bytes(_read_regular(root, relative))}
     return inventory
 
 
@@ -479,6 +487,14 @@ def _is_hash(value: str) -> bool:
 
 def _safe_identifier(value: str) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value) is not None
+
+
+def _safe_relative_path(value: str) -> bool:
+    if not isinstance(value, str) or not value or value.startswith("/") or "\\" in value or "\0" in value or re.match(r"^[A-Za-z]:", value):
+        return False
+    if unicodedata.normalize("NFC", value) != value or value.endswith("/"):
+        return False
+    return all(part not in {"", ".", ".."} for part in value.split("/"))
 
 
 def _placement_compatible(artifact: ArtifactSpec) -> bool:

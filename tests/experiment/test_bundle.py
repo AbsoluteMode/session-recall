@@ -255,6 +255,17 @@ def test_seal_rejects_projected_fixed_input_mutated_before_r2_profile_seal(tmp_p
         seal_layout(layout, "a" * 64)
 
 
+def test_seal_rejects_generated_mapping_mutated_before_oracle_profile_seal(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "oracle", tmp_path / "layout")
+    target = layout.builder_root / "native-session-map.json"
+    target.write_bytes(b"substituted generated map")
+
+    with pytest.raises(ManifestError, match="expected fixed input"):
+        seal_layout(layout, "a" * 64)
+
+
 def test_verified_copy_refuses_symlinked_destination_parent(tmp_path):
     import session_recall.experiment.bundle as bundle
 
@@ -288,3 +299,14 @@ def test_verified_copy_completes_short_writes(tmp_path, monkeypatch):
 
     bundle._copy_verified(source_root, "input.bin", destination_root, "output.bin", _sha(data))
     assert (destination_root / "output.bin").read_bytes() == data
+
+
+def test_materialize_rejects_direct_locked_bundle_path_escape_before_writing(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    escaped = replace(locked.artifacts[0], relpath="../../../escaped")
+    unsafe = replace(locked, artifacts=(escaped, *locked.artifacts[1:]))
+
+    with pytest.raises(ManifestError, match="locked artifact invariant"):
+        materialize_condition(unsafe, "R0", tmp_path / "layout")
+    assert not (tmp_path / "escaped").exists()
