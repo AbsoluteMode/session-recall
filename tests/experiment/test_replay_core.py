@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import json
 import os
+import base64
 from pathlib import Path
 import subprocess
 import time
@@ -123,7 +124,7 @@ def test_read_rejects_multibyte_split_invalid_utf8_and_replacement(tmp_path):
         build_replay_core(invalid_layout, VirtualClock(T0), ReplayToolRegistry().lock())
 
 
-def test_snapshot_rejects_file_and_parent_replacement_after_core_build(tmp_path):
+def test_snapshot_is_unchanged_after_file_and_parent_replacement(tmp_path):
     core = _core(tmp_path)
     archive = core._bound.agent_root / "history/C01-H01/archive.jsonl"
     archive.parent.chmod(0o755)
@@ -131,8 +132,7 @@ def test_snapshot_rejects_file_and_parent_replacement_after_core_build(tmp_path)
     moved = archive.with_name("moved.jsonl")
     archive.rename(moved)
     archive.write_bytes(moved.read_bytes())
-    with pytest.raises(ManifestError, match="changed or was replaced"):
-        core.read_file("history", "C01-H01/archive.jsonl")
+    assert "prior context" in core.read_file("history", "C01-H01/archive.jsonl").text
 
 
 
@@ -146,7 +146,7 @@ def test_clock_is_exact_sealed_t0_and_never_uses_host_wall_time(tmp_path, monkey
     assert core.current_time().canonical() == {"schema_version": 1, "timestamp": "2026-07-21T13:27:30Z", "epoch": 1784640450}
 
 
-def _spec(name: str = "external.lookup"):
+def _spec(name: str = "external.lookup", clock: VirtualClock | None = None):
     from session_recall.experiment.replay_core import issue_replay_tool_spec
 
     fixture = canonical_json_bytes({
@@ -163,6 +163,7 @@ def _spec(name: str = "external.lookup"):
         fixture,
         input_limit=128,
         output_limit=256,
+        clock=clock or VirtualClock(T0),
     )
 
 
@@ -215,6 +216,7 @@ def test_registry_enforces_schema_size_clock_and_leak_rules(tmp_path):
         {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"], "additionalProperties": False},
         canonical_json_bytes({"schema_version": 1, "responses": [{"input": {"key": "x"}, "output": {"value": "/private/path"}}]}),
         12, 64,
+        clock=VirtualClock(T0),
     )
     registry = ReplayToolRegistry().register(_spec()).register(leaky).lock()
     core = build_replay_core(_layout(tmp_path), VirtualClock(T0), registry)
@@ -241,6 +243,7 @@ def test_every_private_string_family_is_rejected_from_fixture_output(tmp_path, l
         {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"], "additionalProperties": False},
         canonical_json_bytes({"schema_version": 1, "responses": [{"input": {"key": "x"}, "output": {"value": leak}}]}),
         64, 1024,
+        clock=VirtualClock(T0),
     )
     core = build_replay_core(_layout(tmp_path), VirtualClock(T0), ReplayToolRegistry().register(spec).lock())
     with pytest.raises(ManifestError, match="leaks|timestamp"):
@@ -255,20 +258,20 @@ def test_spec_receipt_is_object_identity_canonical_and_bounded(tmp_path):
         ReplayToolRegistry().register(replace(spec))
     with pytest.raises(ManifestError, match="fixture"):
         issue_replay_tool_spec(spec.name, spec.input_schema, spec.output_schema,
-                               spec.fixture_bytes + b" ", 128, 256)
+                               spec.fixture_bytes + b" ", 128, 256, clock=VirtualClock(T0))
     with pytest.raises(ManifestError, match="fixture"):
         issue_replay_tool_spec(spec.name, spec.input_schema, spec.output_schema,
-                               b"x" * (1_048_577), 128, 256)
+                               b"x" * (1_048_577), 128, 256, clock=VirtualClock(T0))
     for malformed in (
         b'{"schema_version":1,"schema_version":1,"responses":[]}',
         b'{"schema_version":1,"responses":1.0}',
         b'{"schema_version":NaN,"responses":[]}',
     ):
         with pytest.raises(ManifestError, match="fixture"):
-            issue_replay_tool_spec(spec.name, spec.input_schema, spec.output_schema, malformed, 128, 256)
+            issue_replay_tool_spec(spec.name, spec.input_schema, spec.output_schema, malformed, 128, 256, clock=VirtualClock(T0))
 
 
-def test_core_is_bound_to_primitives_and_detects_equal_size_restored_mtime_mutation(tmp_path):
+def test_core_is_bound_to_primitives_after_equal_size_restored_mtime_mutation(tmp_path):
     core = _core(tmp_path)
     archive = core._bound.agent_root / "history/C01-H01/archive.jsonl"
     archive.parent.chmod(0o755)
@@ -276,8 +279,7 @@ def test_core_is_bound_to_primitives_and_detects_equal_size_restored_mtime_mutat
     original = archive.stat()
     archive.write_bytes(b"x" * original.st_size)
     os.utime(archive, ns=(original.st_atime_ns, original.st_mtime_ns))
-    with pytest.raises(ManifestError, match="bytes changed"):
-        core.list_files("history")
+    assert core.search_text("history", "prior context").items
 
 
 def test_core_does_not_retain_mutable_layout_or_clock_objects(tmp_path):
@@ -335,8 +337,89 @@ def test_symlink_and_complete_invocation_envelope_are_rejected(tmp_path):
         {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"], "additionalProperties": False},
         canonical_json_bytes({"schema_version": 1, "responses": [{"input": {"key": "x"}, "output": {"value": value}}]}),
         64, 131072,
+        clock=VirtualClock(T0),
     )
-    core = _core(second)
-    core._registry = ReplayToolRegistry().register(spec).lock()
+    core = build_replay_core(_layout(second), VirtualClock(T0), ReplayToolRegistry().register(spec).lock())
     with pytest.raises(ManifestError, match="envelope"):
         core.invoke("external.large", {"key": "x"})
+
+
+def test_core_serves_anonymous_snapshot_after_equal_size_source_mutation(tmp_path, monkeypatch):
+    payload = (b'{"recorded_at":"2026-07-21T13:27:29Z","timestamp":"2026-07-21T13:27:29Z",'
+               b'"type":"event_msg","payload":{"message":"' + b"x" * 500_000 + b'","type":"user_message"}}\n')
+    core = _core(tmp_path, history_bytes=payload)
+    item = core.list_files("history").items[0]
+    archive = core._bound.agent_root / "history/C01-H01/archive.jsonl"
+    archive.parent.chmod(0o755)
+    archive.chmod(0o644)
+    original = archive.stat()
+    archive.write_bytes(b"y" * original.st_size)
+    os.utime(archive, ns=(original.st_atime_ns, original.st_mtime_ns))
+    monkeypatch.setattr(os, "read", lambda *args: pytest.fail("source filesystem read after build"))
+    assert core.read_file("history", item["path"], start_byte=100, max_bytes=32).text
+    assert core.search_text("history", "x" * 128, limit=1).items
+
+
+def test_cursor_payload_is_authenticated_and_cross_core_rejected(tmp_path):
+    first_root = tmp_path / "one"
+    first_root.mkdir()
+    first = _core(first_root)
+    item = first.search_text("history", '"', limit=1)
+    raw = item.next.split(".", 1)[0]
+    decoded = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+    decoded["n"] = 0
+    forged = base64.urlsafe_b64encode(canonical_json_bytes(decoded)).decode().rstrip("=") + item.next[len(raw):]
+    with pytest.raises(ManifestError, match="cursor"):
+        first.search_text("history", '"', limit=1, after=forged)
+    other_root = tmp_path / "two"
+    other_root.mkdir()
+    other = _core(other_root)
+    with pytest.raises(ManifestError, match="cursor"):
+        other.search_text("history", '"', limit=1, after=item.next)
+
+
+def test_core_ignores_registry_replacement_after_construction(tmp_path):
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+
+    core = _core(tmp_path)
+    core._registry = ReplayToolRegistry().register(_spec("external.injected")).lock()
+    with pytest.raises(ManifestError, match="unknown"):
+        core.invoke("external.injected", {"key": "stage"})
+
+
+def test_tool_receipt_clock_must_match_case_t0(tmp_path):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core
+
+    wrong = _spec(clock=VirtualClock(T0 + timedelta(seconds=1)))
+    with pytest.raises(ManifestError, match="receipt clock"):
+        build_replay_core(_layout(tmp_path), VirtualClock(T0), ReplayToolRegistry().register(wrong).lock())
+
+
+def test_core_close_is_idempotent_isolated_and_disposes_snapshots(tmp_path):
+    from session_recall.experiment.replay_core import _CORE_CAPABILITIES
+
+    first_root = tmp_path / "one"
+    first_root.mkdir()
+    first = _core(first_root)
+    first_state = _CORE_CAPABILITIES[first._capability][1]
+    second_root = tmp_path / "two"
+    second_root.mkdir()
+    second = _core(second_root)
+
+    first.close()
+    first.close()
+    assert all(handle.closed for handle in first_state.snapshots.values())
+    with pytest.raises(ManifestError, match="capability"):
+        first.list_files("history")
+    assert second.list_files("history").items
+
+    first._capability = second._capability
+    with pytest.raises(ManifestError, match="cannot close another"):
+        first.close()
+    assert second.list_files("history").items
+    context_root = tmp_path / "context"
+    context_root.mkdir()
+    with _core(context_root) as managed:
+        assert managed.list_files("history").items
+    with pytest.raises(ManifestError, match="capability"):
+        managed.list_files("history")

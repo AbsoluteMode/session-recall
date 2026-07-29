@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import base64
 import codecs
+import hmac
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import tempfile
 import unicodedata
 from typing import Any
 
@@ -41,8 +43,9 @@ _MAX_FIXTURE_BYTES = 1_048_576
 _MAX_FIXTURE_RESPONSES = 1000
 _PREVIEW_BYTES = 240
 _SCAN_BLOCK = 65536
-_SPEC_CAPABILITIES: dict[str, tuple["ReplayToolSpec", tuple[object, ...], tuple[tuple[bytes, object], ...]]] = {}
+_SPEC_CAPABILITIES: dict[str, tuple["ReplayToolSpec", tuple[object, ...], tuple[tuple[bytes, object], ...], datetime]] = {}
 _REGISTRY_CAPABILITIES: dict[str, tuple["ReplayToolRegistry", tuple["ReplayToolSpec", ...], "ReplayRegistryDigest"]] = {}
+_CORE_CAPABILITIES: dict[str, tuple["LiteralReplay", "_CoreState"]] = {}
 _PRIVATE_KEY = re.compile(r"(?:private|session|native|uuid|path|root|secret|token|credential|password|apikey)", re.I)
 _COMPACT_NATIVE = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")
 _PATH_TEXT = re.compile(r"(?:^|[\s\"'=(])(?:/[^\s\"']+|[A-Za-z]:\\[^\s\"']+|\\\\[^\s\"']+)")
@@ -290,6 +293,28 @@ class _BoundLayout:
 
 
 @dataclass(frozen=True)
+class _RuntimeSpec:
+    name: str
+    input_schema: object
+    output_schema: object
+    pairs: tuple[tuple[bytes, object], ...]
+    input_limit: int
+    output_limit: int
+
+
+@dataclass(frozen=True)
+class _CoreState:
+    bound: _BoundLayout
+    entries: tuple[_FileEntry, ...]
+    by_area: dict[str, tuple[_FileEntry, ...]]
+    snapshots: dict[tuple[str, str], object]
+    specs: dict[str, _RuntimeSpec]
+    registry_digest: ReplayRegistryDigest
+    snapshot_sha256: str
+    cursor_key: bytes
+
+
+@dataclass(frozen=True)
 class ReplayToolSpec:
     """An evaluator-issued declarative replay fixture.
 
@@ -440,7 +465,8 @@ def _validate_fixture_output(value: object, schema: Any) -> None:
 
 
 def issue_replay_tool_spec(name: str, input_schema: object, output_schema: object,
-                           fixture_bytes: bytes, input_limit: int, output_limit: int) -> ReplayToolSpec:
+                           fixture_bytes: bytes, input_limit: int, output_limit: int,
+                           *, clock: VirtualClock) -> ReplayToolSpec:
     """Issue a process-local receipt for a closed declarative fixture.
 
     This is evaluator setup, not an agent-facing tool.  There is deliberately
@@ -448,6 +474,8 @@ def issue_replay_tool_spec(name: str, input_schema: object, output_schema: objec
     as pure.
     """
     name = _validate_tool_name(name)
+    if type(clock) is not VirtualClock or type(clock.now) is not datetime or clock.now.tzinfo is not UTC:
+        raise ManifestError("replay tool receipt requires an exact UTC virtual clock")
     if type(fixture_bytes) is not bytes or len(fixture_bytes) > _MAX_FIXTURE_BYTES:
         raise ManifestError("replay fixture must be immutable bytes")
     input_schema = _validate_schema(input_schema, "input")
@@ -457,7 +485,7 @@ def issue_replay_tool_spec(name: str, input_schema: object, output_schema: objec
     capability = secrets.token_urlsafe(32)
     spec = ReplayToolSpec(name, input_schema, output_schema, fixture_bytes, input_limit, output_limit, capability)
     pairs = _fixture_pairs(spec)
-    _SPEC_CAPABILITIES[capability] = (spec, _spec_snapshot(spec), pairs)
+    _SPEC_CAPABILITIES[capability] = (spec, _spec_snapshot(spec), pairs, clock.now)
     return spec
 
 
@@ -539,19 +567,28 @@ class ReplayToolRegistry:
             _validate_spec_receipt(spec)
 
 
-def _cursor_encode(value: dict[str, object]) -> str:
-    return base64.urlsafe_b64encode(canonical_json_bytes(value)).decode("ascii").rstrip("=")
+def _cursor_encode(value: dict[str, object], key: bytes) -> str:
+    payload = base64.urlsafe_b64encode(canonical_json_bytes(value)).decode("ascii").rstrip("=")
+    mac = hmac.new(key, b"literal-replay-cursor-v1\0" + payload.encode("ascii"), hashlib.sha256).digest()
+    return payload + "." + base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")
 
 
-def _cursor_decode(value: object, expected: dict[str, object]) -> int:
+def _cursor_decode(value: object, expected: dict[str, object], key: bytes) -> int:
     if type(value) is not str or not value or len(value) > 4096:
         raise ManifestError("invalid replay cursor")
     try:
-        padded = value + "=" * (-len(value) % 4)
+        if value.count(".") != 1:
+            raise ValueError("invalid cursor framing")
+        payload_text, mac_text = value.split(".", 1)
+        padded = payload_text + "=" * (-len(payload_text) % 4)
         parsed = _strict_json(base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True), "replay cursor")
+        mac = base64.b64decode((mac_text + "=" * (-len(mac_text) % 4)).encode("ascii"), altchars=b"-_", validate=True)
     except (ValueError, UnicodeEncodeError, base64.binascii.Error) as exc:
         raise ManifestError("invalid replay cursor") from exc
-    if _cursor_encode(parsed) != value or type(parsed) is not dict or set(parsed) != {*expected, "n"} or any(parsed.get(key) != item for key, item in expected.items()):
+    if (_cursor_encode(parsed, key) != value or not hmac.compare_digest(
+            mac, hmac.new(key, b"literal-replay-cursor-v1\0" + payload_text.encode("ascii"), hashlib.sha256).digest())
+            or type(parsed) is not dict or set(parsed) != {*expected, "n"}
+            or any(parsed.get(name) != item for name, item in expected.items())):
         raise ManifestError("stale or cross-operation replay cursor")
     n = parsed.get("n")
     if type(n) is not int or n < 0:
@@ -565,7 +602,8 @@ def _public_value(value: object, *, bound: _BoundLayout, timestamps_must_be_cloc
         folded = value.casefold()
         normalized = re.sub(r"[^a-z0-9]", "", folded)
         labels = (bound.case_id.casefold(), "r0", "r1", "r2", "oracle")
-        if (_PATH_TEXT.search(value) or _UUID.search(value) or _COMPACT_NATIVE.search(value)
+        if ((timestamps_must_be_clock is not None and ("/" in value or "\\" in value))
+                or _PATH_TEXT.search(value) or _UUID.search(value) or _COMPACT_NATIVE.search(value)
                 or _SECRET_TEXT.search(value) or _PRIVATE_KEY.search(normalized)
                 or any(re.search(rf"(?i)(?<![a-z0-9]){re.escape(label)}(?![a-z0-9])", value) for label in labels)
                 or any(marker.casefold() in folded for marker in bound.private_markers)):
@@ -602,77 +640,76 @@ def _expand_clock(value: object, stamp: str) -> object:
 class LiteralReplay:
     """Bounded literal operations over a sealed condition snapshot."""
 
-    def __init__(self, bound: _BoundLayout, registry: ReplayToolRegistry,
-                 entries: tuple[_FileEntry, ...], snapshot_sha256: str) -> None:
-        self._bound = bound
-        self._registry = registry
-        self._entries = entries
-        self._by_area = {area: tuple(entry for entry in entries if entry.area == area) for area in _AREAS}
-        self._snapshot_sha256 = snapshot_sha256
+    def __init__(self, state: _CoreState) -> None:
+        capability = secrets.token_urlsafe(32)
+        self._capability = capability
+        self._bound = state.bound
+        self._registry = None
+        self._closed = False
+        _CORE_CAPABILITIES[capability] = (self, state)
+
+    def _state(self) -> _CoreState:
+        capability = getattr(self, "_capability", None)
+        receipt = _CORE_CAPABILITIES.get(capability) if type(capability) is str else None
+        if receipt is None or receipt[0] is not self or type(receipt[1]) is not _CoreState:
+            raise ManifestError("replay core capability is not evaluator-issued")
+        return receipt[1]
+
+    def close(self) -> None:
+        """Dispose the evaluator-private anonymous snapshots for this core."""
+        capability = getattr(self, "_capability", None)
+        receipt = _CORE_CAPABILITIES.get(capability) if type(capability) is str else None
+        if receipt is None:
+            if getattr(self, "_closed", False) is True:
+                return
+            raise ManifestError("replay core capability is not evaluator-issued")
+        if receipt[0] is not self:
+            raise ManifestError("cannot close another replay core")
+        # Remove the exact capability before closing descriptors, so re-entrant
+        # or post-close calls cannot observe a partly disposed state.
+        _CORE_CAPABILITIES.pop(capability)
+        try:
+            for handle in receipt[1].snapshots.values():
+                handle.close()
+        finally:
+            self._closed = True
+
+    def __enter__(self) -> "LiteralReplay":
+        self._state()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> bool:
+        self.close()
+        return False
 
     @property
     def registry_digest(self) -> ReplayRegistryDigest:
-        return self._registry.digest
+        return self._state().registry_digest
 
     def _area(self, area: object) -> str:
-        if type(area) is not str or area not in _AREAS or (area == "history" and self._bound.condition != "R1"):
+        state = self._state()
+        if type(area) is not str or area not in _AREAS or (area == "history" and state.bound.condition != "R1"):
             raise ManifestError("invalid replay area")
         return area
 
     def _cursor(self, operation: str, area: str, query: str, prefix: str, limit: int, after: object) -> int:
-        expected = {"v": 1, "s": self._snapshot_sha256, "o": operation, "a": area,
+        state = self._state()
+        expected = {"v": 1, "s": state.snapshot_sha256, "o": operation, "a": area,
                     "q": _sha(query.encode("utf-8")), "p": prefix, "l": limit}
-        return 0 if after is None else _cursor_decode(after, expected)
+        return 0 if after is None else _cursor_decode(after, expected, state.cursor_key)
 
     def _next(self, operation: str, area: str, query: str, prefix: str, limit: int, n: int) -> str:
-        return _cursor_encode({"v": 1, "s": self._snapshot_sha256, "o": operation, "a": area,
-                               "q": _sha(query.encode("utf-8")), "p": prefix, "l": limit, "n": n})
-
-    def _verify_bound_layout(self) -> None:
-        root = _open_root(self._bound.root)
-        try:
-            root_info = os.fstat(root)
-            if root_info.st_dev != self._bound.root_device or root_info.st_ino != self._bound.root_inode:
-                raise ManifestError("sealed replay root changed or was replaced")
-        finally:
-            os.close(root)
-        agent = _open_root(self._bound.agent_root)
-        try:
-            agent_info = os.fstat(agent)
-            if agent_info.st_dev != self._bound.agent_device or agent_info.st_ino != self._bound.agent_inode:
-                raise ManifestError("sealed replay agent root changed or was replaced")
-        finally:
-            os.close(agent)
-        if _sha(_read_all(self._bound.root, "LAYOUT.json")) != self._bound.layout_control_sha256:
-            raise ManifestError("sealed replay layout control changed")
-
-    def _verify_entry(self, entry: _FileEntry) -> int:
-        self._verify_bound_layout()
-        fd = _open_regular(self._bound.agent_root, entry.disk_relpath)
-        info = os.fstat(fd)
-        if (info.st_dev != entry.device or info.st_ino != entry.inode or info.st_size != entry.size
-                or info.st_mtime_ns != entry.mtime_ns or not stat.S_ISREG(info.st_mode)):
-            os.close(fd)
-            raise ManifestError("sealed replay file changed or was replaced")
-        actual_hash, actual_size = _stream_hash_and_utf8(fd)
-        end_info = os.fstat(fd)
-        if (actual_hash != entry.sha256 or actual_size != entry.size
-                or end_info.st_dev != entry.device or end_info.st_ino != entry.inode
-                or end_info.st_size != entry.size):
-            os.close(fd)
-            raise ManifestError("sealed replay file bytes changed")
-        os.lseek(fd, 0, os.SEEK_SET)
-        return fd
+        state = self._state()
+        return _cursor_encode({"v": 1, "s": state.snapshot_sha256, "o": operation, "a": area,
+                               "q": _sha(query.encode("utf-8")), "p": prefix, "l": limit, "n": n}, state.cursor_key)
 
     def list_files(self, area: object, prefix: object = "", after: object = None, limit: object = 100) -> ReplayEnvelope:
         area = self._area(area)
         prefix = _safe_relative(prefix, "prefix", allow_empty=True)
         limit = _integer(limit, "list limit", _MAX_LIST_LIMIT)
         start = self._cursor("list", area, "", prefix, limit, after)
-        entries = tuple(entry for entry in self._by_area[area] if not prefix or entry.path.startswith(prefix))
-        for entry in entries:
-            fd = self._verify_entry(entry)
-            os.close(fd)
+        state = self._state()
+        entries = tuple(entry for entry in state.by_area[area] if not prefix or entry.path.startswith(prefix))
         if start > len(entries):
             raise ManifestError("invalid replay cursor")
         items: list[dict[str, object]] = []
@@ -694,12 +731,16 @@ class LiteralReplay:
         if type(start_byte) is not int or start_byte < 0:
             raise ManifestError("invalid read start byte")
         max_bytes = _integer(max_bytes, "read byte limit", _MAX_READ_BYTES)
-        entry = next((item for item in self._by_area[area] if item.path == path), None)
+        state = self._state()
+        entry = next((item for item in state.by_area[area] if item.path == path), None)
         if entry is None:
             raise ManifestError("replay file is not allowlisted")
         if start_byte > entry.size:
             raise ManifestError("invalid read start byte")
-        fd = self._verify_entry(entry)
+        handle = state.snapshots.get((area, entry.path))
+        if handle is None:
+            raise ManifestError("missing replay snapshot")
+        fd = handle.fileno()
         try:
             if start_byte == entry.size:
                 return ReplayRead(1, entry.evidence_id, entry.path, "", start_byte, start_byte, True, None)
@@ -707,14 +748,14 @@ class LiteralReplay:
                 raise ManifestError("read start is not a UTF-8 boundary")
             data = os.pread(fd, min(max_bytes + 3, entry.size - start_byte), start_byte)
         finally:
-            os.close(fd)
+            pass
         end = min(len(data), max_bytes)
         while end and _decode_or_none(data[:end]) is None:
             end -= 1
         if end == 0:
             raise ManifestError("read byte limit cannot include one complete UTF-8 code point")
         text = data[:end].decode("utf-8")
-        _public_value(text, bound=self._bound)
+        _public_value(text, bound=state.bound)
         end_byte = start_byte + end
         return ReplayRead(1, entry.evidence_id, entry.path, text, start_byte, end_byte,
                           end_byte == entry.size, None if end_byte == entry.size else end_byte)
@@ -730,16 +771,20 @@ class LiteralReplay:
         items: list[dict[str, object]] = []
         ordinal = 0
         next_ordinal: int | None = None
-        for entry in self._by_area[area]:
+        state = self._state()
+        for entry in state.by_area[area]:
             if prefix and not entry.path.startswith(prefix):
                 continue
-            fd = self._verify_entry(entry)
+            handle = state.snapshots.get((area, entry.path))
+            if handle is None:
+                raise ManifestError("missing replay snapshot")
+            fd = handle.fileno()
             try:
                 position = 0
                 newline_before = 0
                 carry = b""
                 while True:
-                    chunk = os.read(fd, _SCAN_BLOCK)
+                    chunk = os.pread(fd, _SCAN_BLOCK, position)
                     if not chunk:
                         break
                     data = carry + chunk
@@ -764,7 +809,7 @@ class LiteralReplay:
                                 # public artifact map.  Only the preview is newly
                                 # derived from fixture bytes and therefore needs the
                                 # leak screen here.
-                                _public_value(preview, bound=self._bound)
+                                _public_value(preview, bound=state.bound)
                                 items.append(item)
                             ordinal += 1
                         offset = data.find(needle, offset + 1)
@@ -774,7 +819,7 @@ class LiteralReplay:
                     newline_before += chunk.count(b"\n")
                     carry = data[-(len(needle) - 1):] if len(needle) > 1 else b""
             finally:
-                os.close(fd)
+                pass
             if next_ordinal is not None:
                 break
         if start > ordinal and next_ordinal is None:
@@ -784,33 +829,32 @@ class LiteralReplay:
         return ReplayEnvelope(1, tuple(items), truncated, next_value)
 
     def current_time(self) -> ReplayTime:
-        return ReplayTime(1, _stamp(self._bound.t0), int(self._bound.t0.timestamp()))
+        state = self._state()
+        return ReplayTime(1, _stamp(state.bound.t0), int(state.bound.t0.timestamp()))
 
     def invoke(self, tool: object, value: object) -> ReplayInvocation:
         if type(tool) is not str:
             raise ManifestError("unknown replay tool")
-        self._registry._validate_locked()
-        spec = next((item for item in self._registry.specs if item.name == tool), None)
+        state = self._state()
+        spec = state.specs.get(tool)
         if spec is None:
             raise ManifestError("unknown replay tool")
         input_value = _canonical_value(value, "replay input")
         encoded = canonical_json_bytes(input_value)
         if len(encoded) > spec.input_limit:
             raise ManifestError("replay input exceeds byte limit")
-        _validate_json_schema(input_value, spec.input_schema, "replay input")
+        _validate_json_schema(input_value, _thaw_json(spec.input_schema), "replay input")
         output: object | None = None
-        receipt = _SPEC_CAPABILITIES.get(spec.capability)
-        assert receipt is not None
-        for fixture_input, fixture_output in receipt[2]:
+        for fixture_input, fixture_output in spec.pairs:
             if fixture_input == encoded:
-                output = _expand_clock(_thaw_json(fixture_output), _stamp(self._bound.t0))
+                output = _expand_clock(_thaw_json(fixture_output), _stamp(state.bound.t0))
                 break
         if output is None:
             raise ManifestError("replay fixture has no matching input")
-        _validate_json_schema(output, spec.output_schema, "replay output")
+        _validate_json_schema(output, _thaw_json(spec.output_schema), "replay output")
         if len(canonical_json_bytes(output)) > spec.output_limit:
             raise ManifestError("replay output exceeds byte limit")
-        _public_value(output, bound=self._bound, timestamps_must_be_clock=_stamp(self._bound.t0))
+        _public_value(output, bound=state.bound, timestamps_must_be_clock=_stamp(state.bound.t0))
         result = ReplayInvocation(1, tool, output)
         if len(canonical_json_bytes(result.canonical())) > _MAX_OUTPUT_BYTES:
             raise ManifestError("replay invocation envelope exceeds byte limit")
@@ -861,8 +905,12 @@ def _load_entries(bound: _BoundLayout, locked_root: Path) -> tuple[_FileEntry, .
         fd = _open_regular(bound.agent_root, disk_relpath)
         try:
             info = os.fstat(fd)
-            actual_digest, actual_size = _stream_hash_and_utf8(fd)
-            if info.st_size != size or actual_size != size or actual_digest != digest:
+            # The data file is deliberately not read here.  `_snapshot_entries`
+            # streams it once, via the descriptor, while it both validates the
+            # manifest digest and copies the bytes into an anonymous snapshot.
+            # A second validation pass here would reintroduce a TOCTOU window
+            # and violates the one-pass snapshot contract.
+            if info.st_size != size:
                 raise ManifestError("artifact map no longer matches sealed bytes")
         finally:
             os.close(fd)
@@ -930,6 +978,57 @@ def _bound_layout(layout: ConditionLayout) -> _BoundLayout:
                         tuple(sorted(marker for marker in markers if len(marker) >= 3)))
 
 
+def _snapshot_entries(bound: _BoundLayout, entries: tuple[_FileEntry, ...]) -> dict[tuple[str, str], object]:
+    snapshots: dict[tuple[str, str], object] = {}
+    try:
+        for entry in entries:
+            source = _open_regular(bound.agent_root, entry.disk_relpath)
+            handle = tempfile.TemporaryFile(mode="w+b")
+            digest = hashlib.sha256()
+            decoder = codecs.getincrementaldecoder("utf-8")("strict")
+            size = 0
+            try:
+                info = os.fstat(source)
+                if not stat.S_ISREG(info.st_mode) or info.st_size != entry.size:
+                    raise ManifestError("sealed replay source changed before snapshot")
+                try:
+                    while block := os.read(source, _SCAN_BLOCK):
+                        digest.update(block)
+                        decoder.decode(block, final=False)
+                        handle.write(block)
+                        size += len(block)
+                    decoder.decode(b"", final=True)
+                except UnicodeDecodeError as exc:
+                    raise ManifestError("replay file is not strict UTF-8") from exc
+                if digest.hexdigest() != entry.sha256 or size != entry.size:
+                    raise ManifestError("sealed replay source bytes changed before snapshot")
+                handle.flush()
+                handle.seek(0)
+                snapshots[(entry.area, entry.path)] = handle
+            except BaseException:
+                handle.close()
+                raise
+            finally:
+                os.close(source)
+        return snapshots
+    except BaseException:
+        for handle in snapshots.values():
+            handle.close()
+        raise
+
+
+def _runtime_specs(registry: ReplayToolRegistry, t0: datetime) -> dict[str, _RuntimeSpec]:
+    specs: dict[str, _RuntimeSpec] = {}
+    for spec in registry.specs:
+        receipt = _SPEC_CAPABILITIES.get(spec.capability)
+        if receipt is None or receipt[0] is not spec or receipt[3] != t0:
+            raise ManifestError("replay tool receipt clock does not match sealed T0")
+        specs[spec.name] = _RuntimeSpec(spec.name, _freeze_json(spec.input_schema),
+                                        _freeze_json(spec.output_schema), receipt[2],
+                                        spec.input_limit, spec.output_limit)
+    return specs
+
+
 def build_replay_core(layout: ConditionLayout, clock: VirtualClock, registry: ReplayToolRegistry) -> LiteralReplay:
     """Bind a closed file/fixture interface to one externally sealed layout."""
     if type(layout) is not ConditionLayout:
@@ -944,6 +1043,8 @@ def build_replay_core(layout: ConditionLayout, clock: VirtualClock, registry: Re
     registry._validate_locked()
     bound = _bound_layout(layout)
     entries = _load_entries(bound, Path(str(layout.locked_root)))
+    snapshots = _snapshot_entries(bound, entries)
+    specs = _runtime_specs(registry, bound.t0)
     snapshot = _sha(canonical_json_bytes({
         "layout": bound.layout_control_sha256,
         "entries": [{"area": item.area, "evidence_id": item.evidence_id, "path": item.path,
@@ -952,4 +1053,7 @@ def build_replay_core(layout: ConditionLayout, clock: VirtualClock, registry: Re
         "registry": registry.digest.sha256,
         "clock": _stamp(bound.t0),
     }))
-    return LiteralReplay(bound, registry, entries, snapshot)
+    by_area = {area: tuple(entry for entry in entries if entry.area == area) for area in _AREAS}
+    state = _CoreState(bound, entries, by_area, snapshots, specs, registry.digest,
+                       snapshot, secrets.token_bytes(32))
+    return LiteralReplay(state)
