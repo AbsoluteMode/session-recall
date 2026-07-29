@@ -130,7 +130,7 @@ def test_build_rejects_wrong_condition_or_lineage_and_oracle_never_calls_indexer
     manifest, case_root, capture_root = _valid_case(root)
     locked = lock_bundle(case_root, manifest, capture_root, _registry(root), _sandbox(), root / "locked")
     oracle = materialize_condition(locked, "oracle", tmp_path / "oracle-layout")
-    built = build_frozen_profile(oracle, RecallProfileSettings(), None, None, None,
+    built = build_frozen_profile(oracle, RecallProfileSettings(TEST_COMMIT), None, None, None,
                                  indexer=lambda *_: (_ for _ in ()).throw(AssertionError("must not index oracle")))
     assert built.oracle_corpus_sha256 and built.corpus_lineage_sha256 is None and built.vector_dimension is None
 
@@ -154,7 +154,7 @@ def test_external_db_and_forged_profile_settings_cannot_be_verified_or_served(tm
     outside = tmp_path / "outside.db"
     outside.write_bytes(frozen.db_path.read_bytes())
     for forged in (replace(frozen, db_path=outside),
-                   replace(frozen, settings=RecallProfileSettings(query_limit=1))):
+                   replace(frozen, settings=RecallProfileSettings(TEST_COMMIT, query_limit=1))):
         assert not verify_profile_hash(forged)
         with pytest.raises(ManifestError):
             open_query_only_profile(forged, _Embedder())
@@ -199,13 +199,20 @@ def test_embedding_preflight_is_cache_only_and_loopback_pinned(tmp_path):
     marker = tmp_path / "cached-model.bin"
     marker.write_bytes(b"model")
     with pytest.raises(ManifestError, match="preflight"):
-        build_frozen_profile(r2, RecallProfileSettings(), production, _Reranker(), lineage)
+        build_frozen_profile(r2, RecallProfileSettings(TEST_COMMIT), production, _Reranker(), lineage)
     receipt = preflight_embedding_backend(production, marker)
     assert receipt.capability
+    marker.write_bytes(b"mutated")
+    with pytest.raises(ManifestError, match="changed after registration"):
+        build_frozen_profile(r2, RecallProfileSettings(TEST_COMMIT, embedding_preflight=receipt), production, _Reranker(), lineage)
+    marker.write_bytes(b"model")
+    production.base_url = "http://127.0.0.1:9999"
+    with pytest.raises(ManifestError, match="changed after registration"):
+        build_frozen_profile(r2, RecallProfileSettings(TEST_COMMIT, embedding_preflight=receipt), production, _Reranker(), lineage)
     with pytest.raises(ManifestError):
         preflight_embedding_backend(_Embedder(), marker)  # endpoint is read from the object
     with pytest.raises(ManifestError):
-        build_frozen_profile(r2, RecallProfileSettings(embedding_preflight=receipt), _Embedder(), _Reranker(), lineage)
+        build_frozen_profile(r2, RecallProfileSettings(TEST_COMMIT, embedding_preflight=receipt), _Embedder(), _Reranker(), lineage)
 
 
 def test_identical_profiles_have_path_independent_db_hashes(tmp_path):
@@ -225,8 +232,8 @@ def test_identical_oracle_profiles_have_path_independent_hashes(tmp_path):
         manifest, case_root, capture_root = _valid_case(root)
         locked = lock_bundle(case_root, manifest, capture_root, _registry(root), _sandbox(), root / "locked")
         return materialize_condition(locked, "oracle", root / "layout")
-    left = build_frozen_profile(oracle_layout(tmp_path / "left"), RecallProfileSettings(), None, None, None)
-    right = build_frozen_profile(oracle_layout(tmp_path / "right"), RecallProfileSettings(), None, None, None)
+    left = build_frozen_profile(oracle_layout(tmp_path / "left"), RecallProfileSettings(TEST_COMMIT), None, None, None)
+    right = build_frozen_profile(oracle_layout(tmp_path / "right"), RecallProfileSettings(TEST_COMMIT), None, None, None)
     assert left.oracle_corpus_sha256 == right.oracle_corpus_sha256
     assert left.index_sha256 == right.index_sha256
 
@@ -241,7 +248,14 @@ def test_malformed_nested_profile_and_query_backend_fail_closed(tmp_path):
         open_query_only_profile(frozen, "not-an-embedder")
 
 
-@pytest.mark.parametrize("mutation", ["membership", "auxiliary", "database", "corpus", "mode"])
+@pytest.mark.parametrize("value", [object(), "bad", 1])
+def test_build_normalizes_malformed_r2_inputs_to_manifest_error(tmp_path, value):
+    r2, lineage = _r2(tmp_path)
+    with pytest.raises(ManifestError):
+        build_frozen_profile(r2, RecallProfileSettings(TEST_COMMIT), value, value, lineage)
+
+
+@pytest.mark.parametrize("mutation", ["membership", "auxiliary", "database", "corpus", "mode", "vec_orphan", "fts_orphan"])
 def test_seal_rejects_every_profile_member_mutation(tmp_path, mutation):
     r2, lineage = _r2(tmp_path)
     embedder = _Embedder()
@@ -257,8 +271,21 @@ def test_seal_rejects_every_profile_member_mutation(tmp_path, mutation):
     elif mutation == "corpus":
         path = next(built.service_root.glob("corpus/codex-sessions/*/session.jsonl"))
         path.write_bytes(path.read_bytes() + b"\n")
-    else:
+    elif mutation == "mode":
         (built.service_root / "MEMBERSHIP.json").chmod(0o600)
+    else:
+        from session_recall.store import sqlite3
+        import sqlite_vec
+        db = sqlite3.connect(str(built.db_path))
+        try:
+            db.enable_load_extension(True)
+            sqlite_vec.load(db)
+            db.enable_load_extension(False)
+            table = "vec_chunks" if mutation == "vec_orphan" else "fts_chunks"
+            db.execute(f"DELETE FROM {table}")
+            db.commit()
+        finally:
+            db.close()
     with pytest.raises((ManifestError, OSError, ValueError)):
         seal_profile(built)
 
@@ -268,3 +295,5 @@ def test_rejects_unsafe_public_fingerprint_and_commit_fields():
         EmbeddingFingerprint("/private/backend", _sha(b"m"), 2, _sha(b"d"), _sha(b"q"), "v1")
     with pytest.raises(ManifestError):
         RecallProfileSettings(git_commit="not-a-git-sha")
+    with pytest.raises(ManifestError):
+        RecallProfileSettings(git_commit="0" * 40)

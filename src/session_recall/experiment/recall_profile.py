@@ -44,7 +44,7 @@ _AUXILIARY_SUFFIXES = ("-wal", "-shm", "-journal")
 _BUILD_CAPABILITIES: dict[str, tuple[object, ...]] = {}
 _BUILD_CONTEXTS: dict[str, tuple[str, CorpusLineageProof | None, dict[str, dict[str, str]]]] = {}
 _PROFILE_SEALS: dict[str, tuple[object, ...]] = {}
-_PREFLIGHT_CAPABILITIES: dict[str, tuple[int, str, str | None, str | None]] = {}
+_PREFLIGHT_CAPABILITIES: dict[str, tuple[object, str, str | None, str | None, Path | None]] = {}
 _PATH_TYPE = type(Path())
 
 
@@ -190,16 +190,17 @@ Indexer = Callable[["ExperimentBuildStore", EmbeddingBackend, CorpusRoots], int]
 
 @dataclass(frozen=True)
 class RecallProfileSettings:
+    git_commit: str
     query_limit: int = 20
     service_delay_ms: int = 0
-    git_commit: str = "0000000000000000000000000000000000000000"
     embedding_preflight: "EmbeddingPreflight | None" = None
 
     def __post_init__(self) -> None:
         _integer(self.query_limit, "query limit")
         if isinstance(self.service_delay_ms, bool) or not isinstance(self.service_delay_ms, int) or self.service_delay_ms < 0:
             raise ManifestError("invalid service delay")
-        if not isinstance(self.git_commit, str) or not _GIT_COMMIT.fullmatch(self.git_commit):
+        if (not isinstance(self.git_commit, str) or not _GIT_COMMIT.fullmatch(self.git_commit)
+                or self.git_commit == "0" * 40):
             raise ManifestError("invalid git commit")
         if self.embedding_preflight is not None and type(self.embedding_preflight) is not EmbeddingPreflight:
             raise ManifestError("invalid embedding preflight")
@@ -247,7 +248,7 @@ def register_in_process_embedding_backend(embedder: EmbeddingBackend) -> Embeddi
         raise ManifestError("in-process backend must not report an endpoint")
     capability = secrets.token_urlsafe(32)
     fingerprint = embedder.fingerprint
-    _PREFLIGHT_CAPABILITIES[capability] = (id(embedder), fingerprint.digest, None, None)
+    _PREFLIGHT_CAPABILITIES[capability] = (embedder, fingerprint.digest, None, None, None)
     return EmbeddingPreflight(fingerprint.digest, id(embedder), None, None, capability)
 
 
@@ -272,7 +273,7 @@ def preflight_embedding_backend(embedder: EmbeddingBackend, cache_artifact: Path
     if cache_digest != embedder.fingerprint.model_digest:
         raise ManifestError("cached model bytes do not match embedding model digest")
     capability = secrets.token_urlsafe(32)
-    _PREFLIGHT_CAPABILITIES[capability] = (id(embedder), embedder.fingerprint.digest, endpoint, cache_digest)
+    _PREFLIGHT_CAPABILITIES[capability] = (embedder, embedder.fingerprint.digest, endpoint, cache_digest, marker)
     return EmbeddingPreflight(embedder.fingerprint.digest, id(embedder), endpoint, cache_digest, capability)
 
 
@@ -280,9 +281,16 @@ def _require_preflight(embedder: EmbeddingBackend, settings: RecallProfileSettin
     receipt = settings.embedding_preflight
     if type(receipt) is not EmbeddingPreflight:
         raise ManifestError("embedding backend lacks evaluator-issued preflight")
-    expected = (id(embedder), embedder.fingerprint.digest, receipt.endpoint, receipt.cache_sha256)
-    if _PREFLIGHT_CAPABILITIES.get(receipt.capability) != expected:
+    registered = _PREFLIGHT_CAPABILITIES.get(receipt.capability)
+    expected = (embedder, embedder.fingerprint.digest, receipt.endpoint, receipt.cache_sha256)
+    if registered is None or registered[:4] != expected:
         raise ManifestError("embedding preflight capability is not evaluator-issued")
+    cache_path = registered[4]
+    if cache_path is not None:
+        if (_backend_endpoint(embedder) != receipt.endpoint or not cache_path.is_file()
+                or cache_path.is_symlink() or sha256_path(cache_path) != receipt.cache_sha256
+                or receipt.cache_sha256 != embedder.fingerprint.model_digest):
+            raise ManifestError("embedding preflight receipt changed after registration")
 
 
 class ExperimentBuildStore(Store):
@@ -792,14 +800,14 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
         proof = None
         records = None
     else:
-        if embedder_or_none is None or reranker_or_none is None or verified_lineage_or_none is None:
+        if (embedder_or_none is None or reranker_or_none is None or type(verified_lineage_or_none) is not VerifiedCorpusLineage):
             raise ManifestError("R2 requires lineage, embedding, and reranker backends")
-        fingerprint = embedder_or_none.fingerprint
-        if not isinstance(fingerprint, EmbeddingFingerprint):
+        fingerprint = getattr(embedder_or_none, "fingerprint", None)
+        if type(fingerprint) is not EmbeddingFingerprint:
             raise ManifestError("R2 embedder lacks a typed fingerprint")
         _require_preflight(embedder_or_none, settings)
-        reranker = reranker_or_none.fingerprint
-        if not isinstance(reranker, RerankerFingerprint):
+        reranker = getattr(reranker_or_none, "fingerprint", None)
+        if type(reranker) is not RerankerFingerprint:
             raise ManifestError("R2 reranker lacks a typed fingerprint")
         proof, records = _lineage_records(verified_lineage_or_none)
         if (proof.case_id != layout.case_id or proof.t0 != layout.t0 or
