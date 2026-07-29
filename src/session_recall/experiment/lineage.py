@@ -267,27 +267,36 @@ def _audit_history_tree(layout: ConditionLayout, sources: tuple[MaterializedHist
 
 
 def _regular_tree_paths(root: Path, relpath: str) -> set[str]:
-    start = root / relpath
+    components = _relative(relpath, "history root").split("/")
     try:
-        info = start.lstat()
+        current = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
         raise ManifestError("history tree is missing") from exc
-    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-        raise ManifestError("history tree is unsafe")
     found: set[str] = set()
-    def visit(path: Path) -> None:
-        with os.scandir(path) as entries:
-            for entry in entries:
-                item = Path(entry.path)
-                mode = item.lstat().st_mode
+    try:
+        for component in components:
+            next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+            os.close(current)
+            current = next_fd
+        def visit(fd: int, prefix: str) -> None:
+            for name in os.listdir(fd):
+                mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
                 if stat.S_ISLNK(mode) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                     raise ManifestError("history tree has unsafe node")
                 if stat.S_ISDIR(mode):
-                    visit(item)
+                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        visit(child, f"{prefix}/{name}")
+                    finally:
+                        os.close(child)
                 else:
-                    found.add(item.relative_to(root).as_posix())
-    visit(start)
-    return found
+                    found.add(f"{prefix}/{name}")
+        visit(current, relpath)
+        return found
+    except OSError as exc:
+        raise ManifestError("history tree changed during audit") from exc
+    finally:
+        os.close(current)
 
 
 def _jsonl_records(data: bytes, adapter: str) -> tuple[tuple[int, bytes, dict[str, Any]], ...]:
@@ -323,13 +332,20 @@ def _validate_record(adapter: str, record: dict[str, Any], t0: datetime) -> None
             raise ManifestError("unknown Codex event payload variant")
         if envelope == "response_item" and kind not in {"message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "web_search_call", "tool_search_call", "tool_search_output"}:
             raise ManifestError("unknown Codex response payload variant")
+        if envelope == "event_msg" and kind in {"user_message", "agent_message", "error"} and not isinstance(payload.get("message"), str):
+            raise ManifestError("invalid Codex event message")
+        if envelope == "event_msg" and kind == "agent_reasoning" and not isinstance(payload.get("text", payload.get("message")), str):
+            raise ManifestError("invalid Codex reasoning event")
+        if envelope == "event_msg" and kind == "task_started" and not isinstance(payload.get("turn_id"), str):
+            raise ManifestError("invalid Codex task-start event")
+        if envelope == "response_item" and kind == "message" and (payload.get("role") not in {"user", "assistant"} or not isinstance(payload.get("content"), list)):
+            raise ManifestError("invalid Codex response message")
     elif adapter == "claude-jsonl-v1":
-        if record.get("type") not in {"user", "assistant", "system", "summary", "file-history-snapshot"}:
+        if record.get("type") not in {"user", "assistant"}:
             raise ManifestError("unknown Claude history record variant")
-        if record["type"] in {"user", "assistant"}:
-            message = record.get("message")
-            if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
-                raise ManifestError("unknown Claude message variant")
+        message = record.get("message")
+        if not isinstance(message, dict) or message.get("role") != record["type"] or not isinstance(message.get("content"), (str, list)):
+            raise ManifestError("unknown Claude message variant")
     else:
         raise ManifestError("unknown history source adapter")
 
@@ -342,22 +358,27 @@ def _validate_proof(proof: CorpusLineageProof) -> None:
         raise ManifestError("invalid corpus lineage proof contents")
     if not all(isinstance(source, LineageSource) for source in proof.sources):
         raise ManifestError("invalid proof source")
+    seen_source_hashes: set[str] = set()
+    for source in proof.sources:
+        artifact_id = _identifier(source.artifact_id, "proof artifact id")
+        if (not isinstance(source.evidence_id, str) or source.evidence_id != artifact_id
+                or not isinstance(source.source_adapter, str) or source.source_adapter not in _ADAPTERS or not _is_hash(source.artifact_sha256)
+                or not isinstance(source.byte_size, int) or isinstance(source.byte_size, bool) or source.byte_size <= 0
+                or not isinstance(source.record_count, int) or isinstance(source.record_count, bool) or source.record_count <= 0
+                or source.artifact_sha256 in seen_source_hashes):
+            raise ManifestError("invalid proof source")
+        seen_source_hashes.add(source.artifact_sha256)
     if tuple(source.artifact_id for source in proof.sources) != tuple(sorted(source.artifact_id for source in proof.sources)):
         raise ManifestError("proof sources are not sorted")
     if len({source.artifact_id for source in proof.sources}) != len(proof.sources):
         raise ManifestError("duplicate proof source")
-    for source in proof.sources:
-        if (_identifier(source.artifact_id, "proof artifact id") != source.evidence_id
-                or source.source_adapter not in _ADAPTERS
-                or not _is_hash(source.artifact_sha256)
-                or "uuid" in source.artifact_id.casefold()):
-            raise ManifestError("invalid proof source")
     source_by_id = {source.artifact_id: source for source in proof.sources}
     source_order = {source.artifact_id: index for index, source in enumerate(proof.sources)}
     offsets = {source.artifact_id: 0 for source in proof.sources}
     counts = {source.artifact_id: 0 for source in proof.sources}
     seen_cursors: set[str] = set()
     seen_locations: set[tuple[str, int]] = set()
+    seen_record_hashes: set[str] = set()
     previous_group = 0
     for expected, record in enumerate(proof.records, start=1):
         if (not isinstance(record, SourceRecord) or expected > 999999
@@ -374,9 +395,11 @@ def _validate_proof(proof: CorpusLineageProof) -> None:
                 or not isinstance(record.byte_length, int) or isinstance(record.byte_length, bool)
                 or record.byte_offset != offsets[record.artifact_id] or record.byte_length <= 0
                 or record.byte_offset + record.byte_length > source.byte_size
-                or (record.artifact_id, record.byte_offset) in seen_locations or not _is_hash(record.record_sha256)):
+                or (record.artifact_id, record.byte_offset) in seen_locations
+                or not _is_hash(record.record_sha256) or record.record_sha256 in seen_record_hashes):
             raise ManifestError("invalid proof record metadata")
         seen_locations.add((record.artifact_id, record.byte_offset))
+        seen_record_hashes.add(record.record_sha256)
         offsets[record.artifact_id] += record.byte_length
         counts[record.artifact_id] += 1
     if any(offsets[key] != source_by_id[key].byte_size or counts[key] != source_by_id[key].record_count for key in source_by_id):

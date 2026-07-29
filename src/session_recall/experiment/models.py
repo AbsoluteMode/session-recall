@@ -18,7 +18,7 @@ _VERIFIERS = frozenset({"jsonl_prefix", "git_object", "signed_export"})
 _SEVERITIES = frozenset({"critical", "high", "medium", "low"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_UUID_RE = re.compile(r"(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
+_UUID_RE = re.compile(r"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _PROMPT_CONDITIONS = frozenset({"R0", "R1", "R2", "oracle"})
 _PLACEMENTS = frozenset({"task", "history", "oracle_history", "evaluator"})
 _SOURCE_ADAPTERS = frozenset({
@@ -362,7 +362,7 @@ def _string(value: Any, name: str) -> str:
 
 def _identifier(value: Any, name: str) -> str:
     value = _string(value, name)
-    if not _IDENTIFIER_RE.fullmatch(value) or _UUID_RE.fullmatch(value):
+    if not _IDENTIFIER_RE.fullmatch(value) or _UUID_RE.search(value):
         raise ManifestError(f"{name} must be a path-safe identifier")
     return value
 

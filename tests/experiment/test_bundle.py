@@ -333,7 +333,7 @@ def test_materialize_rejects_direct_locked_bundle_path_escape_before_writing(tmp
     escaped = replace(locked.artifacts[0], relpath="../../../escaped")
     unsafe = replace(locked, artifacts=(escaped, *locked.artifacts[1:]))
 
-    with pytest.raises(ManifestError, match="locked artifact invariant"):
+    with pytest.raises(ManifestError, match="provenance-issued capability|locked artifact invariant"):
         materialize_condition(unsafe, "R0", tmp_path / "layout")
     assert not (tmp_path / "escaped").exists()
 
@@ -346,3 +346,12 @@ def test_seal_rejects_direct_layout_with_a_builder_outside_the_layout_root(tmp_p
 
     with pytest.raises(ManifestError, match="layout roots"):
         seal_layout(unsafe, "a" * 64)
+
+
+def test_materialization_rejects_a_reconstructed_or_forged_locked_bundle(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    reconstructed = replace(locked, lock_capability="forged-capability")
+
+    with pytest.raises(ManifestError, match="provenance-issued capability"):
+        materialize_condition(reconstructed, "R1", tmp_path / "layout")

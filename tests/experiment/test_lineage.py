@@ -12,6 +12,7 @@ from session_recall.experiment.lineage import (
     build_corpus_lineage,
     verify_corpus_lineage,
 )
+from session_recall.experiment.lineage import LineageSource
 from session_recall.experiment.models import ManifestError, canonical_json_bytes
 from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
 
@@ -138,3 +139,29 @@ def test_lineage_rejects_an_overflow_cursor_even_with_an_external_digest(tmp_pat
     overflow = replace(proof, records=(replace(proof.records[0], cursor="C01-R1000000"),))
     with pytest.raises(ManifestError, match="cursor"):
         verify_corpus_lineage(overflow, digest)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda proof: replace(proof, sources=(replace(proof.sources[0], byte_size=True),)),
+        lambda proof: replace(proof, sources=(replace(proof.sources[0], record_count=1.5),)),
+        lambda proof: replace(proof, sources=(replace(proof.sources[0], artifact_id=[]),)),
+        lambda proof: replace(proof, sources=(proof.sources[0], LineageSource("C01-H02", "C01-H02", proof.sources[0].source_adapter, proof.sources[0].artifact_sha256, 1, 1))),
+    ],
+)
+def test_proof_validation_never_raises_type_error_for_malformed_source_shapes(tmp_path, mutate):
+    _, r1, r2 = _layouts(tmp_path)
+    proof, digest = build_corpus_lineage(r1, r2)
+    with pytest.raises(ManifestError):
+        verify_corpus_lineage(mutate(proof), digest)
+
+
+def test_lineage_rejects_a_nonnumeric_codex_message(tmp_path):
+    bad = canonical_json_bytes({
+        "timestamp": "2026-07-21T13:27:29Z", "recorded_at": "2026-07-21T13:27:29Z",
+        "type": "event_msg", "payload": {"type": "user_message", "message": 7},
+    }) + b"\n"
+    _, r1, r2 = _layouts(tmp_path, r1_bytes=bad, r2_bytes=bad)
+    with pytest.raises(ManifestError, match="event message"):
+        build_corpus_lineage(r1, r2)

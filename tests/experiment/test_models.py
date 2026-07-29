@@ -122,6 +122,12 @@ def test_manifest_rejects_uuid_identifier_and_duplicate_json_keys(tmp_path):
     with pytest.raises(ManifestError, match="identifier"):
         load_case_manifest(path)
 
+    payload = _minimal_manifest()
+    payload["artifacts"][0]["artifact_id"] = "C01-550e8400-e29b-41d4-a716-446655440000-P01"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ManifestError, match="identifier"):
+        load_case_manifest(path)
+
     path.write_bytes(b'{"schema_version":1,"schema_version":1}')
     with pytest.raises(ManifestError, match="duplicate object key"):
         load_case_manifest(path)

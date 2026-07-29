@@ -22,7 +22,9 @@ from .provenance import validate_artifact_times
 
 _CONDITIONS = frozenset({"R0", "R1", "R2", "oracle"})
 _UUID_RE = re.compile(r"(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
-_MATERIALIZATION_CAPABILITIES: dict[str, tuple[object, ...]] = {}
+_UUID_ANY_RE = re.compile(r"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+_LOCK_CAPABILITIES: dict[str, tuple[object, ...]] = {}
+_MATERIALIZATION_CAPABILITIES: dict[str, set[tuple[object, ...]]] = {}
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,7 @@ class LockedBundle:
     t0: datetime
     prompt_sha256: str
     prompt_source_record_sha256: tuple[str, ...]
+    lock_capability: str
     artifacts: tuple[ArtifactSpec, ...]
     traces: tuple[VerificationTrace, ...]
 
@@ -166,7 +169,9 @@ def lock_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registry
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)
         raise
-    return LockedBundle(target, sha256_path(lock_path), manifest_sha256, manifest.case_id, manifest.t0, prompt.sha256, prompt_source_hashes, manifest.artifacts, report.traces)
+    locked = LockedBundle(target, sha256_path(lock_path), manifest_sha256, manifest.case_id, manifest.t0, prompt.sha256, prompt_source_hashes, secrets.token_urlsafe(32), manifest.artifacts, report.traces)
+    _LOCK_CAPABILITIES[locked.lock_capability] = _locked_capability_snapshot(locked)
+    return locked
 
 
 def materialize_condition(locked: LockedBundle, condition: str, layout_root: Path) -> ConditionLayout:
@@ -247,9 +252,9 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
         expected_inputs.append(("agent/artifact-map.json", sha256_path(agent / "artifact-map.json"), "generated-artifact-map", "generated"))
         expected_inputs.append(("builder/source-map.json", sha256_path(builder / "source-map.json"), "generated-source-map", "generated"))
         _make_readonly(agent)
-        capability = secrets.token_urlsafe(32)
+        capability = locked.lock_capability
         layout = ConditionLayout(layout_root, condition, agent, builder, layout_root / "service", locked.lock_sha256, locked.manifest_sha256, locked.case_id, locked.t0, locked.prompt_sha256, locked.prompt_source_record_sha256, locked.root, capability, False, expected_inputs=tuple(expected_inputs))
-        _MATERIALIZATION_CAPABILITIES[capability] = _layout_capability_snapshot(layout)
+        _MATERIALIZATION_CAPABILITIES.setdefault(capability, set()).add(_layout_capability_snapshot(layout))
         if condition in {"R0", "R1"}:
             return seal_layout(layout)
         return layout
@@ -441,6 +446,8 @@ def _open_regular(root: Path, relpath: str) -> int:
 
 
 def _verify_locked_bundle(locked: LockedBundle) -> None:
+    if _LOCK_CAPABILITIES.get(locked.lock_capability) != _locked_capability_snapshot(locked):
+        raise ManifestError("locked bundle lacks a provenance-issued capability")
     if not _safe_identifier(locked.case_id):
         raise ManifestError("invalid locked bundle identifier")
     if not locked.root.is_dir() or locked.root.is_symlink():
@@ -470,7 +477,8 @@ def _verify_locked_bundle(locked: LockedBundle) -> None:
 
 
 def _verify_layout_lock_binding(layout: ConditionLayout) -> None:
-    if _MATERIALIZATION_CAPABILITIES.get(layout.materialization_capability) != _layout_capability_snapshot(layout):
+    if (_LOCK_CAPABILITIES.get(layout.materialization_capability) is None
+            or _layout_capability_snapshot(layout) not in _MATERIALIZATION_CAPABILITIES.get(layout.materialization_capability, set())):
         raise ManifestError("layout lacks a materialization capability")
     if not layout.locked_root.is_dir() or layout.locked_root.is_symlink():
         raise ManifestError("layout has no genuine locked bundle")
@@ -607,13 +615,13 @@ def _make_writable(root: Path) -> None:
     root.chmod(0o755)
 
 
-def _is_hash(value: str) -> bool:
-    return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
+def _is_hash(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(character in "0123456789abcdef" for character in value)
 
 
 def _safe_identifier(value: str) -> bool:
     return (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value) is not None
-            and _UUID_RE.fullmatch(value) is None)
+            and _UUID_ANY_RE.search(value) is None)
 
 
 def _safe_relative_path(value: str) -> bool:
@@ -663,6 +671,13 @@ def _layout_capability_snapshot(layout: ConditionLayout) -> tuple[object, ...]:
         layout.prompt_source_record_sha256, layout.locked_root,
         layout.expected_inputs,
     )
+
+
+def _locked_capability_snapshot(locked: LockedBundle) -> tuple[object, ...]:
+    return (locked.root, locked.lock_sha256, locked.manifest_sha256, locked.case_id,
+            locked.t0, locked.prompt_sha256, locked.prompt_source_record_sha256,
+            tuple(_lock_artifact(item) for item in locked.artifacts),
+            tuple(trace.canonical() for trace in locked.traces))
 
 
 def sha256_bytes(data: bytes) -> str:
