@@ -422,7 +422,7 @@ class NormalizedRecallTools:
     def search(self, query: object, limit: object = 10) -> list[dict[str, object]]:
         query = _safe_text(query, "search query")
         limit = _exact_int(limit, "search limit", minimum=1, maximum=_MAX_LIMIT)
-        hits = self._recall.recall_search(query, k=limit, candidates=max(limit, 100), end_ts=int(self.clock.now.timestamp()) + 1)
+        hits = self._recall.recall_search(query, k=limit, candidates=max(limit, 100), end_ts=int(self.clock.now.timestamp()))
         if self._embedder.failed or (self._reranker is not None and self._reranker.failed) or getattr(hits, "degraded", None) is not None:
             raise ManifestError("R2 backend degraded during query")
         result = [self._item(item) for item in hits]
@@ -449,13 +449,13 @@ class NormalizedRecallTools:
     def grep(self, query: object, limit: object = 10) -> list[dict[str, object]]:
         query = _safe_text(query, "grep query")
         limit = _exact_int(limit, "grep limit", minimum=1, maximum=_MAX_LIMIT)
-        result = [self._item(item) for item in self._recall.grep(query, limit=limit, end_ts=int(self.clock.now.timestamp()) + 1)]
+        result = [self._item(item) for item in self._recall.grep(query, limit=limit, end_ts=int(self.clock.now.timestamp()))]
         _validate_public(result)
         return result
 
     def recent_sessions(self, limit: object = 10) -> list[dict[str, object]]:
         limit = _exact_int(limit, "recent-session limit", minimum=1, maximum=_MAX_LIMIT)
-        raw = self._recall.recent_sessions(limit=limit, now=int(self.clock.now.timestamp()), end_ts=int(self.clock.now.timestamp()) + 1)
+        raw = self._recall.recent_sessions(limit=limit, now=int(self.clock.now.timestamp()), end_ts=int(self.clock.now.timestamp()))
         result: list[dict[str, object]] = []
         for item in raw:
             if type(item) is not dict or item.get("source") not in {"claude", "codex"} or type(item.get("session_id")) is not str:
