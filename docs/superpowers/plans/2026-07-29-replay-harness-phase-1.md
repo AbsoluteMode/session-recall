@@ -612,18 +612,22 @@ under `agent_root/history`. For R2, the identical history bytes live under
 places its exact, pre-T0 evidence corpus in `builder_root/oracle-history`.
 `agent_root` contains only repository/task fixtures.
 
-Routing is driven only by the manifest's validated closed `placement` field.
-The free-form descriptive `kind` field never decides exposure. Unknown or
-incompatible placement is rejected by manifest loading and rechecked
-fail-closed before materialization; evaluator placement is never copied into
-any condition.
+Condition exposure is driven only by the manifest's validated closed
+`placement` field. The descriptive `kind` field never decides condition
+exposure. For an already admitted non-prompt task artifact, materialization
+seals its public literal-tool area as `repository` only when
+`kind == "repository"` and otherwise as `task`; history is sealed as
+`history`. Unknown or incompatible placement is rejected by manifest loading
+and rechecked fail-closed before materialization; evaluator placement is never
+copied into any condition.
 
 Store a condition-neutral `artifact-map.json` in `agent_root` for repository
-and raw-history artifacts, with opaque IDs and hashes but no gold labels or
-semantic answer. Store the native-session-to-opaque mapping separately in
-`builder_root`; it is consumed by the service wrapper and is never readable by
-the agent. Apply read-only modes to `agent_root` immediately. Do not make
-`builder_root` or `service_root` immutable until Task 4A has finished indexing.
+and raw-history artifacts, with the sealed public `area`, opaque IDs, and
+hashes but no gold labels or semantic answer. Store the
+native-session-to-opaque mapping separately in `builder_root`; it is consumed
+by the service wrapper and is never readable by the agent. Apply read-only
+modes to `agent_root` immediately. Do not make `builder_root` or `service_root`
+immutable until Task 4A has finished indexing.
 
 `materialize_condition` immediately seals R0/R1 because they need no profile:
 it removes write bits from the complete condition layout and writes canonical
@@ -753,10 +757,11 @@ private canonical `source-map.json` below every `builder_root` with only:
 }
 ```
 
-The R1 agent-facing artifact map may expose the evidence ID, relative path,
-size, and hash, but never native references. R2 keeps the equivalent source
-map private in its builder root. No counter derived from whichever artifacts
-happen to be visible in one condition may choose the evidence ID.
+The R1 agent-facing artifact map may expose the sealed public area, evidence
+ID, relative path, size, and hash, but never native references. R2 keeps the
+equivalent source map private in its builder root. No counter derived from
+whichever artifacts happen to be visible in one condition may choose the
+evidence ID.
 
 Propagate `case_id`, `t0`, and `prompt_sha256` through the locked and
 materialized dataclasses and seals. `VirtualClock` remains an input value, but
@@ -1039,7 +1044,9 @@ file.
 ### Task 4B: `literal-raw-v1`, virtual clock, and record/replay core
 
 **Files:**
+- Modify: `src/session_recall/experiment/bundle.py`
 - Create: `src/session_recall/experiment/replay_core.py`
+- Modify: `tests/experiment/test_bundle.py`
 - Create: `tests/experiment/test_replay_core.py`
 
 **Interfaces:**
@@ -1050,7 +1057,7 @@ file.
   and condition-neutral result envelopes for `list_files`, `read_file`,
   `search_text`, `current_time`, and pure record/replay calls.
 
-- [ ] **Step 1: Write failing `literal-raw-v1` file API tests**
+- [x] **Step 1: Write failing `literal-raw-v1` file API tests**
 
 All conditions receive no-shell repository/task file tools. Only R1 may select
 the `history` area:
@@ -1066,6 +1073,15 @@ also exposes `history`. Inputs are NFC POSIX relative paths. Reject absolute
 paths, empty/dot/dot-dot components, backslashes, NULs, symlinks, nonregular
 files, invalid limits, and any resolved path outside the selected allowlisted
 root.
+
+Core construction verifies the genuine process-local materialization
+capability and external canonical `LAYOUT.json`, then anchors the exact
+model-visible file/hash/ancestor-directory set to the capability-bound
+`expected_inputs`. It copies each visible file exactly once through
+descriptor-relative `O_NOFOLLOW|O_NONBLOCK` into an evaluator-private
+anonymous snapshot while hashing and strict-UTF-8 validating. Literal
+operations use only those snapshots; they never reread builder, service,
+locked, or mutable layout files.
 
 `list_files` sorts by relative path and returns evidence ID, relative path,
 exact size, and SHA-256. `read_file` returns strict UTF-8 text plus exact
@@ -1084,14 +1100,14 @@ that the implementation never invokes `rg`, `jq`, or a shell. The v1
 treatment is documented as list/read/literal-search; no unspecified `jq`
 semantics are claimed.
 
-- [ ] **Step 2: Run replay-core tests and verify RED**
+- [x] **Step 2: Run replay-core tests and verify RED**
 
 Run:
 `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_replay_core.py -q`
 
 Expected: import fails because `replay_core.py` does not exist.
 
-- [ ] **Step 3: Implement the exact file contract**
+- [x] **Step 3: Implement the exact file contract**
 
 Implement the closed areas, descriptor-relative no-follow reads, strict UTF-8
 byte paging, literal search, deterministic ordering, pagination, and total
@@ -1099,7 +1115,7 @@ input/output limits specified in Step 1. The core returns typed canonical
 result objects; it does not import FastMCP, bind a port, construct Recall, or
 write evaluator traces.
 
-- [ ] **Step 4: Write failing virtual-clock/record-replay registry tests**
+- [x] **Step 4: Write failing virtual-clock/record-replay registry tests**
 
 `build_replay_core` rejects a `VirtualClock` not exactly equal to the sealed
 layout `T0`. `current_time` returns that `T0` in canonical UTC. Every
@@ -1119,7 +1135,7 @@ strict schema and size enforcement, no mutation of fixtures, virtual-clock
 timestamps, and no leakage of absolute paths, secrets, condition labels, case
 labels, or native session references.
 
-- [ ] **Step 5: Run registry/clock tests and verify RED**
+- [x] **Step 5: Run registry/clock tests and verify RED**
 
 Run:
 `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_replay_core.py -q`
@@ -1127,13 +1143,13 @@ Run:
 Expected: literal file tests pass while the unimplemented clock/registry tests
 fail for the intended reason.
 
-- [ ] **Step 6: Implement virtual-clock and record/replay registry core**
+- [x] **Step 6: Implement virtual-clock and record/replay registry core**
 
 Implement exact `T0` validation, canonical `current_time`, pure handler
 execution, schema/fixture/byte enforcement, and deterministic registry digest
 specified in Step 4.
 
-- [ ] **Step 7: Run Task 4B tests**
+- [x] **Step 7: Run Task 4B tests**
 
 Run:
 
@@ -1146,11 +1162,13 @@ PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest \
 
 Expected: all selected tests pass.
 
-- [ ] **Step 8: Commit Task 4B**
+- [x] **Step 8: Commit Task 4B**
 
 ```bash
 git add src/session_recall/experiment/replay_core.py \
-  tests/experiment/test_replay_core.py
+  src/session_recall/experiment/bundle.py \
+  tests/experiment/test_replay_core.py \
+  tests/experiment/test_bundle.py
 git commit -m "feat(experiment): add deterministic replay core"
 ```
 
