@@ -1,4 +1,5 @@
 import sys
+import hashlib
 from pathlib import Path
 from collections.abc import Iterable
 from . import config
@@ -15,12 +16,16 @@ def _embed_fp() -> str:
     return f"{config.EMBED_PROVIDER}/{config.EMBED_MODEL}/{config.EMBED_DIM}"
 
 def _file_sig(path: Path, source: str = "claude", *,
-              embed_fingerprint: str | None = None) -> str:
+              embed_fingerprint: str | None = None,
+              deterministic: bool = False) -> str:
     st = path.stat()
     # Extractor version and embed fingerprint are part of the signature: bumping
     # either invalidates every file, so a changed extractor OR embedding model
     # triggers a clean re-extract/re-embed on the next run.
     prefix = f"{extractor_tag(source)}:{embed_fingerprint or _embed_fp()}"
+    if deterministic:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return f"{prefix}:sha256:{digest}"
     if source == "codex":
         # Codex rollouts can move into the archive or be replaced. inode makes
         # same-size/same-second replacements visible; path moves still reuse
@@ -140,7 +145,8 @@ def index_corpus(store: Store, embedder: Embedder, projects_dir: Path | None,
                     _forget_file(store, str(jsonl))
                     continue
                 project = project_label(meta.cwd) or "codex"
-            sig = _file_sig(jsonl, source, embed_fingerprint=fingerprint)
+            sig = _file_sig(jsonl, source, embed_fingerprint=fingerprint,
+                            deterministic=strict)
             admitted_paths.add(str(jsonl))
             if store.is_indexed(str(jsonl), sig):
                 continue

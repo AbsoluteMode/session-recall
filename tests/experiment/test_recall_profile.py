@@ -21,6 +21,7 @@ from session_recall.experiment.recall_profile import (
     seal_profile,
     verify_profile_hash,
 )
+from session_recall.retrieve import Recall
 from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
 
 
@@ -128,3 +129,43 @@ def test_profile_and_layout_external_seals_detect_bytes_and_modes(tmp_path):
     membership.write_bytes(membership.read_bytes() + b" ")
     assert not verify_profile_hash(frozen)
     assert not verify_layout_hash(layout)
+
+
+def test_external_db_and_forged_profile_settings_cannot_be_verified_or_served(tmp_path):
+    r2, lineage = _r2(tmp_path)
+    frozen, _ = seal_profile(build_frozen_profile(
+        r2, RecallProfileSettings(), _Embedder(), _Reranker(), lineage))
+    outside = tmp_path / "outside.db"
+    outside.write_bytes(frozen.db_path.read_bytes())
+    for forged in (replace(frozen, db_path=outside),
+                   replace(frozen, settings=RecallProfileSettings(query_limit=1))):
+        assert not verify_profile_hash(forged)
+        with pytest.raises(ManifestError):
+            open_query_only_profile(forged, _Embedder())
+
+
+def test_frozen_query_store_runs_real_recall_after_builder_retirement(tmp_path):
+    r2, lineage = _r2(tmp_path)
+    frozen, _ = seal_profile(build_frozen_profile(
+        r2, RecallProfileSettings(), _Embedder(), _Reranker(), lineage))
+    os.chmod(r2.root, 0o755)
+    r2.builder_root.rename(r2.builder_root.with_name("retired-builder"))
+    store = open_query_only_profile(frozen, _Embedder())
+    try:
+        recall = Recall(store, _Embedder())
+        hits = recall.recall_search("prior context")
+        assert hits
+        assert recall.expand_around(hits[0].session_id, hits[0].uuid, source=hits[0].source)
+        assert recall.step(hits[0].session_id, hits[0].uuid, "next", source=hits[0].source) == []
+        assert recall.grep("prior context")
+    finally:
+        store.close()
+
+
+def test_seal_rejects_service_corpus_replacement_after_build(tmp_path):
+    r2, lineage = _r2(tmp_path)
+    built = build_frozen_profile(r2, RecallProfileSettings(), _Embedder(), _Reranker(), lineage)
+    source = next(built.service_root.glob("corpus/codex-sessions/*/session.jsonl"))
+    source.write_bytes(source.read_bytes().replace(b"prior context", b"forged context"))
+    with pytest.raises(ManifestError, match="changed after the verified build"):
+        seal_profile(built)

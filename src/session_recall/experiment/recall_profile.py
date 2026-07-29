@@ -19,12 +19,13 @@ import re
 import secrets
 import shutil
 import stat
+import struct
 from typing import Any, Callable, Protocol
 from urllib.parse import quote
 
 import sqlite_vec
 
-from ..extract import extractor_tag
+from ..extract import extract_file, extractor_tag
 from ..index import index_corpus
 from ..models import Chunk
 from ..store import Store, _COLS, _INT_COLS, sqlite3
@@ -36,6 +37,7 @@ from .models import ManifestError, canonical_json_bytes, sha256_path
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _AUXILIARY_SUFFIXES = ("-wal", "-shm", "-journal")
 _BUILD_CAPABILITIES: dict[str, tuple[object, ...]] = {}
+_BUILD_CONTEXTS: dict[str, tuple[str, CorpusLineageProof | None, dict[str, dict[str, str]]]] = {}
 _PROFILE_SEALS: dict[str, tuple[object, ...]] = {}
 
 
@@ -51,6 +53,16 @@ def _stamp(value: datetime) -> str:
 
 def _canonical_digest(value: object) -> str:
     return _sha(canonical_json_bytes(value))
+
+
+def _strict_json(data: bytes, name: str) -> Any:
+    if data.startswith(b"\xef\xbb\xbf"):
+        raise ManifestError(f"{name} has a UTF-8 BOM")
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates,
+                          parse_float=_no_float, parse_constant=_no_float)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ManifestError(f"invalid {name} JSON") from exc
 
 
 def _hash(value: object, label: str) -> str:
@@ -184,6 +196,9 @@ class ExperimentBuildStore(Store):
         self.db.execute("CREATE VIRTUAL TABLE fts_chunks USING fts5(text, chunk_id UNINDEXED)")
         self.db.execute("CREATE TABLE indexed_files(path TEXT PRIMARY KEY, sig TEXT, "
                         "source TEXT NOT NULL DEFAULT 'claude')")
+        self.db.execute("CREATE TABLE experiment_profile_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self.db.execute("INSERT INTO experiment_profile_meta(key, value) VALUES (?, ?)",
+                        ("embed_fingerprint", self.embed_fingerprint))
         self.db.execute("CREATE INDEX idx_chunks_source_session ON chunks(source, session_id)")
         self.db.execute("CREATE INDEX idx_chunks_file_path ON chunks(file_path)")
         self.db.execute("CREATE INDEX idx_chunks_ts ON chunks(ts)")
@@ -194,6 +209,12 @@ class ExperimentBuildStore(Store):
         if isinstance(embedding, bytes):
             if len(embedding) != self.explicit_dim * 4:
                 raise ManifestError("serialized experiment vector has wrong dimension")
+            try:
+                values = struct.unpack(f"<{self.explicit_dim}f", embedding)
+            except struct.error as exc:
+                raise ManifestError("serialized experiment vector is malformed") from exc
+            if not all(math.isfinite(value) for value in values):
+                raise ManifestError("serialized experiment vector is non-finite")
         else:
             if len(embedding) != self.explicit_dim or any(
                     isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
@@ -254,6 +275,7 @@ class FrozenRecallProfile(BuiltRecallProfile):
 
 
 def _profile_metadata(profile: BuiltRecallProfile) -> dict[str, object]:
+    db_relpath = _profile_db_relpath(profile)
     return {
         "schema_version": 1, "condition": profile.condition, "case_id": profile.case_id,
         "t0": _stamp(profile.t0), "corpus_lineage_sha256": profile.corpus_lineage_sha256,
@@ -271,7 +293,20 @@ def _profile_metadata(profile: BuiltRecallProfile) -> dict[str, object]:
         "query_limit": profile.settings.query_limit,
         "service_delay_ms": profile.settings.service_delay_ms,
         "ingestion_enabled": False,
+        "db_relpath": db_relpath,
+        "sealed": profile.sealed,
     }
+
+
+def _profile_db_relpath(profile: BuiltRecallProfile) -> str:
+    expected = "oracle.db" if profile.condition == "oracle" else "recall.db"
+    try:
+        relpath = profile.db_path.resolve().relative_to(profile.service_root.resolve()).as_posix()
+    except ValueError as exc:
+        raise ManifestError("profile database is outside its service root") from exc
+    if relpath != expected:
+        raise ManifestError("profile database path is not the fixed service member")
+    return relpath
 
 
 def production_index_adapter(store: ExperimentBuildStore, embedder: EmbeddingBackend,
@@ -436,15 +471,15 @@ def _verify_service_lineage(proof: CorpusLineageProof, mapping: dict[str, dict[s
 def _membership(db_path: Path, mapping: dict[str, dict[str, str]],
                 proof: CorpusLineageProof | None,
                 records: dict[str, list[SourceRecord]] | None,
-                *, oracle: bool) -> tuple[list[ChunkMembership], bytes]:
+                *, oracle: bool, expected_fingerprint: str | None = None) -> tuple[list[ChunkMembership], bytes]:
     db = sqlite3.connect(str(db_path))
     try:
         if not oracle:
             db.enable_load_extension(True)
             sqlite_vec.load(db)
             db.enable_load_extension(False)
-        chunks = db.execute("SELECT id, content_hash, file_path, byte_offset, byte_len FROM chunks ORDER BY id").fetchall()
-        indexed = db.execute("SELECT path FROM indexed_files ORDER BY path").fetchall()
+        chunks = db.execute(f"SELECT id, {', '.join(_COLS)} FROM chunks ORDER BY id").fetchall()
+        indexed = db.execute("SELECT path, sig, source FROM indexed_files ORDER BY path").fetchall()
         chunk_ids = {row[0] for row in chunks}
         if not oracle:
             vec_ids = {row[0] for row in db.execute("SELECT chunk_id FROM vec_chunks")}
@@ -453,12 +488,42 @@ def _membership(db_path: Path, mapping: dict[str, dict[str, str]],
                 raise ManifestError("profile has orphan or missing vec/FTS rows")
         if {row[0] for row in indexed} != set(mapping):
             raise ManifestError("indexed files are not exactly the admitted service corpus")
+        for path, sig, source in indexed:
+            entry = mapping[path]
+            expected_source = "claude" if entry["source_adapter"] == "claude-jsonl-v1" else "codex"
+            if source != expected_source or not isinstance(sig, str) or not sig.startswith(
+                    f"{extractor_tag(expected_source)}:"):
+                raise ManifestError("indexed source or extractor signature mismatch")
+            actual_fingerprint = _profile_fingerprint_from_db(db)
+            if (not sig.split(":", 2)[1] == actual_fingerprint
+                    or actual_fingerprint != expected_fingerprint):
+                raise ManifestError("indexed embedding fingerprint mismatch")
         entries: list[ChunkMembership] = []
-        for chunk_id, content_hash, file_path, offset, length in chunks:
+        extracted: dict[str, list[Chunk]] = {}
+        native_cursors: dict[tuple[str, str, str], str] = {}
+        for row in chunks:
+            chunk_id, *values = row
+            data = dict(zip(_COLS, values, strict=True))
+            content_hash = data["content_hash"]
+            file_path = data["file_path"]
+            offset = data["byte_offset"]
+            length = data["byte_len"]
             _relative_below(db_path.parent, Path(file_path))
             entry = mapping.get(file_path)
             if entry is None:
                 raise ManifestError("chunk came from an unadmitted file")
+            expected_source = "claude" if entry["source_adapter"] == "claude-jsonl-v1" else "codex"
+            if data["source"] != expected_source or _sha(data["text"].encode("utf-8")) != content_hash:
+                raise ManifestError("chunk source or content hash mismatch")
+            if file_path not in extracted:
+                extracted[file_path] = extract_file(file_path, project=data["project"], source=expected_source)
+            identity = (data["session_id"], data["uuid"], data["role"], data["text"],
+                        offset, length, data["turn_index"], content_hash, expected_source)
+            if sum((candidate.session_id, candidate.uuid, candidate.role, candidate.text,
+                    candidate.byte_offset, candidate.byte_len, candidate.turn_index,
+                    candidate.content_hash, candidate.source) == identity
+                   for candidate in extracted[file_path]) != 1:
+                raise ManifestError("chunk does not exactly match final extractor output")
             if proof is None or records is None:
                 raise ManifestError("oracle uses no vector chunks")
             candidates = [record for record in records.get(entry["artifact_id"], [])
@@ -468,6 +533,10 @@ def _membership(db_path: Path, mapping: dict[str, dict[str, str]],
             record = candidates[0]
             if record.evidence_id != entry["evidence_id"] or record.source_adapter != entry["source_adapter"]:
                 raise ManifestError("chunk lineage identity mismatch")
+            native = (entry["artifact_id"], data["session_id"], data["uuid"])
+            previous = native_cursors.setdefault(native, record.cursor)
+            if previous != record.cursor:
+                raise ManifestError("native transcript identity maps to multiple public cursors")
             entries.append(ChunkMembership(chunk_id, _hash(content_hash, "chunk content hash"),
                                            entry["evidence_id"], record.cursor,
                                            (record.record_sha256,)))
@@ -477,10 +546,22 @@ def _membership(db_path: Path, mapping: dict[str, dict[str, str]],
         db.close()
 
 
+def _profile_fingerprint_from_db(db: Any) -> str:
+    """The build store persists the opaque fingerprint in a metadata table."""
+    row = db.execute("SELECT value FROM experiment_profile_meta WHERE key = 'embed_fingerprint'").fetchone()
+    if row is None:
+        raise ManifestError("experiment fingerprint metadata is missing")
+    return _hash(row[0], "stored experiment fingerprint")
+
+
 def _build_snapshot(profile: BuiltRecallProfile) -> tuple[object, ...]:
-    return (str(profile.service_root), profile.case_id, profile.condition, profile.index_sha256,
+    return (str(profile.service_root), _profile_db_relpath(profile), profile.case_id, profile.condition,
+            _stamp(profile.t0), profile.index_sha256,
             profile.membership_sha256, profile.build_sha256, profile.corpus_lineage_sha256,
-            profile.oracle_corpus_sha256, profile.vector_dimension, profile.sealed)
+            profile.oracle_corpus_sha256, profile.vector_dimension,
+            profile.embedding_fingerprint.canonical() if profile.embedding_fingerprint else None,
+            profile.reranker_fingerprint.canonical(), profile.settings.query_limit,
+            profile.settings.service_delay_ms, profile.settings.git_commit, profile.sealed)
 
 
 def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSettings,
@@ -518,7 +599,11 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
         layout.service_root.mkdir(parents=True)
         roots, mapping = _copy_service_corpus(layout, layout.service_root, sources, oracle=oracle)
         if oracle:
-            corpus_digest = _canonical_digest({key: _sha(Path(key).read_bytes()) for key in sorted(mapping)})
+            corpus_digest = _canonical_digest([
+                {"artifact_id": entry["artifact_id"], "evidence_id": entry["evidence_id"],
+                 "source_adapter": entry["source_adapter"], "sha256": _sha(Path(path).read_bytes())}
+                for path, entry in sorted(mapping.items(), key=lambda item: item[1]["artifact_id"])
+            ])
             db_path = layout.service_root / "oracle.db"
             db = sqlite3.connect(str(db_path))
             try:
@@ -544,7 +629,8 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
             finally:
                 store.close()
             _check_auxiliary(db_path)
-            _entries, membership_bytes = _membership(db_path, mapping, proof, records, oracle=False)
+            _entries, membership_bytes = _membership(db_path, mapping, proof, records,
+                                                      oracle=False, expected_fingerprint=fingerprint.digest)
             (layout.service_root / "MEMBERSHIP.json").write_bytes(membership_bytes)
             corpus_lineage = proof.corpus_lineage_sha256
             oracle_corpus = None
@@ -565,6 +651,7 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
                                      layout.t0, corpus_lineage, oracle_corpus, index_digest, membership_digest,
                                      build_digest, fingerprint, reranker, vector_dimension, settings, cap)
         _BUILD_CAPABILITIES[cap] = _build_snapshot(profile)
+        _BUILD_CONTEXTS[cap] = (_canonical_digest(_inventory(layout.service_root)), proof, mapping)
         return profile
     except BaseException:
         if layout.service_root.exists():
@@ -580,12 +667,41 @@ def _make_readonly(root: Path) -> None:
     root.chmod(0o555)
 
 
+def _fsync_tree(root: Path) -> None:
+    """Persist every sealed member and its containing directory before sealing."""
+    for path in sorted((item for item in root.rglob("*") if item.is_file()),
+                       key=lambda item: item.as_posix()):
+        with path.open("rb") as handle:
+            os.fsync(handle.fileno())
+    for path in sorted((root, *(item for item in root.rglob("*") if item.is_dir())),
+                       key=lambda item: item.as_posix(), reverse=True):
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
 def verify_profile_hash(profile: FrozenRecallProfile) -> bool:
     if not isinstance(profile, FrozenRecallProfile) or not profile.sealed or not isinstance(profile.profile_sha256, str):
         return False
-    if _PROFILE_SEALS.get(profile.profile_sha256) != _build_snapshot(profile):
+    try:
+        snapshot = _build_snapshot(profile)
+    except (ManifestError, ValueError, TypeError):
+        return False
+    if _PROFILE_SEALS.get(profile.profile_sha256) != snapshot:
         return False
     try:
+        control = profile.service_root / "PROFILE.json"
+        if not control.is_file() or control.is_symlink():
+            return False
+        raw = control.read_bytes()
+        if _strict_json(raw, "PROFILE") != profile.metadata:
+            return False
+        if sha256_path(profile.db_path) != profile.index_sha256:
+            return False
+        if sha256_path(profile.service_root / "MEMBERSHIP.json") != profile.membership_sha256:
+            return False
         _check_auxiliary(profile.db_path)
         return _canonical_digest(_inventory(profile.service_root)) == profile.profile_sha256
     except (OSError, ManifestError):
@@ -596,17 +712,41 @@ def seal_profile(profile: BuiltRecallProfile) -> tuple[FrozenRecallProfile, Cond
     if (not isinstance(profile, BuiltRecallProfile) or isinstance(profile, FrozenRecallProfile) or profile.sealed or
             _BUILD_CAPABILITIES.get(profile.build_capability) != _build_snapshot(profile)):
         raise ManifestError("profile is not a fresh verified build")
+    context = _BUILD_CONTEXTS.get(profile.build_capability)
+    if context is None or context[0] != _canonical_digest(_inventory(profile.service_root)):
+        raise ManifestError("service corpus changed after the verified build")
     if not profile.service_root.is_dir() or (profile.service_root / "PROFILE.json").exists():
         raise ManifestError("profile service root is incomplete or already sealed")
     _check_auxiliary(profile.db_path)
     membership = profile.service_root / "MEMBERSHIP.json"
     if not membership.is_file() or sha256_path(membership) != profile.membership_sha256 or sha256_path(profile.db_path) != profile.index_sha256:
         raise ManifestError("profile inputs changed before sealing")
+    _inventory_digest, proof, mapping = context
+    if profile.condition == "R2":
+        if proof is None:
+            raise ManifestError("R2 profile lost its verified lineage")
+        _verify_service_lineage(proof, mapping)
+        _entries, membership_bytes = _membership(profile.db_path, mapping, proof,
+                                                  {record.artifact_id: [item for item in proof.records if item.artifact_id == record.artifact_id]
+                                                   for record in proof.records}, oracle=False,
+                                                  expected_fingerprint=profile.embedding_fingerprint.digest if profile.embedding_fingerprint else None)
+        if membership.read_bytes() != membership_bytes:
+            raise ManifestError("profile membership no longer verifies")
+    else:
+        oracle_digest = _canonical_digest([
+            {"artifact_id": entry["artifact_id"], "evidence_id": entry["evidence_id"],
+             "source_adapter": entry["source_adapter"], "sha256": _sha(Path(path).read_bytes())}
+            for path, entry in sorted(mapping.items(), key=lambda item: item[1]["artifact_id"])
+        ])
+        if oracle_digest != profile.oracle_corpus_sha256:
+            raise ManifestError("oracle corpus no longer verifies")
     control = profile.service_root / "PROFILE.json"
-    control.write_bytes(canonical_json_bytes(profile.metadata))
+    control.write_bytes(canonical_json_bytes({**profile.metadata, "sealed": True}))
     with control.open("rb") as handle:
         os.fsync(handle.fileno())
+    _fsync_tree(profile.service_root)
     _make_readonly(profile.service_root)
+    _fsync_tree(profile.service_root)
     digest = _canonical_digest(_inventory(profile.service_root))
     sealed_layout = seal_layout(profile.layout, digest)
     frozen = FrozenRecallProfile(**{**profile.__dict__, "layout": sealed_layout,
@@ -656,6 +796,29 @@ class ExperimentQueryStore:
         if not found or int(found.group(1)) != self.profile.vector_dimension:
             self.db.close()
             raise ManifestError("profile physical vector dimension mismatch")
+
+    # The replay service is intentionally compatible with the read surface used
+    # by Recall, but none of Store's construction/schema/write methods are
+    # inherited or exposed here.
+    _filters = staticmethod(Store._filters)
+    fts = Store.fts
+    get_chunk = Store.get_chunk
+    indexed_source = Store.indexed_source
+    recent_sessions = Store.recent_sessions
+    first_user_text = Store.first_user_text
+    stored_sig = Store.stored_sig
+    is_indexed = Store.is_indexed
+
+    def knn(self, query_vec: list[float], n: int, scope_root: str | None = None,
+            source: str | None = None, start_ts: int | None = None,
+            end_ts: int | None = None) -> list[tuple[int, float]]:
+        if self.profile.vector_dimension is None:
+            return []
+        if (not isinstance(query_vec, list) or len(query_vec) != self.profile.vector_dimension
+                or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                       or not math.isfinite(value) for value in query_vec)):
+            raise ManifestError("query vector is non-finite or has wrong dimension")
+        return Store.knn(self, query_vec, n, scope_root, source, start_ts, end_ts)
 
     def commit(self) -> None:
         raise RuntimeError("experiment query stores never commit")
