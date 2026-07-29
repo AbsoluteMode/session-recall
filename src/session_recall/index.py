@@ -14,12 +14,13 @@ def _embed_fp() -> str:
     # cache. WHY: docs/decisions/2026-07-02-post-review-hardening.md
     return f"{config.EMBED_PROVIDER}/{config.EMBED_MODEL}/{config.EMBED_DIM}"
 
-def _file_sig(path: Path, source: str = "claude") -> str:
+def _file_sig(path: Path, source: str = "claude", *,
+              embed_fingerprint: str | None = None) -> str:
     st = path.stat()
     # Extractor version and embed fingerprint are part of the signature: bumping
     # either invalidates every file, so a changed extractor OR embedding model
     # triggers a clean re-extract/re-embed on the next run.
-    prefix = f"{extractor_tag(source)}:{_embed_fp()}"
+    prefix = f"{extractor_tag(source)}:{embed_fingerprint or _embed_fp()}"
     if source == "codex":
         # Codex rollouts can move into the archive or be replaced. inode makes
         # same-size/same-second replacements visible; path moves still reuse
@@ -89,13 +90,16 @@ def _roots_safe_to_prune(store: Store, roots: Iterable[Path], source: str) -> bo
 
 
 def index_corpus(store: Store, embedder: Embedder, projects_dir: Path | None,
-                 codex_dirs: Iterable[Path] | None = None) -> int:
+                 codex_dirs: Iterable[Path] | None = None, *,
+                 embed_fingerprint: str | None = None,
+                 strict: bool = False) -> int:
     """Incrementally index Claude Code plus optional Codex transcript roots.
 
     The fourth argument is optional to preserve the original Claude-only Python
     API.  The CLI passes both Codex active and archive roots by default.
     """
     codex_roots = tuple(codex_dirs or ())
+    fingerprint = embed_fingerprint or _embed_fp()
     selected_sources: set[str] = set()
     prunable_sources: set[str] = set()
     if projects_dir is not None:
@@ -117,11 +121,12 @@ def index_corpus(store: Store, embedder: Embedder, projects_dir: Path | None,
         parts = sig.split(":")
         if len(parts) == 3 and parts[0].startswith("v") and parts[0][1:].isdigit():
             store.db.execute("UPDATE indexed_files SET sig = ? WHERE path = ?",
-                             (f"{parts[0]}:{_embed_fp()}:{parts[1]}:{parts[2]}", path))
+                             (f"{parts[0]}:{fingerprint}:{parts[1]}:{parts[2]}", path))
     store.commit()
     new_count = 0
     failed: list[str] = []
     failed_sources: set[str] = set()
+    admitted_paths: set[str] = set()
     jobs = list(_claude_files(projects_dir) or ())
     jobs.extend(_codex_files(codex_roots))
     for jsonl, source, project in jobs:
@@ -135,13 +140,14 @@ def index_corpus(store: Store, embedder: Embedder, projects_dir: Path | None,
                     _forget_file(store, str(jsonl))
                     continue
                 project = project_label(meta.cwd) or "codex"
-            sig = _file_sig(jsonl, source)
+            sig = _file_sig(jsonl, source, embed_fingerprint=fingerprint)
+            admitted_paths.add(str(jsonl))
             if store.is_indexed(str(jsonl), sig):
                 continue
             # Reuse only vectors produced by the same source extractor version
             # and embedding space. This makes live append-only updates cheap.
             stored = store.stored_sig(str(jsonl)) or ""
-            sig_prefix = f"{extractor_tag(source)}:{_embed_fp()}:"
+            sig_prefix = f"{extractor_tag(source)}:{fingerprint}:"
             same_space = stored.startswith(sig_prefix)
             cached = store.embeddings_by_hash(str(jsonl)) if same_space else {}
             # Codex moves completed rollouts from sessions/ to
@@ -183,4 +189,17 @@ def index_corpus(store: Store, embedder: Embedder, projects_dir: Path | None,
     if failed:
         print(f"session-recall: {len(failed)} file(s) failed to index (will retry "
               f"next run):\n  " + "\n  ".join(failed[:10]), file=sys.stderr)
+    if strict:
+        if failed:
+            raise RuntimeError("strict indexing failed: " + "; ".join(failed))
+        indexed_paths = {
+            row[0] for row in store.db.execute("SELECT path FROM indexed_files")
+        }
+        if indexed_paths != admitted_paths:
+            missing = sorted(admitted_paths - indexed_paths)
+            extra = sorted(indexed_paths - admitted_paths)
+            raise RuntimeError(
+                "strict indexing source set mismatch: "
+                f"missing={missing!r}, extra={extra!r}"
+            )
     return new_count

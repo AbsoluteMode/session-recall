@@ -1,5 +1,6 @@
 import shutil
 from pathlib import Path
+import pytest
 from session_recall.store import Store
 from session_recall.embed import FakeEmbedder
 from session_recall.index import index_corpus
@@ -134,6 +135,22 @@ def test_index_survives_per_file_embed_failure(tmp_path):
                             (str(bad),)).fetchone()[0] == 0, \
         "failed file must stay unmarked so the next run retries it"
     store.close()
+
+
+def test_strict_index_raises_after_rolling_back_failed_file(tmp_path):
+    proj = tmp_path / "projects" / "-Users-me-proj"
+    proj.mkdir(parents=True)
+    (proj / "bad.jsonl").write_text(
+        '{"type":"user","uuid":"u1","sessionId":"s",'
+        '"message":{"role":"user","content":"poison"}}\n')
+    store = Store(tmp_path / "strict.db")
+    try:
+        with pytest.raises(RuntimeError, match="strict indexing failed"):
+            index_corpus(store, _PoisonEmbedder(), tmp_path / "projects",
+                         embed_fingerprint="experiment-fingerprint", strict=True)
+        assert store.db.execute("SELECT count(*) FROM chunks").fetchone()[0] == 0
+    finally:
+        store.close()
 
 
 def test_model_change_reembeds_everything_with_current_model(tmp_path, monkeypatch):

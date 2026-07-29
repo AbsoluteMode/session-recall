@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+from dataclasses import replace
+import hashlib
+import os
+from pathlib import Path
+
+import pytest
+
+from session_recall.embed import FakeEmbedder
+from session_recall.experiment.bundle import lock_bundle, materialize_condition, verify_layout_hash
+from session_recall.experiment.lineage import build_corpus_lineage, verify_corpus_lineage
+from session_recall.experiment.models import ManifestError
+from session_recall.experiment.recall_profile import (
+    NONE_RERANKER,
+    EmbeddingFingerprint,
+    ExperimentBuildStore,
+    RecallProfileSettings,
+    build_frozen_profile,
+    open_query_only_profile,
+    seal_profile,
+    verify_profile_hash,
+)
+from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+
+def _sha(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+class _Embedder(FakeEmbedder):
+    def __init__(self, dimension: int = 2):
+        super().__init__(dimension)
+        self.fingerprint = EmbeddingFingerprint(
+            "in-process-test-v1", _sha(b"model"), dimension, _sha(b"document"),
+            _sha(b"query"), "unit-v1",
+        )
+
+
+class _Reranker:
+    fingerprint = NONE_RERANKER
+
+
+def _r2(tmp_path: Path):
+    root = tmp_path / "input"
+    root.mkdir(parents=True)
+    manifest, case_root, capture_root = _valid_case(root)
+    locked = lock_bundle(case_root, manifest, capture_root, _registry(root), _sandbox(), root / "locked")
+    r1 = materialize_condition(locked, "R1", tmp_path / "R1")
+    r2 = materialize_condition(locked, "R2", tmp_path / "R2")
+    proof, digest = build_corpus_lineage(r1, r2)
+    return r2, verify_corpus_lineage(proof, digest)
+
+
+def test_fingerprints_and_build_store_reject_noncanonical_or_invalid_vectors(tmp_path):
+    with pytest.raises(ManifestError):
+        EmbeddingFingerprint("test", "not-a-hash", 2, _sha(b"d"), _sha(b"q"), "v1")
+    with pytest.raises(ManifestError):
+        EmbeddingFingerprint("test", _sha(b"m"), 0, _sha(b"d"), _sha(b"q"), "v1")
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    store = ExperimentBuildStore(db_dir / "profile.db", 2, _sha(b"fingerprint"))
+    try:
+        from session_recall.models import Chunk
+        chunk = Chunk("s", "u", "user", "text", "p", "", "", 1, "x", 0, 1, 0, _sha(b"text"), "claude")
+        for vector in ([1.0], [1.0, 2.0, 3.0], [float("nan"), 0.0], [float("inf"), 0.0]):
+            with pytest.raises(ManifestError):
+                store.add(chunk, vector)
+    finally:
+        store.close()
+
+
+def test_r2_profile_is_self_contained_then_sealed_query_only(tmp_path):
+    r2, lineage = _r2(tmp_path)
+    seen = []
+
+    def indexer(store, embedder, roots):
+        seen.append(roots)
+        assert all("builder" not in str(path) for path in (roots.codex_dirs + ((roots.claude_projects,) if roots.claude_projects else ())) )
+        from session_recall.experiment.recall_profile import production_index_adapter
+        return production_index_adapter(store, embedder, roots)
+
+    built = build_frozen_profile(r2, RecallProfileSettings(git_commit="test"), _Embedder(), _Reranker(), lineage, indexer=indexer)
+    assert seen and not built.sealed
+    assert built.service_root.is_dir()
+    assert all(not str(value).startswith("/") for value in built.metadata.values() if isinstance(value, str))
+    with pytest.raises(ManifestError):
+        open_query_only_profile(built, _Embedder())
+    frozen, sealed_layout = seal_profile(built)
+    assert frozen.sealed and verify_profile_hash(frozen) and verify_layout_hash(sealed_layout)
+    moved = r2.builder_root.with_name("builder-gone")
+    os.chmod(r2.root, 0o755)  # model the evaluator retiring private builder storage
+    r2.builder_root.rename(moved)
+    query = open_query_only_profile(frozen, _Embedder())
+    try:
+        assert query.db.execute("PRAGMA query_only").fetchone()[0] == 1
+        with pytest.raises(Exception):
+            query.db.execute("CREATE TABLE forbidden(x)")
+        with pytest.raises(RuntimeError):
+            query.commit()
+    finally:
+        query.close()
+
+
+def test_build_rejects_wrong_condition_or_lineage_and_oracle_never_calls_indexer(tmp_path):
+    r2, lineage = _r2(tmp_path / "first")
+    with pytest.raises(ManifestError):
+        build_frozen_profile(replace(r2, condition="R1"), RecallProfileSettings(), _Embedder(), _Reranker(), lineage)
+    with pytest.raises(ManifestError):
+        build_frozen_profile(r2, RecallProfileSettings(), _Embedder(), _Reranker(), replace(lineage, corpus_lineage_sha256="0" * 64))
+
+    root = tmp_path / "oracle"
+    root.mkdir()
+    manifest, case_root, capture_root = _valid_case(root)
+    locked = lock_bundle(case_root, manifest, capture_root, _registry(root), _sandbox(), root / "locked")
+    oracle = materialize_condition(locked, "oracle", tmp_path / "oracle-layout")
+    built = build_frozen_profile(oracle, RecallProfileSettings(), None, None, None,
+                                 indexer=lambda *_: (_ for _ in ()).throw(AssertionError("must not index oracle")))
+    assert built.oracle_corpus_sha256 and built.corpus_lineage_sha256 is None and built.vector_dimension is None
+
+
+def test_profile_and_layout_external_seals_detect_bytes_and_modes(tmp_path):
+    r2, lineage = _r2(tmp_path)
+    built = build_frozen_profile(r2, RecallProfileSettings(), _Embedder(), _Reranker(), lineage)
+    frozen, layout = seal_profile(built)
+    membership = frozen.service_root / "MEMBERSHIP.json"
+    membership.chmod(0o644)
+    membership.write_bytes(membership.read_bytes() + b" ")
+    assert not verify_profile_hash(frozen)
+    assert not verify_layout_hash(layout)
