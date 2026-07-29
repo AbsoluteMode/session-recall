@@ -1,0 +1,776 @@
+"""Fail-closed MCP surface for the counterfactual replay harness.
+
+This module is deliberately separate from :mod:`session_recall.server`: a
+replay handle owns a new FastMCP app, a pre-bound loopback socket, an immutable
+query store, and an evaluator-only trace sink.  It never imports the
+production global MCP object.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass
+from datetime import UTC, datetime
+import hashlib
+import hmac
+from importlib.metadata import PackageNotFoundError, version
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import socket
+import stat
+import threading
+import time
+from typing import Any, Callable
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+from mcp.server.fastmcp import FastMCP
+import uvicorn
+
+from session_recall.models import Anchor, Turn
+from session_recall.retrieve import Recall
+from session_recall.timefmt import humanize_ts
+
+from .bundle import ConditionLayout, verify_layout_hash
+from .models import ManifestError, VirtualClock, canonical_json_bytes
+from .recall_profile import (
+    EmbeddingFingerprint,
+    ExperimentQueryStore,
+    FrozenRecallProfile,
+    RerankerFingerprint,
+    open_query_only_profile,
+    verify_profile_hash,
+)
+from .replay_core import LiteralReplay, ReplayToolRegistry, build_replay_core
+
+
+_HASH = __import__("re").compile(r"^[0-9a-f]{64}$")
+_CURSOR = __import__("re").compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
+_UUID = __import__("re").compile(r"(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b")
+_PRIVATE = __import__("re").compile(r"(?:session[_ -]?id|native|uuid|root|secret|token|credential|password|apikey)", __import__("re").I)
+_PATH = __import__("re").compile(r"(?:^|[\s\"'=(])(?:/[^\s\"']+|[A-Za-z]:\\[^\s\"']+|\\\\[^\s\"']+)")
+_MAX_TEXT = 240
+_MAX_QUERY = 4096
+_MAX_LIMIT = 100
+_HANDLE_CAPS: dict[str, tuple["ReplayServiceHandle", "_ServiceState"]] = {}
+_SINK_CAPS: dict[str, tuple["ReplayTraceSink", int, int]] = {}
+
+
+def _package_version(name: str) -> str:
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return "not-installed"
+
+
+def _stamp(value: datetime) -> str:
+    if type(value) is not datetime or value.tzinfo is not UTC:
+        raise ManifestError("replay clock must be aware UTC")
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def _sha(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _canonical(value: object, label: str) -> bytes:
+    try:
+        return canonical_json_bytes(value)
+    except Exception as exc:  # canonical-json errors must not escape a tool
+        raise ManifestError(f"invalid {label}") from exc
+
+
+def _exact_int(value: object, label: str, *, minimum: int = 0, maximum: int | None = None) -> int:
+    if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
+        raise ManifestError(f"invalid {label}")
+    return value
+
+
+def _safe_text(value: object, label: str, maximum: int = _MAX_QUERY) -> str:
+    if type(value) is not str or not value or "\0" in value or len(value.encode("utf-8")) > maximum:
+        raise ManifestError(f"invalid {label}")
+    return value
+
+
+def _safe_public_text(value: object, label: str, *, maximum: int = _MAX_TEXT) -> str:
+    if type(value) is not str or "\0" in value:
+        raise ManifestError(f"invalid {label}")
+    value = value[:maximum]
+    if _UUID.search(value) or _PATH.search(value) or _PRIVATE.search(value):
+        raise ManifestError("normalized replay result leaks private data")
+    return value
+
+
+def _validate_public(value: object) -> None:
+    """Reject accidental raw transcript/provenance data at the model boundary."""
+    if value is None or type(value) in {bool, int}:
+        return
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ManifestError("nonfinite normalized score")
+        return
+    if type(value) is str:
+        _safe_public_text(value, "public text", maximum=4096)
+        return
+    if type(value) is list:
+        for item in value:
+            _validate_public(item)
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str or _PRIVATE.search(key):
+                raise ManifestError("normalized replay result leaks private metadata")
+            _validate_public(item)
+        return
+    raise ManifestError("malformed normalized replay result")
+
+
+def _strict_json(path: Path, label: str) -> object:
+    try:
+        raw = path.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raise ValueError("BOM")
+        def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            result: dict[str, object] = {}
+            for key, item in pairs:
+                if key in result:
+                    raise ValueError("duplicate key")
+                result[key] = item
+            return result
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                           parse_float=lambda _: (_ for _ in ()).throw(ValueError("float")),
+                           parse_constant=lambda _: (_ for _ in ()).throw(ValueError("constant")))
+        if _canonical(value, label) != raw:
+            raise ValueError("noncanonical")
+        return value
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        raise ManifestError(f"invalid {label}") from exc
+
+
+class ReplayTraceSink:
+    """Evaluator-owned append-only canonical JSONL trace descriptor.
+
+    The descriptor is opened once with ``O_EXCL|O_NOFOLLOW``.  The public tool
+    code only receives this object; no model-visible path or trace handle is
+    ever placed in an MCP response.
+    """
+
+    def __init__(self, path: Path, *, forbidden_roots: tuple[Path, ...] = ()) -> None:
+        if not isinstance(path, Path):
+            raise ManifestError("trace sink path must be a Path")
+        parent = path.parent
+        if path.name in {"", ".", ".."} or path.is_absolute() is False:
+            raise ManifestError("trace sink path must be absolute")
+        parent.mkdir(parents=True, exist_ok=True)
+        try:
+            parent_real = parent.resolve(strict=True)
+        except OSError as exc:
+            raise ManifestError("trace sink parent is unavailable") from exc
+        if parent.is_symlink() or not parent_real.is_dir():
+            raise ManifestError("trace sink parent is unsafe")
+        for root in forbidden_roots:
+            if not isinstance(root, Path):
+                raise ManifestError("invalid trace forbidden root")
+            try:
+                if parent_real.is_relative_to(root.resolve(strict=False)):
+                    raise ManifestError("trace sink is inside a replay root")
+            except OSError as exc:
+                raise ManifestError("trace sink root is unsafe") from exc
+        try:
+            parent_fd = os.open(parent_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+        except OSError as exc:
+            raise ManifestError("trace sink must be a fresh safe regular file") from exc
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+            os.close(fd)
+            raise ManifestError("trace sink is not mode 0600")
+        self._capability = secrets.token_urlsafe(32)
+        self._closed = False
+        _SINK_CAPS[self._capability] = (self, fd, info.st_ino)
+
+    def _fd(self) -> int:
+        cap = getattr(self, "_capability", None)
+        receipt = _SINK_CAPS.get(cap) if type(cap) is str else None
+        if receipt is None or receipt[0] is not self or self._closed is not False:
+            raise ManifestError("trace sink capability is not evaluator-issued")
+        info = os.fstat(receipt[1])
+        if not stat.S_ISREG(info.st_mode) or info.st_ino != receipt[2]:
+            raise ManifestError("trace sink descriptor changed")
+        return receipt[1]
+
+    def append(self, event: object) -> None:
+        if type(event) is not dict:
+            raise ManifestError("invalid replay trace event")
+        required = {"start_ns", "end_ns", "compute_ns", "delay_ns", "tool", "ok", "public_bytes", "items", "native"}
+        if set(event) != required:
+            raise ManifestError("invalid replay trace event")
+        for key in ("start_ns", "end_ns", "compute_ns", "delay_ns", "public_bytes", "items"):
+            _exact_int(event[key], f"trace {key}")
+        if event["end_ns"] < event["start_ns"] or event["compute_ns"] > event["end_ns"] - event["start_ns"]:
+            raise ManifestError("invalid replay trace timing")
+        if type(event["tool"]) is not str or type(event["ok"]) is not bool or type(event["native"]) is not dict:
+            raise ManifestError("invalid replay trace event")
+        data = _canonical(event, "replay trace") + b"\n"
+        try:
+            os.write(self._fd(), data)
+            os.fsync(self._fd())
+        except OSError as exc:
+            raise ManifestError("trace append failed") from exc
+
+    def close(self) -> None:
+        cap = getattr(self, "_capability", None)
+        receipt = _SINK_CAPS.pop(cap, None) if type(cap) is str else None
+        if receipt is None:
+            if self._closed:
+                return
+            raise ManifestError("trace sink capability is not evaluator-issued")
+        self._closed = True
+        try:
+            os.fsync(receipt[1])
+        finally:
+            os.close(receipt[1])
+
+
+class _RecordedReranker:
+    def __init__(self, backend: object) -> None:
+        self._backend = backend
+        self.fingerprint = backend.fingerprint
+        self.failed = False
+
+    def rerank(self, query: str, passages: list[str], top_k: int) -> object:
+        try:
+            return self._backend.rerank(query, passages, top_k)
+        except Exception:
+            self.failed = True
+            raise
+
+
+class _RecordedEmbedder:
+    def __init__(self, backend: object) -> None:
+        self._backend = backend
+        self.fingerprint = backend.fingerprint
+        self.failed = False
+
+    def embed_query(self, query: str) -> list[float]:
+        try:
+            result = self._backend.embed_query(query)
+            if (type(result) is not list or len(result) != self.fingerprint.dimension
+                    or any(type(v) not in {int, float} or not math.isfinite(v) for v in result)):
+                raise ManifestError("query embedding has invalid dimension or values")
+            return result
+        except Exception:
+            self.failed = True
+            raise
+
+
+class _PublicMap:
+    """Private native-to-admitted public mapping built from sealed membership."""
+
+    def __init__(self, profile: FrozenRecallProfile, store: ExperimentQueryStore) -> None:
+        payload = _strict_json(profile.service_root / "MEMBERSHIP.json", "profile membership")
+        if type(payload) is not dict or set(payload) != {"schema_version", "chunks"} or payload["schema_version"] != 1 or type(payload["chunks"]) is not list:
+            raise ManifestError("invalid profile membership")
+        by_chunk: dict[int, tuple[str, str]] = {}
+        for item in payload["chunks"]:
+            if type(item) is not dict or set(item) != {"chunk_id", "content_sha256", "evidence_id", "cursor", "source_record_sha256"}:
+                raise ManifestError("invalid profile membership")
+            cid = _exact_int(item["chunk_id"], "membership chunk", minimum=1)
+            evidence, cursor, digest, records = item["evidence_id"], item["cursor"], item["content_sha256"], item["source_record_sha256"]
+            if (type(evidence) is not str or not _CURSOR.fullmatch(evidence) or type(cursor) is not str or not _CURSOR.fullmatch(cursor)
+                    or type(digest) is not str or not _HASH.fullmatch(digest) or type(records) is not list or not records
+                    or any(type(value) is not str or not _HASH.fullmatch(value) for value in records) or cid in by_chunk):
+                raise ManifestError("invalid profile membership")
+            by_chunk[cid] = (evidence, cursor)
+        native: dict[tuple[str, str, str], tuple[str, str, str, int]] = {}
+        try:
+            rows = store.db.execute("SELECT id, source, session_id, uuid, role, text, ts FROM chunks ORDER BY id").fetchall()
+        except Exception as exc:
+            raise ManifestError("sealed query profile has no chunk mapping") from exc
+        if len(rows) != len(by_chunk):
+            raise ManifestError("profile membership does not cover query chunks")
+        for row in rows:
+            if type(row) is not tuple or len(row) != 7:
+                raise ManifestError("malformed query chunk")
+            cid, source, sid, uuid, role, text, ts = row
+            if cid not in by_chunk or source not in {"claude", "codex"} or not all(type(v) is str and v for v in (sid, uuid, role, text)) or type(ts) is not int:
+                raise ManifestError("malformed query chunk")
+            if ts > int(profile.t0.timestamp()):
+                raise ManifestError("post-T0 query chunk")
+            key = (source, sid, uuid)
+            admitted = (*by_chunk[cid], role, ts)
+            old = native.setdefault(key, admitted)
+            if old != admitted:
+                raise ManifestError("ambiguous native transcript mapping")
+        # A transcript event may yield several indexed chunks.  That is safe
+        # only when all of them resolve to exactly the same sealed public
+        # evidence/cursor; a second public answer for one native event is not.
+        self._native = native
+        self._cursor = {cursor: (source, sid, uuid) for (source, sid, uuid), (_evidence, cursor, _role, _ts) in native.items()}
+        if len(self._cursor) != len(native):
+            raise ManifestError("ambiguous public record cursor")
+
+    def resolve(self, source: object, sid: object, uuid: object) -> tuple[str, str, str, int]:
+        if type(source) is not str or type(sid) is not str or type(uuid) is not str:
+            raise ManifestError("malformed native result")
+        item = self._native.get((source, sid, uuid))
+        if item is None:
+            raise ManifestError("native result is not admitted")
+        return item
+
+    def native_for_cursor(self, cursor: object) -> tuple[str, str, str]:
+        if type(cursor) is not str or cursor not in self._cursor:
+            raise ManifestError("unknown replay record cursor")
+        return self._cursor[cursor]
+
+
+class NormalizedRecallTools:
+    """R2 wrapper that fails if production Recall would degrade to literal FTS."""
+
+    def __init__(self, profile: FrozenRecallProfile, store: ExperimentQueryStore,
+                 clock: VirtualClock, query_embedder: object, query_reranker: object | None = None) -> None:
+        if type(profile) is not FrozenRecallProfile or profile.condition != "R2" or not verify_profile_hash(profile):
+            raise ManifestError("R2 requires a sealed verified R2 profile")
+        if type(clock) is not VirtualClock or clock.now != profile.t0:
+            raise ManifestError("replay clock does not match profile T0")
+        if type(store) is not ExperimentQueryStore or store.profile is not profile:
+            raise ManifestError("R2 query store does not match profile")
+        fingerprint = getattr(query_embedder, "fingerprint", None)
+        if type(fingerprint) is not EmbeddingFingerprint or fingerprint != profile.embedding_fingerprint:
+            raise ManifestError("R2 query embedder fingerprint mismatch")
+        if profile.reranker_fingerprint.backend_kind == "none":
+            if query_reranker is not None:
+                raise ManifestError("R2 none reranker must not receive a backend")
+        elif query_reranker is None or getattr(query_reranker, "fingerprint", None) != profile.reranker_fingerprint:
+            raise ManifestError("R2 query reranker fingerprint mismatch")
+        self.profile = profile
+        self.clock = clock
+        self._map = _PublicMap(profile, store)
+        self._embedder = _RecordedEmbedder(query_embedder)
+        self._reranker = _RecordedReranker(query_reranker) if query_reranker is not None else None
+        self._recall = Recall(store, self._embedder, self._reranker)
+        self._sessions: dict[str, tuple[str, str]] = {}
+        self._key = secrets.token_bytes(32)
+
+    def _item(self, anchor: Anchor) -> dict[str, object]:
+        evidence, cursor, role, occurred = self._map.resolve(anchor.source, anchor.session_id, anchor.uuid)
+        if anchor.when != occurred or anchor.role != role:
+            raise ManifestError("native search result does not match sealed mapping")
+        snippet = _safe_public_text(anchor.snippet, "search snippet")
+        score = anchor.score
+        if score is None:
+            score = 0.0
+        if type(score) not in {int, float} or not math.isfinite(score):
+            raise ManifestError("invalid normalized score")
+        return {"evidence_id": evidence, "cursor": cursor, "source": anchor.source,
+                "role": role, "snippet": snippet, "occurred_at": _stamp(datetime.fromtimestamp(occurred, UTC)),
+                "when_human": humanize_ts(occurred, int(self.clock.now.timestamp())), "score": float(score)}
+
+    def _turn(self, source: str, sid: str, turn: Turn) -> dict[str, object]:
+        if type(turn) is not Turn or type(turn.raw) is not dict:
+            raise ManifestError("malformed native replay turn")
+        uuid = turn.raw.get("uuid")
+        evidence, cursor, role, occurred = self._map.resolve(source, sid, uuid)
+        if turn.role != role:
+            raise ManifestError("native turn role is not admitted")
+        return {"evidence_id": evidence, "cursor": cursor, "source": source, "role": role,
+                "snippet": _safe_public_text(turn.content, "turn content"),
+                "occurred_at": _stamp(datetime.fromtimestamp(occurred, UTC)),
+                "when_human": humanize_ts(occurred, int(self.clock.now.timestamp())), "score": 1.0}
+
+    def search(self, query: object, limit: object = 10) -> list[dict[str, object]]:
+        query = _safe_text(query, "search query")
+        limit = _exact_int(limit, "search limit", minimum=1, maximum=_MAX_LIMIT)
+        hits = self._recall.recall_search(query, k=limit, candidates=max(limit, 100), end_ts=int(self.clock.now.timestamp()) + 1)
+        if self._embedder.failed or (self._reranker is not None and self._reranker.failed) or getattr(hits, "degraded", None) is not None:
+            raise ManifestError("R2 backend degraded during query")
+        result = [self._item(item) for item in hits]
+        _validate_public(result)
+        return result
+
+    def expand(self, cursor: object, before: object = 2, after: object = 2) -> list[dict[str, object]]:
+        before = _exact_int(before, "expand before", maximum=20)
+        after = _exact_int(after, "expand after", maximum=20)
+        source, sid, uuid = self._map.native_for_cursor(cursor)
+        result = [self._turn(source, sid, turn) for turn in self._recall.expand_around(sid, uuid, before, after, source=source)]
+        _validate_public(result)
+        return result
+
+    def step(self, cursor: object, direction: object, count: object = 1) -> list[dict[str, object]]:
+        if direction not in {"next", "prev"}:
+            raise ManifestError("invalid step direction")
+        count = _exact_int(count, "step count", maximum=20)
+        source, sid, uuid = self._map.native_for_cursor(cursor)
+        result = [self._turn(source, sid, turn) for turn in self._recall.step(sid, uuid, direction, count, source=source)]
+        _validate_public(result)
+        return result
+
+    def grep(self, query: object, limit: object = 10) -> list[dict[str, object]]:
+        query = _safe_text(query, "grep query")
+        limit = _exact_int(limit, "grep limit", minimum=1, maximum=_MAX_LIMIT)
+        result = [self._item(item) for item in self._recall.grep(query, limit=limit, end_ts=int(self.clock.now.timestamp()) + 1)]
+        _validate_public(result)
+        return result
+
+    def recent_sessions(self, limit: object = 10) -> list[dict[str, object]]:
+        limit = _exact_int(limit, "recent-session limit", minimum=1, maximum=_MAX_LIMIT)
+        raw = self._recall.recent_sessions(limit=limit, now=int(self.clock.now.timestamp()), end_ts=int(self.clock.now.timestamp()) + 1)
+        result: list[dict[str, object]] = []
+        for item in raw:
+            if type(item) is not dict or item.get("source") not in {"claude", "codex"} or type(item.get("session_id")) is not str:
+                raise ManifestError("malformed native recent session")
+            source, sid = item["source"], item["session_id"]
+            if not any(key[0] == source and key[1] == sid for key in self._map._native):
+                raise ManifestError("recent session is not admitted")
+            ref = secrets.token_urlsafe(24)
+            self._sessions[ref] = (source, sid)
+            ts = item.get("last_activity")
+            if type(ts) is not int or ts > int(self.clock.now.timestamp()):
+                raise ManifestError("recent session is post-T0")
+            result.append({"session_ref": ref, "source": source, "turns": _exact_int(item.get("turns"), "turn count"),
+                           "occurred_at": _stamp(datetime.fromtimestamp(ts, UTC)),
+                           "when_human": humanize_ts(ts, int(self.clock.now.timestamp())),
+                           "label": _safe_public_text(item.get("label"), "session label")})
+        _validate_public(result)
+        return result
+
+
+class OracleExactTools:
+    """Exact deterministic wrapper.  Oracle profiles intentionally have no vec DB."""
+
+    def __init__(self, profile: FrozenRecallProfile, store: ExperimentQueryStore, clock: VirtualClock) -> None:
+        if type(profile) is not FrozenRecallProfile or profile.condition != "oracle" or not verify_profile_hash(profile):
+            raise ManifestError("oracle requires a sealed verified exact profile")
+        if profile.vector_dimension is not None or profile.embedding_fingerprint is not None or clock.now != profile.t0:
+            raise ManifestError("oracle backend is not exact-only")
+        if store.profile is not profile:
+            raise ManifestError("oracle query store does not match profile")
+        self.profile, self.clock, self._store = profile, clock, store
+        self._key = secrets.token_bytes(32)
+        self._records = self._load_records()
+
+    def _load_records(self) -> tuple[dict[str, object], ...]:
+        try:
+            rows = self._store.db.execute("SELECT path, evidence_id, sha256 FROM exact_sources ORDER BY path").fetchall()
+        except Exception as exc:
+            raise ManifestError("oracle exact source map is unavailable") from exc
+        records: list[dict[str, object]] = []
+        for path, evidence, digest in rows:
+            if type(path) is not str or type(evidence) is not str or type(digest) is not str or not _HASH.fullmatch(digest):
+                raise ManifestError("malformed oracle exact source")
+            source = "codex" if "/codex-" in path else "claude"
+            try:
+                data = Path(path).read_text(encoding="utf-8")
+            except OSError as exc:
+                raise ManifestError("oracle exact source changed") from exc
+            if _sha(data.encode("utf-8")) != digest:
+                raise ManifestError("oracle exact source hash changed")
+            for ordinal, line in enumerate(data.splitlines()):
+                if not line:
+                    continue
+                try:
+                    value = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ManifestError("oracle exact source is malformed") from exc
+                if type(value) is not dict:
+                    continue
+                text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                # The exact corpus is pre-T0 by profile construction.  The public
+                # cursor is opaque and HMAC-authenticated, never a native id.
+                cursor = self._cursor(evidence, ordinal)
+                occurred = int(self.clock.now.timestamp())
+                records.append({"evidence_id": evidence, "cursor": cursor, "source": source,
+                                "role": "assistant" if 'assistant' in text else "user", "snippet": _safe_public_text(text, "oracle snippet"),
+                                "occurred_at": _stamp(datetime.fromtimestamp(occurred, UTC)),
+                                "when_human": humanize_ts(occurred, occurred), "score": 1.0,
+                                "_raw": text})
+        return tuple(records)
+
+    def _cursor(self, evidence: str, ordinal: int) -> str:
+        payload = f"{evidence}:{ordinal}".encode("utf-8")
+        return "o_" + base64.urlsafe_b64encode(hmac.new(self._key, payload, hashlib.sha256).digest()[:18]).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _public(record: dict[str, object]) -> dict[str, object]:
+        return {key: value for key, value in record.items() if key != "_raw"}
+
+    def _find(self, cursor: object) -> dict[str, object]:
+        if type(cursor) is not str:
+            raise ManifestError("unknown replay record cursor")
+        for record in self._records:
+            if hmac.compare_digest(cursor, record["cursor"]):
+                return record
+        raise ManifestError("unknown replay record cursor")
+
+    def search(self, query: object, limit: object = 10) -> list[dict[str, object]]:
+        query = _safe_text(query, "search query")
+        limit = _exact_int(limit, "search limit", minimum=1, maximum=_MAX_LIMIT)
+        return [self._public(item) for item in self._records if query in item["_raw"]][:limit]
+
+    def grep(self, query: object, limit: object = 10) -> list[dict[str, object]]:
+        return self.search(query, limit)
+
+    def expand(self, cursor: object, before: object = 2, after: object = 2) -> list[dict[str, object]]:
+        before = _exact_int(before, "expand before", maximum=20); after = _exact_int(after, "expand after", maximum=20)
+        current = self._find(cursor); pos = self._records.index(current)
+        return [self._public(item) for item in self._records[max(0, pos-before):pos+after+1]]
+
+    def step(self, cursor: object, direction: object, count: object = 1) -> list[dict[str, object]]:
+        if direction not in {"next", "prev"}: raise ManifestError("invalid step direction")
+        count = _exact_int(count, "step count", maximum=20); current = self._find(cursor); pos = self._records.index(current)
+        pos = pos + count if direction == "next" else pos - count
+        return [] if pos < 0 or pos >= len(self._records) else [self._public(self._records[pos])]
+
+    def recent_sessions(self, limit: object = 10) -> list[dict[str, object]]:
+        limit = _exact_int(limit, "recent-session limit", minimum=1, maximum=_MAX_LIMIT)
+        out: list[dict[str, object]] = []
+        for item in self._records[:limit]:
+            out.append({"session_ref": "s_" + item["cursor"], "source": item["source"], "turns": 1,
+                        "occurred_at": item["occurred_at"], "when_human": item["when_human"], "label": item["snippet"]})
+        return out
+
+
+@dataclass(frozen=True)
+class _ServiceState:
+    layout: ConditionLayout
+    profile: FrozenRecallProfile | None
+    clock: VirtualClock
+    registry_digest: str
+    schema_sha256: str
+    url: str
+    port: int
+    server: uvicorn.Server
+    sock: socket.socket
+    thread: threading.Thread
+    core: LiteralReplay
+    store: ExperimentQueryStore | None
+    sink: ReplayTraceSink
+    ready: bool
+    transport_versions: dict[str, str]
+
+
+class ReplayServiceHandle:
+    def __init__(self, state: _ServiceState) -> None:
+        self._capability = secrets.token_urlsafe(32)
+        self.url, self.port, self.ready = state.url, state.port, state.ready
+        self.tool_schema_sha256, self.registry_digest = state.schema_sha256, state.registry_digest
+        self.transport_versions = dict(state.transport_versions)
+        self._stopped = False
+        _HANDLE_CAPS[self._capability] = (self, state)
+
+    def _state(self) -> _ServiceState:
+        receipt = _HANDLE_CAPS.get(getattr(self, "_capability", None))
+        if receipt is None or receipt[0] is not self or self._stopped:
+            raise ManifestError("replay service handle is not live")
+        return receipt[1]
+
+    def __enter__(self) -> "ReplayServiceHandle": self._state(); return self
+    def __exit__(self, *_: object) -> bool: self.stop(); return False
+
+    def stop(self) -> None:
+        cap = getattr(self, "_capability", None); receipt = _HANDLE_CAPS.pop(cap, None) if type(cap) is str else None
+        if receipt is None:
+            if self._stopped: return
+            raise ManifestError("replay service handle is not evaluator-issued")
+        self._stopped = True; state = receipt[1]; state.server.should_exit = True
+        state.thread.join(timeout=5)
+        if state.thread.is_alive(): raise ManifestError("replay service did not stop within bound")
+        try: state.sock.close()
+        except OSError: pass
+        try: state.core.close()
+        finally: state.sink.close()
+        if state.profile is not None and not verify_profile_hash(state.profile):
+            raise ManifestError("sealed profile changed while service ran")
+        if not verify_layout_hash(state.layout):
+            raise ManifestError("sealed layout changed while service ran")
+
+
+def _catalog_hash(tools: list[object]) -> str:
+    rendered = []
+    for tool in tools:
+        rendered.append({"name": tool.name, "description": tool.description, "inputSchema": tool.inputSchema,
+                         "outputSchema": tool.outputSchema})
+    return _sha(_canonical(sorted(rendered, key=lambda item: item["name"]), "MCP tool catalog"))
+
+
+def _sleep_additive(start_ns: int, delay_ms: int) -> int:
+    target = start_ns + delay_ms * 1_000_000
+    remaining = target - time.monotonic_ns()
+    if remaining > 0: time.sleep(remaining / 1_000_000_000)
+    return max(0, time.monotonic_ns() - start_ns)
+
+
+def _run_async(coro: object) -> object:
+    """Run the tiny controller-side readiness coroutine from sync or async tests."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)  # type: ignore[arg-type]
+    result: list[object] = []; failure: list[BaseException] = []
+    def runner() -> None:
+        try: result.append(asyncio.run(coro))  # type: ignore[arg-type]
+        except BaseException as exc: failure.append(exc)
+    thread = threading.Thread(target=runner, daemon=True); thread.start(); thread.join(timeout=10)
+    if thread.is_alive(): raise ManifestError("bounded MCP controller coroutine timed out")
+    if failure: raise failure[0]
+    return result[0] if result else None
+
+
+def _create_app(core: LiteralReplay, tools: object | None, sink: ReplayTraceSink, delay_ms: int) -> tuple[FastMCP, str]:
+    app = FastMCP("session-recall-replay", streamable_http_path="/mcp", host="127.0.0.1", port=0,
+                  log_level="ERROR", stateless_http=True)
+    def guarded(name: str, fn: Callable[..., object], *args: object, **kwargs: object) -> object:
+        start = time.monotonic_ns(); native: dict[str, object] = {}; ok = False
+        try:
+            result = fn(*args, **kwargs); _validate_public(result); ok = True; return result
+        except Exception as exc:
+            native = {"error_class": type(exc).__name__}; return {"ok": False, "error": "invalid replay call"}
+        finally:
+            end_compute = time.monotonic_ns(); total = _sleep_additive(start, delay_ms); end = time.monotonic_ns()
+            try:
+                public_bytes = len(_canonical(locals().get("result", {"ok": False, "error": "invalid replay call"}), "trace public result"))
+                items = len(result) if type(locals().get("result")) is list else 1
+            except Exception:
+                public_bytes, items = 0, 0
+            sink.append({"start_ns": start, "end_ns": end, "compute_ns": end_compute-start,
+                         "delay_ns": max(0, total-(end_compute-start)), "tool": name, "ok": ok,
+                         "public_bytes": public_bytes, "items": items, "native": native})
+    @app.tool(name="list_files", description="List sealed replay files.")
+    def list_files(area: str, prefix: str = "", after: str | None = None, limit: int = 100) -> dict[str, object]: return guarded("list_files", lambda: core.list_files(area, prefix, after, limit).canonical())
+    @app.tool(name="read_file", description="Read a sealed replay file.")
+    def read_file(area: str, path: str, start_byte: int = 0, max_bytes: int = 32768) -> dict[str, object]: return guarded("read_file", lambda: core.read_file(area, path, start_byte, max_bytes).canonical())
+    @app.tool(name="literal_search", description="Literal search over an allowed replay area.")
+    def literal_search(area: str, query: str, path_prefix: str = "", after: str | None = None, limit: int = 50) -> dict[str, object]: return guarded("literal_search", lambda: core.search_text(area, query, path_prefix, after, limit).canonical())
+    @app.tool(name="current_time", description="Read the sealed replay time.")
+    def current_time() -> dict[str, object]: return guarded("current_time", lambda: core.current_time().canonical())
+    @app.tool(name="replay_invoke", description="Run one sealed declarative replay fixture.")
+    def replay_invoke(name: str, input: dict[str, object]) -> dict[str, object]: return guarded("replay_invoke", lambda: core.invoke(name, input).canonical())
+    if tools is not None:
+        @app.tool(name="search", description="Search sealed pre-prompt session evidence.")
+        def search(query: str, limit: int = 10) -> object: return guarded("search", tools.search, query, limit)
+        @app.tool(name="expand", description="Expand an opaque evidence cursor.")
+        def expand(cursor: str, before: int = 2, after: int = 2) -> object: return guarded("expand", tools.expand, cursor, before, after)
+        @app.tool(name="step", description="Step from an opaque evidence cursor.")
+        def step(cursor: str, direction: str, count: int = 1) -> object: return guarded("step", tools.step, cursor, direction, count)
+        @app.tool(name="grep", description="Literal grep over sealed session evidence.")
+        def grep(query: str, limit: int = 10) -> object: return guarded("grep", tools.grep, query, limit)
+        @app.tool(name="recent_sessions", description="List opaque recent session references.")
+        def recent_sessions(limit: int = 10) -> object: return guarded("recent_sessions", tools.recent_sessions, limit)
+    catalog = _run_async(app.list_tools())
+    return app, _catalog_hash(catalog)
+
+
+async def _ready(url: str, expected_hash: str) -> None:
+    async with streamablehttp_client(url, timeout=5) as (read, write, _):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            listed = await session.list_tools()
+            if _catalog_hash(list(listed.tools)) != expected_hash:
+                raise ManifestError("MCP readiness catalog mismatch")
+
+
+def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallProfile | None,
+                         clock: VirtualClock, query_embedder_or_none: object | None,
+                         query_reranker_or_none: object | None, replay_registry: ReplayToolRegistry,
+                         trace_sink: ReplayTraceSink, *, host: str = "127.0.0.1", port: int = 0) -> ReplayServiceHandle:
+    if host != "127.0.0.1" or type(port) is not int or port < 0 or port > 65535:
+        raise ManifestError("replay service accepts only numeric IPv4 loopback and an exact port")
+    if type(layout) is not ConditionLayout or type(clock) is not VirtualClock or clock.now != layout.t0 or type(replay_registry) is not ReplayToolRegistry or type(trace_sink) is not ReplayTraceSink:
+        raise ManifestError("invalid replay service configuration")
+    replay_registry._validate_locked()
+    core = build_replay_core(layout, clock, replay_registry)
+    store: ExperimentQueryStore | None = None
+    sock: socket.socket | None = None
+    server: uvicorn.Server | None = None
+    thread: threading.Thread | None = None
+    try:
+        delay_ms = 0
+        make_tools: Callable[[], tuple[object | None, ExperimentQueryStore | None]]
+        if layout.condition in {"R0", "R1"}:
+            if profile_or_none is not None or query_embedder_or_none is not None or query_reranker_or_none is not None: raise ManifestError("R0/R1 accept no Recall backend")
+            make_tools = lambda: (None, None)
+        elif layout.condition == "R2":
+            if type(profile_or_none) is not FrozenRecallProfile or profile_or_none.layout is not layout: raise ManifestError("R2 profile does not match layout")
+            def make_tools() -> tuple[object, ExperimentQueryStore]:
+                opened = open_query_only_profile(profile_or_none, query_embedder_or_none)
+                return NormalizedRecallTools(profile_or_none, opened, clock, query_embedder_or_none, query_reranker_or_none), opened
+            delay_ms = profile_or_none.settings.service_delay_ms
+        elif layout.condition == "oracle":
+            if type(profile_or_none) is not FrozenRecallProfile or profile_or_none.layout is not layout or query_embedder_or_none is not None or query_reranker_or_none is not None: raise ManifestError("oracle backend combination is invalid")
+            def make_tools() -> tuple[object, ExperimentQueryStore]:
+                opened = open_query_only_profile(profile_or_none, None)
+                return OracleExactTools(profile_or_none, opened, clock), opened
+            delay_ms = profile_or_none.settings.service_delay_ms
+        else: raise ManifestError("unknown replay condition")
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port)); sock.listen(128)
+        except OSError as exc:
+            raise ManifestError("replay loopback bind failed") from exc
+        actual_port = sock.getsockname()[1]
+        created = threading.Event(); bootstrap: dict[str, object] = {}
+        def serve() -> None:
+            local_store: ExperimentQueryStore | None = None
+            try:
+                local_tools, local_store = make_tools()
+                mcp, catalog_hash = _create_app(core, local_tools, trace_sink, delay_ms)
+                local_server = uvicorn.Server(uvicorn.Config(mcp.streamable_http_app(), host=host, port=actual_port, log_level="critical", access_log=False))
+                bootstrap.update({"server": local_server, "store": local_store, "catalog": catalog_hash})
+                created.set()
+                asyncio.run(local_server.serve(sockets=[sock]))
+            except BaseException as exc:
+                bootstrap["error"] = exc; created.set()
+            finally:
+                if local_store is not None:
+                    local_store.close()
+        thread = threading.Thread(target=serve, daemon=True); thread.start()
+        if not created.wait(10): raise ManifestError("replay service startup timed out")
+        if "error" in bootstrap: raise ManifestError("replay service startup failed") from bootstrap["error"]
+        server = bootstrap.get("server")
+        store = bootstrap.get("store")
+        catalog_hash = bootstrap.get("catalog")
+        if type(server) is not uvicorn.Server or (store is not None and type(store) is not ExperimentQueryStore) or type(catalog_hash) is not str:
+            raise ManifestError("replay service bootstrap is malformed")
+        url = f"http://127.0.0.1:{actual_port}/mcp"; _run_async(_ready(url, catalog_hash))
+        versions = {"mcp": _package_version("mcp"), "uvicorn": _package_version("uvicorn"),
+                    "fastmcp": "mcp.server.fastmcp@" + _package_version("mcp")}
+        state = _ServiceState(layout, profile_or_none, clock, replay_registry.digest.sha256, catalog_hash, url, actual_port, server, sock, thread, core, store, trace_sink, True, versions)
+        return ReplayServiceHandle(state)
+    except BaseException:
+        if server is not None: server.should_exit = True
+        if thread is not None: thread.join(timeout=5)
+        if sock is not None:
+            try: sock.close()
+            except OSError: pass
+        core.close()
+        raise
+
+
+def write_mcp_config(service: ReplayServiceHandle, destination: Path) -> None:
+    state = service._state()
+    if not isinstance(destination, Path) or not destination.is_absolute() or destination.exists(): raise ManifestError("MCP config destination must be fresh")
+    for root in (state.layout.root, state.layout.agent_root, state.layout.builder_root, state.layout.service_root):
+        if destination.parent.resolve(strict=False).is_relative_to(root.resolve(strict=False)): raise ManifestError("MCP config destination is inside a replay root")
+    parent = destination.parent
+    if not parent.is_dir() or parent.is_symlink(): raise ManifestError("MCP config parent is unsafe")
+    data = f'[mcp_servers.replay]\nurl = "{state.url}"\n'.encode("utf-8")
+    try:
+        fd_parent = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(destination.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd_parent)
+            try:
+                os.write(fd, data); os.fsync(fd)
+                if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600: raise ManifestError("MCP config mode is unsafe")
+            finally: os.close(fd)
+            os.fsync(fd_parent)
+        finally: os.close(fd_parent)
+    except OSError as exc: raise ManifestError("unable to write safe MCP config") from exc

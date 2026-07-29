@@ -1,0 +1,401 @@
+"""Contract probes for the replay-facing MCP wrapper.
+
+The more adversarial lifecycle probes live alongside these small synthetic
+fixtures so the experiment package never depends on a user's local history.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+
+
+T0 = datetime(2026, 7, 21, 13, 27, 30, tzinfo=UTC)
+
+
+def test_replay_tool_module_exposes_closed_service_contract():
+    from session_recall.experiment.replay_tools import (
+        NormalizedRecallTools,
+        OracleExactTools,
+        ReplayServiceHandle,
+        ReplayTraceSink,
+        start_replay_service,
+        write_mcp_config,
+    )
+
+    assert all(value is not None for value in (
+        NormalizedRecallTools, OracleExactTools, ReplayTraceSink,
+        ReplayServiceHandle, start_replay_service, write_mcp_config,
+    ))
+
+
+def test_trace_sink_rejects_unsafe_and_noncanonical_events(tmp_path):
+    from session_recall.experiment.models import ManifestError
+    from session_recall.experiment.replay_tools import ReplayTraceSink
+
+    with pytest.raises(ManifestError):
+        ReplayTraceSink(tmp_path / "layout" / "trace.jsonl", forbidden_roots=(tmp_path / "layout",))
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl")
+    with pytest.raises(ManifestError):
+        sink.append({"start_ns": True})
+    sink.close()
+
+
+def test_r1_service_uses_the_prebound_socket_and_real_mcp_readiness(tmp_path):
+    """A real MCP client must initialize and list tools on the bound socket."""
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R1", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    handle = start_replay_service(layout, None, VirtualClock(T0), None, None,
+                                  ReplayToolRegistry().lock(), sink)
+    try:
+        async def smoke():
+            async with streamablehttp_client(handle.url, timeout=5) as (read, write, _):
+                async with ClientSession(read, write) as client:
+                    await client.initialize()
+                    tools = await client.list_tools()
+                    assert {tool.name for tool in tools.tools} == {
+                        "list_files", "read_file", "literal_search", "current_time", "replay_invoke"}
+                    response = await client.call_tool("list_files", {"area": "history"})
+                    assert response.isError is False
+                    assert "C01-H01" in response.content[0].text
+        import asyncio
+        asyncio.run(smoke())
+    finally:
+        handle.stop()
+
+
+def test_mcp_config_is_minimal_fresh_and_mode_0600(tmp_path):
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service, write_mcp_config
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+    import stat
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    with start_replay_service(layout, None, VirtualClock(T0), None, None,
+                              ReplayToolRegistry().lock(), sink) as handle:
+        target = tmp_path / "config" / "replay.toml"
+        target.parent.mkdir()
+        write_mcp_config(handle, target)
+        assert target.read_text() == f'[mcp_servers.replay]\nurl = "{handle.url}"\n'
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+        with pytest.raises(ManifestError):
+            write_mcp_config(handle, target)
+
+
+def test_r2_normalizes_real_recall_without_native_ids(tmp_path):
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.recall_profile import (
+        build_frozen_profile, open_query_only_profile, seal_profile,
+    )
+    from session_recall.experiment.replay_tools import NormalizedRecallTools
+    from tests.experiment.test_recall_profile import _Embedder, _Reranker, _r2, _settings
+
+    layout, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    frozen, _ = seal_profile(build_frozen_profile(layout, _settings(embedder), embedder, _Reranker(), lineage))
+    store = open_query_only_profile(frozen, embedder)
+    try:
+        tools = NormalizedRecallTools(frozen, store, VirtualClock(T0), embedder, None)
+        result = tools.search("prior context")
+        assert result and set(result[0]) == {
+            "evidence_id", "cursor", "source", "role", "snippet", "occurred_at", "when_human", "score"}
+        assert "session_id" not in repr(result)
+        assert "uuid" not in repr(result)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("host,port", [
+    ("localhost", 0), ("0.0.0.0", 0), ("::1", 0), ("127.0.0.1", True),
+    ("127.0.0.1", -1), ("127.0.0.1", 65536),
+])
+def test_service_rejects_every_non_loopback_or_non_exact_port(tmp_path, host, port):
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    with pytest.raises(ManifestError):
+        start_replay_service(layout, None, VirtualClock(T0), None, None,
+                             ReplayToolRegistry().lock(), sink, host=host, port=port)
+    sink.close()
+
+
+def test_condition_backend_combinations_are_closed_before_bind(tmp_path):
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R1", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    with pytest.raises(ManifestError):
+        start_replay_service(layout, object(), VirtualClock(T0), None, None,
+                             ReplayToolRegistry().lock(), sink)
+    with pytest.raises(ManifestError):
+        start_replay_service(layout, None, VirtualClock(T0), object(), None,
+                             ReplayToolRegistry().lock(), sink)
+    sink.close()
+
+
+def test_normalized_wrapper_rejects_unknown_native_mapping_and_degraded_embedder(tmp_path):
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.recall_profile import build_frozen_profile, open_query_only_profile, seal_profile
+    from session_recall.experiment.replay_tools import NormalizedRecallTools
+    from tests.experiment.test_recall_profile import _Embedder, _Reranker, _r2, _settings
+
+    layout, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    frozen, _ = seal_profile(build_frozen_profile(layout, _settings(embedder), embedder, _Reranker(), lineage))
+    store = open_query_only_profile(frozen, embedder)
+    try:
+        wrapper = NormalizedRecallTools(frozen, store, VirtualClock(T0), embedder)
+        with pytest.raises(ManifestError):
+            wrapper._map.resolve("codex", "not-admitted", "not-admitted")
+
+        class Broken(_Embedder):
+            def embed_query(self, query):
+                raise RuntimeError("backend is unavailable")
+        broken = Broken()
+        degraded = NormalizedRecallTools(frozen, store, VirtualClock(T0), broken)
+        with pytest.raises(ManifestError, match="degraded"):
+            degraded.search("prior context")
+    finally:
+        store.close()
+
+
+def test_trace_sink_is_identity_bound_and_never_accepts_a_copy(tmp_path):
+    import copy
+    from session_recall.experiment.models import ManifestError
+    from session_recall.experiment.replay_tools import ReplayTraceSink
+
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl")
+    clone = copy.copy(sink)
+    event = {"start_ns": 1, "end_ns": 1, "compute_ns": 0, "delay_ns": 0,
+             "tool": "x", "ok": True, "public_bytes": 0, "items": 0, "native": {}}
+    with pytest.raises(ManifestError):
+        clone.append(event)
+    sink.append(event)
+    sink.close()
+
+
+def test_config_rejects_symlink_and_forged_handle(tmp_path):
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service, write_mcp_config
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    with start_replay_service(layout, None, VirtualClock(T0), None, None,
+                              ReplayToolRegistry().lock(), sink) as handle:
+        config = tmp_path / "config"; config.mkdir()
+        link = config / "link.toml"; link.symlink_to(tmp_path / "outside.toml")
+        with pytest.raises(ManifestError):
+            write_mcp_config(handle, link)
+        handle.url = "http://evil.invalid/mcp"
+        target = config / "safe.toml"; write_mcp_config(handle, target)
+        assert "evil.invalid" not in target.read_text()
+
+
+def test_r2_and_oracle_publish_byte_identical_mcp_catalogs(tmp_path):
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.recall_profile import (
+        RecallProfileSettings, build_frozen_profile, seal_profile,
+    )
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+    from tests.experiment.test_recall_profile import _Embedder, _Reranker, _settings
+    from session_recall.experiment.lineage import build_corpus_lineage, verify_corpus_lineage
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    r1 = materialize_condition(locked, "R1", tmp_path / "r1")
+    r2 = materialize_condition(locked, "R2", tmp_path / "r2")
+    proof, digest = build_corpus_lineage(r1, r2)
+    embedder = _Embedder()
+    r2_profile, r2_layout = seal_profile(build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), verify_corpus_lineage(proof, digest)))
+    oracle = materialize_condition(locked, "oracle", tmp_path / "oracle")
+    oracle_profile, oracle_layout = seal_profile(build_frozen_profile(
+        oracle, RecallProfileSettings("0123456789abcdef0123456789abcdef01234567"), None, None, None))
+    clock = VirtualClock(T0)
+    r2_sink = ReplayTraceSink(tmp_path / "evaluator-r2" / "trace.jsonl", forbidden_roots=(r2_layout.root,))
+    oracle_sink = ReplayTraceSink(tmp_path / "evaluator-oracle" / "trace.jsonl", forbidden_roots=(oracle_layout.root,))
+    with start_replay_service(r2_layout, r2_profile, clock, embedder, None,
+                              ReplayToolRegistry().lock(), r2_sink) as r2_service:
+        with start_replay_service(oracle_layout, oracle_profile, clock, None, None,
+                                  ReplayToolRegistry().lock(), oracle_sink) as oracle_service:
+            assert r2_service.tool_schema_sha256 == oracle_service.tool_schema_sha256
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamablehttp_client
+            import asyncio
+            async def call_r2():
+                async with streamablehttp_client(r2_service.url, timeout=5) as (read, write, _):
+                    async with ClientSession(read, write) as client:
+                        await client.initialize()
+                        answer = await client.call_tool("search", {"query": "prior context"})
+                        assert answer.isError is False
+                        assert "session_id" not in answer.content[0].text
+                        assert "uuid" not in answer.content[0].text
+            asyncio.run(call_r2())
+
+
+def test_fixed_additive_delay_and_trace_separates_compute_from_delay(tmp_path):
+    """The same service delay applies to a successful and rejected call."""
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.recall_profile import build_frozen_profile, seal_profile
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
+    from tests.experiment.test_recall_profile import _Embedder, _Reranker, _r2, _settings
+    import asyncio, json
+
+    layout, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    profile, sealed = seal_profile(build_frozen_profile(
+        layout, _settings(embedder, service_delay_ms=15), embedder, _Reranker(), lineage))
+    trace_path = tmp_path / "evaluator" / "trace.jsonl"
+    sink = ReplayTraceSink(trace_path, forbidden_roots=(sealed.root,))
+    with start_replay_service(sealed, profile, VirtualClock(T0), embedder, None,
+                              ReplayToolRegistry().lock(), sink) as service:
+        async def calls():
+            async with streamablehttp_client(service.url, timeout=5) as (read, write, _):
+                async with ClientSession(read, write) as client:
+                    await client.initialize()
+                    assert (await client.call_tool("search", {"query": "prior context"})).isError is False
+                    assert (await client.call_tool("search", {"query": ""})).isError is False
+        asyncio.run(calls())
+    rows = [json.loads(line) for line in trace_path.read_text().splitlines() if '"tool":"search"' in line]
+    assert len(rows) == 2 and {row["ok"] for row in rows} == {True, False}
+    assert all(row["delay_ns"] >= 10_000_000 and row["compute_ns"] >= 0 for row in rows)
+
+
+def test_stop_is_idempotent_and_the_exact_port_is_immediately_reusable(tmp_path):
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+    import socket
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    handle = start_replay_service(layout, None, VirtualClock(T0), None, None, ReplayToolRegistry().lock(), sink)
+    port = handle.port
+    handle.stop(); handle.stop()
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind(("127.0.0.1", port))
+    finally:
+        probe.close()
+
+
+def test_trace_append_failure_invalidates_a_tool_call(tmp_path):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+    import asyncio
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    # Closing the evaluator descriptor before the model call simulates a trace
+    # write failure; it must not produce a usable successful result.
+    sink.close()
+    handle = start_replay_service(layout, None, VirtualClock(T0), None, None, ReplayToolRegistry().lock(), sink)
+    try:
+        async def call():
+            async with streamablehttp_client(handle.url, timeout=5) as (read, write, _):
+                async with ClientSession(read, write) as client:
+                    await client.initialize()
+                    result = await client.call_tool("list_files", {"area": "task"})
+                    assert result.isError is True
+        asyncio.run(call())
+    finally:
+        # stop observes the already-closed sink idempotently.
+        handle.stop()
+
+
+def test_normalized_human_time_uses_only_sealed_t0(tmp_path, monkeypatch):
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.recall_profile import build_frozen_profile, open_query_only_profile, seal_profile
+    from session_recall.experiment.replay_tools import NormalizedRecallTools
+    from tests.experiment.test_recall_profile import _Embedder, _Reranker, _r2, _settings
+    import time
+
+    layout, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    profile, _ = seal_profile(build_frozen_profile(layout, _settings(embedder), embedder, _Reranker(), lineage))
+    store = open_query_only_profile(profile, embedder)
+    try:
+        tools = NormalizedRecallTools(profile, store, VirtualClock(T0), embedder)
+        monkeypatch.setattr(time, "time", lambda: pytest.fail("host wall time"))
+        answer = tools.search("prior context")
+        assert answer and answer[0]["when_human"] == "2026-07-21 13:27 UTC (just now)"
+    finally:
+        store.close()
+
+
+def test_startup_bind_failure_closes_the_core_and_fifo_config_is_rejected(tmp_path):
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, start_replay_service, write_mcp_config
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+    import os, socket
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    held = socket.socket(socket.AF_INET, socket.SOCK_STREAM); held.bind(("127.0.0.1", 0)); held.listen(1)
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.jsonl", forbidden_roots=(layout.root,))
+    try:
+        with pytest.raises(ManifestError):
+            start_replay_service(layout, None, VirtualClock(T0), None, None,
+                                 ReplayToolRegistry().lock(), sink, port=held.getsockname()[1])
+    finally:
+        held.close(); sink.close()
+    sink2 = ReplayTraceSink(tmp_path / "evaluator-2" / "trace.jsonl", forbidden_roots=(layout.root,))
+    with start_replay_service(layout, None, VirtualClock(T0), None, None,
+                              ReplayToolRegistry().lock(), sink2) as handle:
+        destination = tmp_path / "config"; destination.mkdir()
+        fifo = destination / "replay.toml"; os.mkfifo(fifo)
+        with pytest.raises(ManifestError):
+            write_mcp_config(handle, fifo)
