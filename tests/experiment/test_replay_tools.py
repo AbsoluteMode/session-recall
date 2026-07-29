@@ -811,3 +811,34 @@ def test_r2_non_none_reranker_requires_and_accepts_its_exact_receipt(tmp_path):
     with start_replay_service(sealed, profile, VirtualClock(T0), embedder, reranker, registry, sink,
                               query_reranker_receipt=receipt, transport_receipt=transport) as service:
         assert service.ready
+
+
+@pytest.mark.parametrize("field, malformed", [
+    ("reranker_fingerprint", object()), ("embedding_fingerprint", object()),
+    ("settings", object()), ("layout", object()),
+])
+def test_preflight_normalizes_mutated_frozen_profile_fields_before_socket_or_sink_claim(tmp_path, monkeypatch, field, malformed):
+    """No corrupted nested profile member may escape as AttributeError."""
+    import session_recall.experiment.replay_tools as module
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.recall_profile import build_frozen_profile, seal_profile
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, preflight_replay_transport
+    from tests.experiment.test_recall_profile import _Embedder, _Reranker, _r2, _settings
+
+    layout, lineage = _r2(tmp_path); embedder = _Embedder()
+    profile, sealed = seal_profile(build_frozen_profile(layout, _settings(embedder), embedder, _Reranker(), lineage))
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.bin", forbidden_roots=(sealed.root,))
+    registry = ReplayToolRegistry().lock()
+    monkeypatch.setattr(module.socket, "socket", lambda *args, **kwargs: pytest.fail("corrupt preflight reached socket"))
+    original = getattr(profile, field)
+    object.__setattr__(profile, field, malformed)
+    try:
+        with pytest.raises(ManifestError):
+            preflight_replay_transport(sealed, profile, VirtualClock(T0), embedder, None, registry, sink)
+        # A failed validation owns neither the receipt nor the caller's sink.
+        sink._fd()
+        assert sink._capability not in module._PREFLIGHT_SINKS
+    finally:
+        object.__setattr__(profile, field, original)
+        sink.close()

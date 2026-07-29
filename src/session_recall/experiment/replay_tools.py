@@ -1229,17 +1229,33 @@ def preflight_replay_transport(layout: ConditionLayout, profile_or_none: FrozenR
     It deliberately does not bind or connect a socket.  The descriptor owns
     the immutable core/store/tools/app that ``start`` will serve verbatim.
     """
-    # Reranker receipt is part of the exact preflight, rather than an omitted
-    # optional assertion in the start path.
-    if (type(profile_or_none) is FrozenRecallProfile and profile_or_none.condition == "R2"
-            and profile_or_none.reranker_fingerprint.backend_kind != "none"):
-        _require_reranker_receipt(query_reranker_or_none, profile_or_none.reranker_fingerprint,
-                                  query_reranker_receipt)
-    delay = _validate_start_arguments(layout, profile_or_none, clock, query_embedder_or_none,
-                                      query_reranker_or_none, replay_registry, trace_sink, host, port)
-    if trace_sink._capability in _PREFLIGHT_SINKS or trace_sink._capability in _LIVE_SINKS:
-        raise ManifestError("trace sink already owns a preflight or live replay service")
-    trace_sink._fd()
+    # This is a public capability boundary: validate the complete frozen
+    # objects before dereferencing *any* nested profile member.  A frozen
+    # dataclass can still be corrupted through object.__setattr__, so its type
+    # alone is not an authorization to inspect its fingerprints or settings.
+    try:
+        if type(layout) is not ConditionLayout or not verify_layout_hash(layout):
+            raise ManifestError("replay layout is not sealed and verified")
+        if profile_or_none is not None:
+            if type(profile_or_none) is not FrozenRecallProfile or not verify_profile_hash(profile_or_none):
+                raise ManifestError("replay profile is not sealed and verified")
+        delay = _validate_start_arguments(layout, profile_or_none, clock, query_embedder_or_none,
+                                          query_reranker_or_none, replay_registry, trace_sink, host, port)
+        # Reranker receipt is part of the exact preflight, rather than an
+        # omitted optional assertion in the start path.  It is deliberately
+        # after the complete profile verification above.
+        if (type(profile_or_none) is FrozenRecallProfile and profile_or_none.condition == "R2"
+                and profile_or_none.reranker_fingerprint.backend_kind != "none"):
+            _require_reranker_receipt(query_reranker_or_none, profile_or_none.reranker_fingerprint,
+                                      query_reranker_receipt)
+        sink_capability = trace_sink._capability
+        if sink_capability in _PREFLIGHT_SINKS or sink_capability in _LIVE_SINKS:
+            raise ManifestError("trace sink already owns a preflight or live replay service")
+        trace_sink._fd()
+    except ManifestError:
+        raise
+    except Exception as exc:
+        raise ManifestError("invalid replay transport preflight") from exc
     core: LiteralReplay | None = None
     store: ExperimentQueryStore | None = None
     try:
