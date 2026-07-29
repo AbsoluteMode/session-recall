@@ -31,7 +31,7 @@ from ..index import index_corpus
 from ..models import Chunk
 from ..scope import project_label
 from ..store import Store, _COLS, _INT_COLS, sqlite3
-from ..transcripts import codex_file_header
+from ..transcripts import codex_file_header, iter_transcript_events
 from .bundle import ConditionLayout, _verify_layout_lock_binding, seal_layout, verify_layout_hash
 from .lineage import CorpusLineageProof, SourceRecord, VerifiedCorpusLineage, verify_corpus_lineage
 from .models import ManifestError, canonical_json_bytes, sha256_path
@@ -866,10 +866,26 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
             # Membership describes indexed chunks only.  Preserve the complete
             # Task3.5 proof record set as a separately sealed service member so
             # replay wrappers can account for raw-only transcript records too.
+            native_lineage: list[dict[str, object]] = []
+            for record in proof.records:
+                path = next((layout.service_root / relpath for relpath, item in relative_mapping.items()
+                             if item["artifact_id"] == record.artifact_id), None)
+                if path is None:
+                    raise ManifestError("complete lineage service source is absent")
+                source = "claude" if record.source_adapter == "claude-jsonl-v1" else "codex"
+                event = next((item for item in iter_transcript_events(path, source=source)
+                              if item.byte_offset == record.byte_offset and item.byte_len == record.byte_length), None)
+                if event is None or event.ts >= int(layout.t0.timestamp()):
+                    raise ManifestError("complete lineage native record is absent or post-T0")
+                native_lineage.append({**record.canonical(), "native": {
+                    "source": event.source, "session_id": event.session_id, "uuid": event.uuid,
+                    "role": event.role, "content": event.content, "occurred_at": event.timestamp,
+                    "turn_index": event.turn_index,
+                }})
             (layout.service_root / "LINEAGE.json").write_bytes(canonical_json_bytes({
                 "schema_version": 1,
                 "corpus_lineage_sha256": proof.corpus_lineage_sha256,
-                "records": [record.canonical() for record in proof.records],
+                "records": native_lineage,
             }))
             corpus_lineage = proof.corpus_lineage_sha256
             oracle_corpus = None

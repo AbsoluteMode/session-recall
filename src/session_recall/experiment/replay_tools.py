@@ -328,8 +328,9 @@ class _PublicMap:
                 or type(lineage["records"]) is not list or not lineage["records"]):
             raise ManifestError("sealed profile lineage is invalid")
         complete: dict[str, tuple[str, str, str]] = {}
+        lineage_native: dict[tuple[str, str, str], tuple[str, str, str, int]] = {}
         for record in lineage["records"]:
-            if type(record) is not dict or set(record) != {"cursor", "artifact_id", "evidence_id", "source_adapter", "byte_offset", "byte_length", "record_sha256"}:
+            if type(record) is not dict or set(record) != {"cursor", "artifact_id", "evidence_id", "source_adapter", "byte_offset", "byte_length", "record_sha256", "native"}:
                 raise ManifestError("sealed profile lineage record is invalid")
             cursor = record["cursor"]
             if (type(cursor) is not str or not _CURSOR.fullmatch(cursor) or cursor in complete
@@ -339,10 +340,25 @@ class _PublicMap:
                     or type(record["record_sha256"]) is not str or not _HASH.fullmatch(record["record_sha256"])):
                 raise ManifestError("sealed profile lineage record is invalid")
             complete[cursor] = (record["evidence_id"], record["source_adapter"], record["record_sha256"])
+            native = record["native"]
+            if (type(native) is not dict or set(native) != {"source", "session_id", "uuid", "role", "content", "occurred_at", "turn_index"}
+                    or native["source"] not in {"claude", "codex"} or native["role"] not in {"user", "assistant", "tool"}
+                    or any(type(native[name]) is not str or not native[name] for name in ("session_id", "uuid", "content", "occurred_at"))
+                    or type(native["turn_index"]) is not int or native["turn_index"] < 0):
+                raise ManifestError("sealed profile native lineage record is invalid")
+            try: occurred = datetime.fromisoformat(native["occurred_at"].replace("Z", "+00:00"))
+            except ValueError as exc: raise ManifestError("sealed profile native lineage time is invalid") from exc
+            if occurred.tzinfo is None or occurred.astimezone(UTC) >= profile.t0:
+                raise ManifestError("sealed profile native lineage is post-T0")
+            key = (native["source"], native["session_id"], native["uuid"])
+            mapped = (record["evidence_id"], cursor, native["role"], int(occurred.timestamp()))
+            if key in lineage_native:
+                raise ManifestError("duplicate native complete lineage identity")
+            lineage_native[key] = mapped
         if any(cursor not in complete or complete[cursor][0] != evidence for evidence, cursor in by_chunk.values()):
             raise ManifestError("profile membership is not a subset of complete lineage")
         self._complete = complete
-        native: dict[tuple[str, str, str], tuple[str, str, str, int]] = {}
+        native: dict[tuple[str, str, str], tuple[str, str, str, int]] = dict(lineage_native)
         try:
             rows = store.db.execute("SELECT id, source, session_id, uuid, role, text, ts FROM chunks ORDER BY id").fetchall()
         except Exception as exc:
