@@ -22,6 +22,7 @@ import secrets
 import stat
 import tempfile
 import unicodedata
+import weakref
 from typing import Any
 
 from .bundle import ConditionLayout, _verify_layout_lock_binding, verify_layout_hash
@@ -45,11 +46,12 @@ _PREVIEW_BYTES = 240
 _SCAN_BLOCK = 65536
 _SPEC_CAPABILITIES: dict[str, tuple["ReplayToolSpec", tuple[object, ...], tuple[tuple[bytes, object], ...], datetime]] = {}
 _REGISTRY_CAPABILITIES: dict[str, tuple["ReplayToolRegistry", tuple["ReplayToolSpec", ...], "ReplayRegistryDigest"]] = {}
-_CORE_CAPABILITIES: dict[str, tuple["LiteralReplay", "_CoreState"]] = {}
+_CORE_CAPABILITIES: dict[str, tuple[weakref.ReferenceType["LiteralReplay"], "_CoreState"]] = {}
 _PRIVATE_KEY = re.compile(r"(?:private|session|native|uuid|path|root|secret|token|credential|password|apikey)", re.I)
 _COMPACT_NATIVE = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")
 _PATH_TEXT = re.compile(r"(?:^|[\s\"'=(])(?:/[^\s\"']+|[A-Za-z]:\\[^\s\"']+|\\\\[^\s\"']+)")
 _SECRET_TEXT = re.compile(r"(?i)(?:\b(?:secret|password|credential|api[ _-]?key)\b|\bbearer\s+\S+|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|\bAKIA[0-9A-Z]{16}\b)")
+_OPENAI_SECRET = re.compile(r"(?i)(?<![A-Za-z0-9_-])sk-(?:[A-Za-z0-9]+-)+[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])")
 _RFC3339_TEXT = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b")
 
 
@@ -87,12 +89,25 @@ def _no_float(value: str) -> None:
 
 
 def _canonical_value(value: object, label: str) -> Any:
-    _exact_json_types(value, label)
     try:
+        _exact_json_types(value, label)
         data = canonical_json_bytes(value)
-    except (TypeError, ValueError) as exc:
+        return _strict_json(data, label)
+    except ManifestError:
+        raise
+    except Exception as exc:
         raise ManifestError(f"invalid {label} JSON value") from exc
-    return _strict_json(data, label)
+
+
+def _canonical_bytes(value: object, label: str) -> bytes:
+    """Canonicalize an already validated public value without leaking type errors."""
+    try:
+        _exact_json_types(value, label)
+        return canonical_json_bytes(value)
+    except ManifestError:
+        raise
+    except Exception as exc:
+        raise ManifestError(f"invalid {label} JSON value") from exc
 
 
 def _integer(value: object, label: str, maximum: int) -> int:
@@ -155,7 +170,7 @@ def _open_regular(root: Path, relpath: str) -> int:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
             os.close(current)
             current = child
-        final = os.open(relpath.split("/")[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current)
+        final = os.open(relpath.split("/")[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current)
         if not stat.S_ISREG(os.fstat(final).st_mode):
             os.close(final)
             raise ManifestError("replay path is not a regular file")
@@ -346,8 +361,14 @@ class ReplayRegistryDigest:
 
 
 def _spec_snapshot(spec: ReplayToolSpec) -> tuple[object, ...]:
-    return (spec.name, canonical_json_bytes(spec.input_schema), canonical_json_bytes(spec.output_schema),
-            spec.fixture_bytes, spec.fixture_sha256, spec.input_limit, spec.output_limit)
+    try:
+        return (spec.name, _canonical_bytes(spec.input_schema, "input schema"),
+                _canonical_bytes(spec.output_schema, "output schema"),
+                spec.fixture_bytes, spec.fixture_sha256, spec.input_limit, spec.output_limit)
+    except ManifestError:
+        raise
+    except Exception as exc:
+        raise ManifestError("invalid replay tool spec") from exc
 
 
 def _validate_tool_name(value: object) -> str:
@@ -420,7 +441,7 @@ def _validate_json_schema(value: object, schema: Any, label: str) -> None:
 
 def _fixture_pairs(spec: ReplayToolSpec) -> tuple[tuple[object, object], ...]:
     fixture = _strict_json(spec.fixture_bytes, "replay fixture")
-    if (canonical_json_bytes(fixture) != spec.fixture_bytes or type(fixture) is not dict
+    if (_canonical_bytes(fixture, "replay fixture") != spec.fixture_bytes or type(fixture) is not dict
             or set(fixture) != {"schema_version", "responses"} or fixture.get("schema_version") != 1
             or type(fixture.get("responses")) is not list or not fixture["responses"]
             or len(fixture["responses"]) > _MAX_FIXTURE_RESPONSES):
@@ -432,7 +453,7 @@ def _fixture_pairs(spec: ReplayToolSpec) -> tuple[tuple[object, object], ...]:
             raise ManifestError("invalid replay fixture")
         _validate_json_schema(item["input"], spec.input_schema, "fixture input")
         _validate_fixture_output(item["output"], spec.output_schema)
-        key = canonical_json_bytes(item["input"])
+        key = _canonical_bytes(item["input"], "fixture input")
         if key in seen:
             raise ManifestError("duplicate replay fixture input")
         seen.add(key)
@@ -490,21 +511,26 @@ def issue_replay_tool_spec(name: str, input_schema: object, output_schema: objec
 
 
 def _validate_spec_receipt(spec: object) -> ReplayToolSpec:
-    if type(spec) is not ReplayToolSpec:
-        raise ManifestError("invalid replay tool spec")
-    receipt = _SPEC_CAPABILITIES.get(spec.capability)
-    if receipt is None or receipt[0] is not spec or receipt[1] != _spec_snapshot(spec):
-        raise ManifestError("replay tool capability is not evaluator-issued")
-    _validate_tool_name(spec.name)
-    if type(spec.fixture_bytes) is not bytes or not _HASH.fullmatch(spec.fixture_sha256):
-        raise ManifestError("invalid replay fixture")
-    _validate_schema(spec.input_schema, "input")
-    _validate_schema(spec.output_schema, "output")
-    _integer(spec.input_limit, "input byte limit", _MAX_OUTPUT_BYTES)
-    _integer(spec.output_limit, "output byte limit", _MAX_OUTPUT_BYTES)
-    if type(spec.fixture_bytes) is not bytes or len(spec.fixture_bytes) > _MAX_FIXTURE_BYTES:
-        raise ManifestError("invalid replay fixture")
-    return spec
+    try:
+        if type(spec) is not ReplayToolSpec:
+            raise ManifestError("invalid replay tool spec")
+        receipt = _SPEC_CAPABILITIES.get(spec.capability)
+        if receipt is None or receipt[0] is not spec or receipt[1] != _spec_snapshot(spec):
+            raise ManifestError("replay tool capability is not evaluator-issued")
+        _validate_tool_name(spec.name)
+        if type(spec.fixture_bytes) is not bytes or not _HASH.fullmatch(spec.fixture_sha256):
+            raise ManifestError("invalid replay fixture")
+        _validate_schema(spec.input_schema, "input")
+        _validate_schema(spec.output_schema, "output")
+        _integer(spec.input_limit, "input byte limit", _MAX_OUTPUT_BYTES)
+        _integer(spec.output_limit, "output byte limit", _MAX_OUTPUT_BYTES)
+        if type(spec.fixture_bytes) is not bytes or len(spec.fixture_bytes) > _MAX_FIXTURE_BYTES:
+            raise ManifestError("invalid replay fixture")
+        return spec
+    except ManifestError:
+        raise
+    except Exception as exc:
+        raise ManifestError("invalid replay tool spec") from exc
 
 
 class ReplayToolRegistry:
@@ -529,12 +555,20 @@ class ReplayToolRegistry:
     def lock(self) -> "ReplayToolRegistry":
         if self._locked:
             return self
-        specs = tuple(self._specs[name] for name in sorted(self._specs))
-        rendered = [{"name": spec.name, "input_schema": spec.input_schema,
-                     "output_schema": spec.output_schema, "fixture_sha256": spec.fixture_sha256,
-                     "input_limit": spec.input_limit, "output_limit": spec.output_limit}
-                    for spec in specs]
-        self._digest = ReplayRegistryDigest(1, _sha(canonical_json_bytes({"schema_version": 1, "tools": rendered})))
+        try:
+            specs = tuple(self._specs[name] for name in sorted(self._specs))
+            for spec in specs:
+                _validate_spec_receipt(spec)
+            rendered = [{"name": spec.name, "input_schema": spec.input_schema,
+                         "output_schema": spec.output_schema, "fixture_sha256": spec.fixture_sha256,
+                         "input_limit": spec.input_limit, "output_limit": spec.output_limit}
+                        for spec in specs]
+            digest = ReplayRegistryDigest(1, _sha(_canonical_bytes({"schema_version": 1, "tools": rendered}, "replay registry")))
+        except ManifestError:
+            raise
+        except Exception as exc:
+            raise ManifestError("invalid replay registry") from exc
+        self._digest = digest
         self._locked_specs = specs
         self._locked = True
         self._capability = secrets.token_urlsafe(32)
@@ -604,7 +638,7 @@ def _public_value(value: object, *, bound: _BoundLayout, timestamps_must_be_cloc
         labels = (bound.case_id.casefold(), "r0", "r1", "r2", "oracle")
         if ((timestamps_must_be_clock is not None and ("/" in value or "\\" in value))
                 or _PATH_TEXT.search(value) or _UUID.search(value) or _COMPACT_NATIVE.search(value)
-                or _SECRET_TEXT.search(value) or _PRIVATE_KEY.search(normalized)
+                or _SECRET_TEXT.search(value) or _OPENAI_SECRET.search(value) or _PRIVATE_KEY.search(normalized)
                 or any(re.search(rf"(?i)(?<![a-z0-9]){re.escape(label)}(?![a-z0-9])", value) for label in labels)
                 or any(marker.casefold() in folded for marker in bound.private_markers)):
             raise ManifestError("replay result leaks private data")
@@ -637,6 +671,25 @@ def _expand_clock(value: object, stamp: str) -> object:
     return value
 
 
+def _close_snapshots(snapshots: dict[tuple[str, str], object]) -> None:
+    for handle in snapshots.values():
+        try:
+            handle.close()
+        except Exception:
+            # Cleanup must continue across every anonymous descriptor; the
+            # original construction error is more useful than a close error.
+            pass
+
+
+def _dispose_core(capability: str, expected: weakref.ReferenceType["LiteralReplay"]) -> None:
+    """Remove one exact core receipt and close its private snapshot handles."""
+    receipt = _CORE_CAPABILITIES.get(capability)
+    if receipt is None or receipt[0] is not expected:
+        return
+    _CORE_CAPABILITIES.pop(capability, None)
+    _close_snapshots(receipt[1].snapshots)
+
+
 class LiteralReplay:
     """Bounded literal operations over a sealed condition snapshot."""
 
@@ -646,12 +699,13 @@ class LiteralReplay:
         self._bound = state.bound
         self._registry = None
         self._closed = False
-        _CORE_CAPABILITIES[capability] = (self, state)
+        reference = weakref.ref(self, lambda ref, cap=capability: _dispose_core(cap, ref))
+        _CORE_CAPABILITIES[capability] = (reference, state)
 
     def _state(self) -> _CoreState:
         capability = getattr(self, "_capability", None)
         receipt = _CORE_CAPABILITIES.get(capability) if type(capability) is str else None
-        if receipt is None or receipt[0] is not self or type(receipt[1]) is not _CoreState:
+        if receipt is None or receipt[0]() is not self or type(receipt[1]) is not _CoreState:
             raise ManifestError("replay core capability is not evaluator-issued")
         return receipt[1]
 
@@ -663,16 +717,12 @@ class LiteralReplay:
             if getattr(self, "_closed", False) is True:
                 return
             raise ManifestError("replay core capability is not evaluator-issued")
-        if receipt[0] is not self:
+        if receipt[0]() is not self:
             raise ManifestError("cannot close another replay core")
         # Remove the exact capability before closing descriptors, so re-entrant
         # or post-close calls cannot observe a partly disposed state.
-        _CORE_CAPABILITIES.pop(capability)
-        try:
-            for handle in receipt[1].snapshots.values():
-                handle.close()
-        finally:
-            self._closed = True
+        _dispose_core(capability, receipt[0])
+        self._closed = True
 
     def __enter__(self) -> "LiteralReplay":
         self._state()
@@ -755,7 +805,6 @@ class LiteralReplay:
         if end == 0:
             raise ManifestError("read byte limit cannot include one complete UTF-8 code point")
         text = data[:end].decode("utf-8")
-        _public_value(text, bound=state.bound)
         end_byte = start_byte + end
         return ReplayRead(1, entry.evidence_id, entry.path, text, start_byte, end_byte,
                           end_byte == entry.size, None if end_byte == entry.size else end_byte)
@@ -805,11 +854,10 @@ class LiteralReplay:
                                 if len(items) >= limit or len(canonical_json_bytes(candidate)) > _MAX_OUTPUT_BYTES:
                                     next_ordinal = ordinal
                                     break
-                                # Evidence IDs and paths were admitted from the sealed
-                                # public artifact map.  Only the preview is newly
-                                # derived from fixture bytes and therefore needs the
-                                # leak screen here.
-                                _public_value(preview, bound=state.bound)
+                                # This is a bounded literal excerpt from an already
+                                # sealed/sanitized corpus file, not a registry result.
+                                # Keep it byte-faithful: corpus text may legitimately
+                                # discuss paths, tokens, roots, or native sessions.
                                 items.append(item)
                             ordinal += 1
                         offset = data.find(needle, offset + 1)
@@ -1012,8 +1060,7 @@ def _snapshot_entries(bound: _BoundLayout, entries: tuple[_FileEntry, ...]) -> d
                 os.close(source)
         return snapshots
     except BaseException:
-        for handle in snapshots.values():
-            handle.close()
+        _close_snapshots(snapshots)
         raise
 
 
@@ -1043,17 +1090,27 @@ def build_replay_core(layout: ConditionLayout, clock: VirtualClock, registry: Re
     registry._validate_locked()
     bound = _bound_layout(layout)
     entries = _load_entries(bound, Path(str(layout.locked_root)))
-    snapshots = _snapshot_entries(bound, entries)
+    # All registry receipts and T0 bindings are checked before opening any
+    # payload descriptor.  A bad tool setup must never allocate a snapshot.
     specs = _runtime_specs(registry, bound.t0)
-    snapshot = _sha(canonical_json_bytes({
-        "layout": bound.layout_control_sha256,
-        "entries": [{"area": item.area, "evidence_id": item.evidence_id, "path": item.path,
-                     "size": item.size, "sha256": item.sha256, "device": item.device, "inode": item.inode,
-                     "mtime_ns": item.mtime_ns} for item in entries],
-        "registry": registry.digest.sha256,
-        "clock": _stamp(bound.t0),
-    }))
-    by_area = {area: tuple(entry for entry in entries if entry.area == area) for area in _AREAS}
-    state = _CoreState(bound, entries, by_area, snapshots, specs, registry.digest,
-                       snapshot, secrets.token_bytes(32))
-    return LiteralReplay(state)
+    registry_digest = registry.digest
+    snapshots: dict[tuple[str, str], object] = {}
+    try:
+        snapshots = _snapshot_entries(bound, entries)
+        snapshot = _sha(_canonical_bytes({
+            "layout": bound.layout_control_sha256,
+            "entries": [{"area": item.area, "evidence_id": item.evidence_id, "path": item.path,
+                         "size": item.size, "sha256": item.sha256, "device": item.device, "inode": item.inode,
+                         "mtime_ns": item.mtime_ns} for item in entries],
+            "registry": registry_digest.sha256,
+            "clock": _stamp(bound.t0),
+        }, "replay snapshot"))
+        by_area = {area: tuple(entry for entry in entries if entry.area == area) for area in _AREAS}
+        state = _CoreState(bound, entries, by_area, snapshots, specs, registry_digest,
+                           snapshot, secrets.token_bytes(32))
+        core = LiteralReplay(state)
+        snapshots = {}
+        return core
+    except BaseException:
+        _close_snapshots(snapshots)
+        raise

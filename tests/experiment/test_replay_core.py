@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+import gc
 import json
 import os
 import base64
 from pathlib import Path
 import subprocess
 import time
+import weakref
 
 import pytest
 
@@ -232,7 +234,7 @@ def test_registry_enforces_schema_size_clock_and_leak_rules(tmp_path):
     "/private/root/file", r"C:\\private\\root", "native_session_id",
     "00000000-0000-4000-8000-000000000000", "0123456789abcdef0123456789abcdef",
     "REAL_SECRET", "Bearer eyJhbGciOiJIUzI1NiJ9.payload", "C01", "r1", "ORACLE",
-    "2026-07-21T13:27:29Z",
+    "2026-07-21T13:27:29Z", "sk-proj-ABCDEF123456",
 ])
 def test_every_private_string_family_is_rejected_from_fixture_output(tmp_path, leak):
     from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core, issue_replay_tool_spec
@@ -423,3 +425,105 @@ def test_core_close_is_idempotent_isolated_and_disposes_snapshots(tmp_path):
         assert managed.list_files("history").items
     with pytest.raises(ManifestError, match="capability"):
         managed.list_files("history")
+
+
+def test_literal_corpus_text_is_byte_faithful_even_when_it_mentions_sensitive_words(tmp_path):
+    message = "continue this session using src/path.py and token root"
+    payload = (b'{"recorded_at":"2026-07-21T13:27:29Z","timestamp":"2026-07-21T13:27:29Z",'
+               b'"type":"event_msg","payload":{"message":"' + message.encode() + b'","type":"user_message"}}\n')
+    core = _core(tmp_path, history_bytes=payload)
+    path = core.list_files("history").items[0]["path"]
+    assert message in core.read_file("history", path).text
+    assert core.search_text("history", "src/path.py").items[0]["preview"] == 'src/path.py and token root","type":"user_message"}}\n'
+
+
+def test_open_regular_rejects_fifo_and_parent_race_without_blocking(tmp_path, monkeypatch):
+    from session_recall.experiment.replay_core import _open_regular
+
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    started = time.monotonic()
+    with pytest.raises(ManifestError, match="regular|unsafe"):
+        _open_regular(tmp_path, "fifo")
+    assert time.monotonic() - started < 1
+
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    target = parent / "archive"
+    target.write_text("safe")
+    real_open = os.open
+
+    def replace_final(name, flags, *args, **kwargs):
+        if name == "archive" and kwargs.get("dir_fd") is not None:
+            target.unlink()
+            os.mkfifo(target)
+        return real_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", replace_final)
+    with pytest.raises(ManifestError, match="regular|unsafe"):
+        _open_regular(tmp_path, "parent/archive")
+
+
+def test_registry_validation_is_manifest_only_and_precedes_snapshot_creation(tmp_path, monkeypatch):
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core, issue_replay_tool_spec
+
+    nested_unserializable = {"type": "object", "properties": {"x": {"type": object()}},
+                             "required": ["x"], "additionalProperties": False}
+    with pytest.raises(ManifestError):
+        issue_replay_tool_spec("external.bad", nested_unserializable, {"type": "string"}, b"{}", 16, 16,
+                               clock=VirtualClock(T0))
+
+    responses = [{"input": {"key": str(index)}, "output": {"value": "ok"}} for index in range(1001)]
+    with pytest.raises(ManifestError, match="fixture"):
+        issue_replay_tool_spec(
+            "external.too_many",
+            {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"], "additionalProperties": False},
+            {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"], "additionalProperties": False},
+            canonical_json_bytes({"schema_version": 1, "responses": responses}), 64, 64, clock=VirtualClock(T0),
+        )
+
+    layout = _layout(tmp_path)
+    called = False
+
+    def no_snapshot(*args, **kwargs):
+        nonlocal called
+        called = True
+        pytest.fail("wrong tool receipt allocated a snapshot")
+
+    monkeypatch.setattr("session_recall.experiment.replay_core._snapshot_entries", no_snapshot)
+    with pytest.raises(ManifestError, match="receipt clock"):
+        build_replay_core(layout, VirtualClock(T0), ReplayToolRegistry().register(_spec(clock=VirtualClock(T0 + timedelta(seconds=1)))).lock())
+    assert called is False
+
+
+def test_clock_and_builtin_subclasses_fail_closed(tmp_path):
+    from datetime import timezone
+    from session_recall.experiment.replay_core import ReplayToolRegistry, build_replay_core, issue_replay_tool_spec
+
+    layout = _layout(tmp_path)
+    for bad in (datetime(2026, 7, 21, 13, 27, 30), datetime(2026, 7, 21, 13, 27, 30, tzinfo=timezone(timedelta(0), "GMT"))):
+        with pytest.raises(ManifestError, match="clock"):
+            build_replay_core(layout, VirtualClock(bad), ReplayToolRegistry().lock())
+
+    class StringSubclass(str):
+        pass
+
+    bad_schema = {"type": "object", "properties": {"key": {"type": StringSubclass("string")}},
+                  "required": ["key"], "additionalProperties": False}
+    with pytest.raises(ManifestError):
+        issue_replay_tool_spec("external.subclass", bad_schema, {"type": "string"}, b"{}", 16, 16,
+                               clock=VirtualClock(T0))
+
+
+def test_abandoned_core_weakref_cleanup_closes_snapshots(tmp_path):
+    from session_recall.experiment.replay_core import _CORE_CAPABILITIES
+
+    core = _core(tmp_path)
+    capability = core._capability
+    state = _CORE_CAPABILITIES[capability][1]
+    reference = weakref.ref(core)
+    del core
+    gc.collect()
+    assert reference() is None
+    assert capability not in _CORE_CAPABILITIES
+    assert all(handle.closed for handle in state.snapshots.values())
