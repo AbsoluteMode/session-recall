@@ -43,11 +43,12 @@
 - `src/session_recall/experiment/provenance.py` — RFC 3339 parsing, dual-time validation, and streamed JSONL causal cuts.
 - `src/session_recall/experiment/bundle.py` — allowlist audit, immutable bundle lock, and R0/R1/R2/oracle filesystem materialization.
 - `src/session_recall/experiment/lineage.py` — stable evidence/source-record mapping and path-independent R1/R2 corpus-lineage proofs.
-- `src/session_recall/experiment/recall_profile.py` — writable profile build, immutable sealing, query-only Session Recall serving, and opaque evidence normalization.
-- `src/session_recall/experiment/replay_tools.py` — virtual clock plus allowlisted repository/raw-history/record-replay MCP tools.
+- `src/session_recall/experiment/recall_profile.py` — writable profile build, immutable sealing, membership proofs, and query-only Session Recall access.
+- `src/session_recall/experiment/replay_core.py` — virtual clock plus allowlisted repository/raw-history and record/replay primitives.
+- `src/session_recall/experiment/replay_tools.py` — normalized Recall/oracle tools, streamable-HTTP MCP lifecycle, and evaluator traces.
 - `src/session_recall/experiment/runner.py` — pinned Codex command construction, isolation preflight, deadline controller, event capture, and report probe.
 - `src/session_recall/experiment/scoring.py` — deterministic treatment masking, report parsing, ledger scoring, and readiness result.
-- `src/session_recall/experiment/cli.py` — `audit`, `lock`, `materialize`, `preflight`, and `run` subcommands.
+- `src/session_recall/experiment/cli.py` — `audit`, `lock`, `materialize`, `prove-lineage`, profile, `preflight`, and `run` subcommands.
 - `src/session_recall/experiment/report.schema.json` — the fixed readiness-report JSON schema.
 - `tests/experiment/` — behavior tests for each module.
 - `tests/fixtures/experiment/` — hand-written synthetic causal bundles only.
@@ -622,12 +623,12 @@ and raw-history artifacts, with opaque IDs and hashes but no gold labels or
 semantic answer. Store the native-session-to-opaque mapping separately in
 `builder_root`; it is consumed by the service wrapper and is never readable by
 the agent. Apply read-only modes to `agent_root` immediately. Do not make
-`builder_root` or `service_root` immutable until Task 4 has finished indexing.
+`builder_root` or `service_root` immutable until Task 4A has finished indexing.
 
 `materialize_condition` immediately seals R0/R1 because they need no profile:
 it removes write bits from the complete condition layout and writes canonical
 `LAYOUT.json` with condition, manifest/lock hash, per-file hashes, and
-`profile_hash=null`. R2/oracle remain explicitly `sealed=false` until Task 4.
+`profile_hash=null`. R2/oracle remain explicitly `sealed=false` until Task 4A.
 `seal_layout` for those conditions requires the sealed profile hash and
 includes it in `LAYOUT.json`. `seal_layout` also returns an evaluator-side
 `seal_sha256` over the exact canonical `LAYOUT.json` bytes.
@@ -759,7 +760,7 @@ happen to be visible in one condition may choose the evidence ID.
 
 Propagate `case_id`, `t0`, and `prompt_sha256` through the locked and
 materialized dataclasses and seals. `VirtualClock` remains an input value, but
-Task 4 must reject it unless it equals the sealed `T0`.
+Task 4B must reject it unless it equals the sealed `T0`.
 
 - [ ] **Step 4: Implement and verify `CorpusLineageProof`**
 
@@ -795,34 +796,32 @@ git add src/session_recall/experiment/models.py \
 git commit -m "feat(experiment): seal replay corpus lineage"
 ```
 
-### Task 4: Sealed Session Recall/oracle profiles and condition-neutral replay service
+Do not start Task 4A until Task 3.5 has its own implementation report, scoped
+review, fixes, and passing verification. Tasks 4A, 4B, and 4C are strictly
+sequential; dispatch exactly one implementation agent and one subsequent
+review cycle for each task.
+
+### Task 4A: Self-contained profiles, membership proofs, and query-only sealing
 
 **Files:**
 - Create: `src/session_recall/experiment/recall_profile.py`
-- Create: `src/session_recall/experiment/replay_tools.py`
 - Modify: `src/session_recall/index.py`
 - Create: `tests/experiment/test_recall_profile.py`
-- Create: `tests/experiment/test_replay_tools.py`
 - Modify: `tests/test_index.py`
 
 **Interfaces:**
 - Consumes: the Task 3.5 `ConditionLayout` and `VerifiedCorpusLineage`, plus
-  the existing `Store`, `index_corpus`, `Recall`, and time-formatting code.
+  the existing `Store` and `index_corpus`.
 - Produces: `EmbeddingFingerprint`, `RerankerFingerprint`,
   `EmbeddingBackend`, `RerankerBackend`, `CorpusRoots`, `Indexer`,
   `ExperimentBuildStore`, `ExperimentQueryStore`, `FrozenRecallProfile`,
-  `BuiltRecallProfile`, `ChunkMembership`, `ReplayToolRegistry`,
-  `ReplayTraceSink`, `ReplayServiceHandle`,
+  `BuiltRecallProfile`, `ChunkMembership`,
   `production_index_adapter(store, embedder, roots)`,
   `build_frozen_profile(layout, settings, embedder_or_none,
   reranker_or_none, verified_lineage_or_none,
   indexer=production_index_adapter)`,
   `seal_profile(profile) -> (FrozenRecallProfile, ConditionLayout)`,
   `open_query_only_profile(profile, query_embedder_or_none)`,
-  `start_replay_service(layout, profile_or_none, clock,
-  query_embedder_or_none, query_reranker_or_none, replay_registry, trace_sink,
-  host="127.0.0.1", port=0)`,
-  `write_mcp_config(service, destination)`, and
   `verify_profile_hash(profile)`.
 - `BuiltRecallProfile` is writable and cannot be served.
   `FrozenRecallProfile` records condition, `T0`, corpus-lineage, index and
@@ -878,7 +877,7 @@ index_corpus(
 )
 ```
 
-Task 4 adds keyword-only `embed_fingerprint: str | None = None` and
+Task 4A adds keyword-only `embed_fingerprint: str | None = None` and
 `strict: bool = False` to `index_corpus`. The default preserves production
 fingerprints and best-effort per-file behavior. `strict=True` finishes the
 current file rollback, then raises if any selected file failed or if the final
@@ -895,6 +894,11 @@ Write separate oracle tests with `embedder=None` and an indexer spy that raises
 if called. Oracle creates `oracle-exact-v1`, never creates a vec table, and
 rejects any embedding or reranker other than the explicit `none`
 fingerprints. R0/R1 reject profile construction.
+
+Add the failing membership/no-orphan tests specified in Step 3: missing or
+extra chunk membership, orphan/missing vec or FTS rows, an unadmitted file,
+wrong byte range, ambiguous native reference, prompt/T0/post-`T0` membership,
+and a valid tool-only record that intentionally produces no chunk.
 
 Unit tests use a deterministic in-process backend with no socket capability.
 Phase-B R2 may use only a pinned loopback backend after a read-only preflight
@@ -957,9 +961,9 @@ build rejects unless:
 An admitted tool-only record may produce no chunk. It remains part of corpus
 lineage and may be reachable through literal `grep`.
 
-- [ ] **Step 4: Implement profile sealing and query-only SQLite**
+- [ ] **Step 4: Write failing profile-seal and query-only SQLite tests**
 
-`seal_profile` accepts only a complete unsealed build with no open writer. It
+Specify that `seal_profile` accepts only a complete unsealed build with no open writer. It
 writes canonical `PROFILE.json` containing hashes and non-path metadata,
 fsyncs the files and containing directories, recursively removes write bits,
 and computes an evaluator-side external `profile_sha256` over the canonical
@@ -971,7 +975,8 @@ profile and the new sealed layout value, and immediately verifies both
 external roots of trust. Re-sealing, a missing membership table, an open WAL,
 or a nonfresh/incomplete service root fails.
 
-`ExperimentQueryStore` does not call the production `Store` constructor. It:
+Specify that `ExperimentQueryStore` does not call the production `Store`
+constructor. It:
 
 - URI-quotes the exact DB path and opens it with
   `uri=True`, `mode=ro&immutable=1`;
@@ -987,7 +992,65 @@ dimension-mismatched query backend; all fail. A single-byte mutation of DB,
 corpus, membership, `PROFILE.json`, or file mode fails external profile/layout
 verification even if an internal JSON hash map is rewritten.
 
-- [ ] **Step 5: Lock the `literal-raw-v1` file API**
+- [ ] **Step 5: Run the new seal/query tests and verify RED**
+
+Run:
+`PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_recall_profile.py -q`
+
+Expected: build/membership tests pass while the unimplemented seal/query-only
+tests fail for the intended reason.
+
+- [ ] **Step 6: Implement profile sealing and query-only SQLite**
+
+Implement the exact seal, external profile inventory, layout handoff,
+immutable URI connection, physical dimension check, no-commit close, and
+auxiliary-file rejection specified in Step 4.
+
+- [ ] **Step 7: Run Task 4A profile and production-storage regressions**
+
+Run:
+
+```bash
+PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest \
+  tests/experiment/test_recall_profile.py \
+  tests/experiment/test_lineage.py \
+  tests/test_index.py \
+  tests/test_store.py \
+  tests/test_embed.py \
+  tests/test_transcripts.py -q
+```
+
+Expected: all selected tests pass.
+
+- [ ] **Step 8: Commit Task 4A**
+
+```bash
+git add src/session_recall/experiment/recall_profile.py \
+  src/session_recall/index.py \
+  tests/experiment/test_recall_profile.py \
+  tests/test_index.py
+git commit -m "feat(experiment): build sealed recall profiles"
+```
+
+Do not start Task 4B until Task 4A has its own implementation report, scoped
+review, fixes, and passing verification. Task 4B does not modify any Task 4A
+file.
+
+### Task 4B: `literal-raw-v1`, virtual clock, and record/replay core
+
+**Files:**
+- Create: `src/session_recall/experiment/replay_core.py`
+- Create: `tests/experiment/test_replay_core.py`
+
+**Interfaces:**
+- Consumes: Task 3.5 `ConditionLayout`, `VirtualClock`, and the sealed
+  condition artifact/source maps.
+- Produces: `LiteralReplay`, `ReplayToolSpec`, `ReplayToolRegistry`,
+  `ReplayRegistryDigest`, `build_replay_core(layout, clock, registry)`,
+  and condition-neutral result envelopes for `list_files`, `read_file`,
+  `search_text`, `current_time`, and pure record/replay calls.
+
+- [ ] **Step 1: Write failing `literal-raw-v1` file API tests**
 
 All conditions receive no-shell repository/task file tools. Only R1 may select
 the `history` area:
@@ -1021,7 +1084,98 @@ that the implementation never invokes `rg`, `jq`, or a shell. The v1
 treatment is documented as list/read/literal-search; no unspecified `jq`
 semantics are claimed.
 
-- [ ] **Step 6: Add normalized Recall/oracle, clock, and parity tests**
+- [ ] **Step 2: Run replay-core tests and verify RED**
+
+Run:
+`PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_replay_core.py -q`
+
+Expected: import fails because `replay_core.py` does not exist.
+
+- [ ] **Step 3: Implement the exact file contract**
+
+Implement the closed areas, descriptor-relative no-follow reads, strict UTF-8
+byte paging, literal search, deterministic ordering, pagination, and total
+input/output limits specified in Step 1. The core returns typed canonical
+result objects; it does not import FastMCP, bind a port, construct Recall, or
+write evaluator traces.
+
+- [ ] **Step 4: Write failing virtual-clock/record-replay registry tests**
+
+`build_replay_core` rejects a `VirtualClock` not exactly equal to the sealed
+layout `T0`. `current_time` returns that `T0` in canonical UTC. Every
+model-visible timestamp produced by a record/replay handler comes from the
+same clock; host monotonic time is allowed only as an injected evaluator
+measurement dependency and host wall-clock functions are poisoned in tests.
+
+`ReplayToolRegistry` is a prelocked closed registry of pure record/replay
+handlers with tool name, canonical input/output JSON schemas, fixture hash,
+and declared byte limits. Registration rejects shell, mutation, credential,
+production, host-clock, arbitrary filesystem, and network capabilities.
+Canonical registry bytes produce `ReplayRegistryDigest`; Task 4C and Task 5
+require the same digest across R0/R1/R2 for one case.
+
+Tests prove deterministic registry hashing, unknown/duplicate tool rejection,
+strict schema and size enforcement, no mutation of fixtures, virtual-clock
+timestamps, and no leakage of absolute paths, secrets, condition labels, case
+labels, or native session references.
+
+- [ ] **Step 5: Run registry/clock tests and verify RED**
+
+Run:
+`PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_replay_core.py -q`
+
+Expected: literal file tests pass while the unimplemented clock/registry tests
+fail for the intended reason.
+
+- [ ] **Step 6: Implement virtual-clock and record/replay registry core**
+
+Implement exact `T0` validation, canonical `current_time`, pure handler
+execution, schema/fixture/byte enforcement, and deterministic registry digest
+specified in Step 4.
+
+- [ ] **Step 7: Run Task 4B tests**
+
+Run:
+
+```bash
+PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest \
+  tests/experiment/test_replay_core.py \
+  tests/experiment/test_bundle.py \
+  tests/experiment/test_lineage.py -q
+```
+
+Expected: all selected tests pass.
+
+- [ ] **Step 8: Commit Task 4B**
+
+```bash
+git add src/session_recall/experiment/replay_core.py \
+  tests/experiment/test_replay_core.py
+git commit -m "feat(experiment): add deterministic replay core"
+```
+
+Do not start Task 4C until Task 4B has its own implementation report, scoped
+review, fixes, and passing verification. Task 4C consumes but does not modify
+Task 4A or Task 4B files.
+
+### Task 4C: Normalized Recall/oracle MCP service and evaluator traces
+
+**Files:**
+- Create: `src/session_recall/experiment/replay_tools.py`
+- Create: `tests/experiment/test_replay_tools.py`
+
+**Interfaces:**
+- Consumes: Task 4A `FrozenRecallProfile`/`ExperimentQueryStore`, Task 4B
+  `LiteralReplay`/`ReplayToolRegistry`, existing `Recall`, and time-formatting
+  code.
+- Produces: `NormalizedRecallTools`, `OracleExactTools`, `ReplayTraceSink`,
+  `ReplayServiceHandle`,
+  `start_replay_service(layout, profile_or_none, clock,
+  query_embedder_or_none, query_reranker_or_none, replay_registry, trace_sink,
+  host="127.0.0.1", port=0)`, and
+  `write_mcp_config(service, destination)`.
+
+- [ ] **Step 1: Write failing normalized Recall/oracle parity tests**
 
 R2 and oracle expose exactly the same tool names, descriptions, input schemas,
 and output schemas: `search`, `expand`, `step`, `grep`, and
@@ -1056,11 +1210,11 @@ table. Its navigation and literal grep use the same opaque record cursors as
 its search results. Both engines enforce the same fixed *additive* delay on
 every success and error; total compute latency is still measured separately.
 
-`current_time` returns sealed `T0` exactly. Service start rejects a
-`VirtualClock` not equal to layout/profile `T0`. `when_human`,
-recent-session labels, and allowlisted record/replay fixture timestamps all
-use that clock, never `time.time()`. Host monotonic time is permitted only for
-evaluator-side duration and delay measurements.
+The normalized wrapper consumes the already-validated Task 4B clock.
+`when_human` and recent-session labels use its sealed `T0`, never
+`time.time()`. Tests poison host wall time and prove R2/oracle render identical
+human-time fields for identical source times. Host monotonic time is permitted
+only for evaluator-side duration and enforced-delay measurements.
 
 The service combination is strict before binding:
 
@@ -1072,12 +1226,25 @@ The service combination is strict before binding:
   `degraded` fallback marks the call/run invalid rather than silently changing
   R2 into FTS-only retrieval.
 
-- [ ] **Step 7: Implement the loopback MCP lifecycle and evaluator traces**
+- [ ] **Step 2: Run normalized-tool tests and verify RED**
 
-`ReplayToolRegistry` is a prelocked registry of pure record/replay handlers and
-their JSON-schema/fixture hashes. It cannot add shell, mutation, host-clock,
-credential, production, or arbitrary-network tools. The same registry digest
-is required across R0/R1/R2 for one case.
+Run:
+`PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_replay_tools.py -q`
+
+Expected: import fails because `replay_tools.py` does not exist.
+
+- [ ] **Step 3: Implement normalized R2/oracle tools**
+
+Implement the public evidence/cursor mapping, native-reference isolation,
+strict condition/backend combinations, query-failure invalidation,
+`oracle-exact-v1`, identical R2/oracle tool catalog, and fixed additive delay
+specified in Step 1. Reuse Task 4B file/current-time/record-replay primitives;
+do not duplicate their path, schema, clock, or registry validation.
+
+- [ ] **Step 4: Write failing loopback lifecycle, config, and trace tests**
+
+Before binding, the service verifies the Task 4B registry digest against the
+locked case configuration. It never mutates or extends that registry.
 
 `ReplayTraceSink` is an evaluator-only append sink supplied by the controller.
 It records monotonic start/stop, enforced delay, byte counts, normalized public
@@ -1119,13 +1286,30 @@ call, one R2 call, graceful stop, and immediate port reuse. Add rejected-bind,
 wrong-condition/backend, config-leak, trace-isolation, fixed-additive-delay,
 and post-stop hash-verification tests.
 
-- [ ] **Step 8: Run Task 4 plus broad production regressions**
+- [ ] **Step 5: Run lifecycle tests and verify RED**
+
+Run:
+`PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_replay_tools.py -q`
+
+Expected: normalized in-process tests pass while the unimplemented real
+transport/lifecycle tests fail for the intended reason.
+
+- [ ] **Step 6: Implement the MCP lifecycle above**
+
+Build one new FastMCP/ASGI server per handle, bind the socket before server
+startup, perform MCP readiness, route only the prebuilt Task 4B core and Task
+4C normalized tools, append evaluator traces, write the minimal config, and
+perform bounded shutdown plus post-stop verification exactly as specified in
+Step 4.
+
+- [ ] **Step 7: Run Task 4C plus broad production regressions**
 
 Run:
 
 ```bash
 PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest \
   tests/experiment/test_recall_profile.py \
+  tests/experiment/test_replay_core.py \
   tests/experiment/test_replay_tools.py \
   tests/experiment/test_lineage.py \
   tests/test_index.py \
@@ -1141,17 +1325,16 @@ unless a separately tested platform adapter exists; record OS, architecture,
 Python, SQLite, sqlite-vec, MCP SDK, and filesystem behavior in the sealed
 profile. Do not claim Windows support from chmod-only tests.
 
-- [ ] **Step 9: Commit Task 4**
+- [ ] **Step 8: Commit Task 4C**
 
 ```bash
-git add src/session_recall/experiment/recall_profile.py \
-  src/session_recall/experiment/replay_tools.py \
-  src/session_recall/index.py \
-  tests/experiment/test_recall_profile.py \
-  tests/experiment/test_replay_tools.py \
-  tests/test_index.py
-git commit -m "feat(experiment): build frozen recall profiles"
+git add src/session_recall/experiment/replay_tools.py \
+  tests/experiment/test_replay_tools.py
+git commit -m "feat(experiment): serve normalized replay tools"
 ```
+
+Do not start Task 5 until Task 4C has its own implementation report, scoped
+review, fixes, and passing broad regression command.
 
 ### Task 5: Fail-closed Codex runner and deadline controller
 
@@ -1161,7 +1344,9 @@ git commit -m "feat(experiment): build frozen recall profiles"
 - Create: `tests/experiment/test_runner.py`
 
 **Interfaces:**
-- Consumes: `ConditionLayout`, optional `FrozenRecallProfile`, and the fixed report schema.
+- Consumes: Task 4C `ReplayServiceHandle`, `ConditionLayout`, optional
+  `FrozenRecallProfile`, and the fixed report schema. Task 5 never starts,
+  extends, or reconfigures the Task 4B registry or Task 4C service.
 - Produces: `RunnerConfig`, `SandboxProfiles`, `IsolationVerdict`, `RunSpec`,
   `RunResult`, `write_client_config(spec)`,
   `build_outer_sandbox_command(spec, phase)`,
@@ -1616,7 +1801,7 @@ git commit -m "feat(experiment): score context readiness"
 - Modify: `pyproject.toml`
 
 **Interfaces:**
-- Consumes all Task 1–6 interfaces.
+- Consumes all Task 1–4C, Task 5, and Task 6 interfaces.
 - Produces console script `session-recall-experiment` with `audit`, `lock`,
   `materialize`, `prove-lineage`, `build-profile`, `seal-profile`,
   `preflight`, and `run`.
