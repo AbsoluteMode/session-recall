@@ -62,6 +62,24 @@ _MAX_QUERY = 4096
 _MAX_LIMIT = 100
 _HANDLE_CAPS: dict[str, tuple["ReplayServiceHandle", "_ServiceState"]] = {}
 _SINK_CAPS: dict[str, tuple["ReplayTraceSink", int, int]] = {}
+_RERANKER_CAPS: dict[str, tuple[object, str]] = {}
+
+
+def register_in_process_reranker_backend(backend: object) -> str:
+    """Evaluator-only identity receipt for a non-none query reranker."""
+    fingerprint = getattr(backend, "fingerprint", None)
+    if type(fingerprint) is not RerankerFingerprint or fingerprint.backend_kind == "none":
+        raise ManifestError("reranker receipt requires a concrete typed backend")
+    receipt = secrets.token_urlsafe(32)
+    _RERANKER_CAPS[receipt] = (backend, fingerprint.digest)
+    return receipt
+
+
+def _require_reranker_receipt(backend: object, expected: RerankerFingerprint, receipt: object) -> None:
+    bound = _RERANKER_CAPS.get(receipt) if type(receipt) is str else None
+    if (bound is None or bound[0] is not backend or bound[1] != expected.digest
+            or getattr(backend, "fingerprint", None) is not expected):
+        raise ManifestError("reranker receipt is not evaluator-issued")
 
 
 class _PermissiveMcpArguments(ArgModelBase):
@@ -404,7 +422,8 @@ class NormalizedRecallTools:
     """R2 wrapper that fails if production Recall would degrade to literal FTS."""
 
     def __init__(self, profile: FrozenRecallProfile, store: ExperimentQueryStore,
-                 clock: VirtualClock, query_embedder: object, query_reranker: object | None = None) -> None:
+                 clock: VirtualClock, query_embedder: object, query_reranker: object | None = None,
+                 query_reranker_receipt: object = None) -> None:
         if type(profile) is not FrozenRecallProfile or profile.condition != "R2" or not verify_profile_hash(profile):
             raise ManifestError("R2 requires a sealed verified R2 profile")
         if type(clock) is not VirtualClock or clock.now != profile.t0:
@@ -420,6 +439,8 @@ class NormalizedRecallTools:
                 raise ManifestError("R2 none reranker must not receive a backend")
         elif query_reranker is None or getattr(query_reranker, "fingerprint", None) != profile.reranker_fingerprint:
             raise ManifestError("R2 query reranker fingerprint mismatch")
+        else:
+            _require_reranker_receipt(query_reranker, profile.reranker_fingerprint, query_reranker_receipt)
         self.profile = profile
         self.clock = clock
         self._map = _PublicMap(profile, store)
@@ -796,7 +817,8 @@ async def _ready(url: str, expected_hash: str) -> None:
 def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallProfile | None,
                          clock: VirtualClock, query_embedder_or_none: object | None,
                          query_reranker_or_none: object | None, replay_registry: ReplayToolRegistry,
-                         trace_sink: ReplayTraceSink, *, host: str = "127.0.0.1", port: int = 0) -> ReplayServiceHandle:
+                         trace_sink: ReplayTraceSink, *, host: str = "127.0.0.1", port: int = 0,
+                         query_reranker_receipt: object = None) -> ReplayServiceHandle:
     if host != "127.0.0.1" or type(port) is not int or port < 0 or port > 65535:
         raise ManifestError("replay service accepts only numeric IPv4 loopback and an exact port")
     if type(layout) is not ConditionLayout or type(clock) is not VirtualClock or clock.now != layout.t0 or type(replay_registry) is not ReplayToolRegistry or type(trace_sink) is not ReplayTraceSink:
@@ -818,9 +840,13 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
             if type(getattr(query_embedder_or_none, "fingerprint", None)) is not EmbeddingFingerprint:
                 raise ManifestError("R2 query embedder is malformed")
             _require_preflight(query_embedder_or_none, profile_or_none.settings)
+            if profile_or_none.reranker_fingerprint.backend_kind != "none":
+                _require_reranker_receipt(query_reranker_or_none, profile_or_none.reranker_fingerprint,
+                                          query_reranker_receipt)
             def make_tools() -> tuple[object, ExperimentQueryStore]:
                 opened = open_query_only_profile(profile_or_none, query_embedder_or_none)
-                return NormalizedRecallTools(profile_or_none, opened, clock, query_embedder_or_none, query_reranker_or_none), opened
+                return NormalizedRecallTools(profile_or_none, opened, clock, query_embedder_or_none,
+                                             query_reranker_or_none, query_reranker_receipt), opened
             delay_ms = profile_or_none.settings.service_delay_ms
         elif layout.condition == "oracle":
             if type(profile_or_none) is not FrozenRecallProfile or profile_or_none.layout is not layout or query_embedder_or_none is not None or query_reranker_or_none is not None: raise ManifestError("oracle backend combination is invalid")
