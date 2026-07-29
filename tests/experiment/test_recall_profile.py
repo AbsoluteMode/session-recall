@@ -20,6 +20,7 @@ from session_recall.experiment.recall_profile import (
     build_frozen_profile,
     open_query_only_profile,
     preflight_embedding_backend,
+    register_in_process_embedding_backend,
     seal_profile,
     verify_profile_hash,
 )
@@ -42,6 +43,15 @@ class _Embedder(FakeEmbedder):
 
 class _Reranker:
     fingerprint = NONE_RERANKER
+
+
+TEST_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _settings(embedder, **kwargs):
+    return RecallProfileSettings(git_commit=TEST_COMMIT,
+                                 embedding_preflight=register_in_process_embedding_backend(embedder),
+                                 **kwargs)
 
 
 def _r2(tmp_path: Path):
@@ -83,7 +93,8 @@ def test_r2_profile_is_self_contained_then_sealed_query_only(tmp_path):
         from session_recall.experiment.recall_profile import production_index_adapter
         return production_index_adapter(store, embedder, roots)
 
-    built = build_frozen_profile(r2, RecallProfileSettings(git_commit="test"), _Embedder(), _Reranker(), lineage, indexer=indexer)
+    embedder = _Embedder()
+    built = build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage, indexer=indexer)
     assert seen and not built.sealed
     assert built.service_root.is_dir()
     assert all(not str(value).startswith("/") for value in built.metadata.values() if isinstance(value, str))
@@ -108,9 +119,11 @@ def test_r2_profile_is_self_contained_then_sealed_query_only(tmp_path):
 def test_build_rejects_wrong_condition_or_lineage_and_oracle_never_calls_indexer(tmp_path):
     r2, lineage = _r2(tmp_path / "first")
     with pytest.raises(ManifestError):
-        build_frozen_profile(replace(r2, condition="R1"), RecallProfileSettings(), _Embedder(), _Reranker(), lineage)
+        wrong_embedder = _Embedder()
+        build_frozen_profile(replace(r2, condition="R1"), _settings(wrong_embedder), wrong_embedder, _Reranker(), lineage)
     with pytest.raises(ManifestError):
-        build_frozen_profile(r2, RecallProfileSettings(), _Embedder(), _Reranker(), replace(lineage, corpus_lineage_sha256="0" * 64))
+        bad_embedder = _Embedder()
+        build_frozen_profile(r2, _settings(bad_embedder), bad_embedder, _Reranker(), replace(lineage, corpus_lineage_sha256="0" * 64))
 
     root = tmp_path / "oracle"
     root.mkdir()
@@ -124,7 +137,8 @@ def test_build_rejects_wrong_condition_or_lineage_and_oracle_never_calls_indexer
 
 def test_profile_and_layout_external_seals_detect_bytes_and_modes(tmp_path):
     r2, lineage = _r2(tmp_path)
-    built = build_frozen_profile(r2, RecallProfileSettings(), _Embedder(), _Reranker(), lineage)
+    embedder = _Embedder()
+    built = build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage)
     frozen, layout = seal_profile(built)
     membership = frozen.service_root / "MEMBERSHIP.json"
     membership.chmod(0o644)
@@ -135,8 +149,8 @@ def test_profile_and_layout_external_seals_detect_bytes_and_modes(tmp_path):
 
 def test_external_db_and_forged_profile_settings_cannot_be_verified_or_served(tmp_path):
     r2, lineage = _r2(tmp_path)
-    frozen, _ = seal_profile(build_frozen_profile(
-        r2, RecallProfileSettings(), _Embedder(), _Reranker(), lineage))
+    embedder = _Embedder()
+    frozen, _ = seal_profile(build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage))
     outside = tmp_path / "outside.db"
     outside.write_bytes(frozen.db_path.read_bytes())
     for forged in (replace(frozen, db_path=outside),
@@ -148,8 +162,8 @@ def test_external_db_and_forged_profile_settings_cannot_be_verified_or_served(tm
 
 def test_frozen_query_store_runs_real_recall_after_builder_retirement(tmp_path):
     r2, lineage = _r2(tmp_path)
-    frozen, _ = seal_profile(build_frozen_profile(
-        r2, RecallProfileSettings(), _Embedder(), _Reranker(), lineage))
+    embedder = _Embedder()
+    frozen, _ = seal_profile(build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage))
     os.chmod(r2.root, 0o755)
     r2.builder_root.rename(r2.builder_root.with_name("retired-builder"))
     store = open_query_only_profile(frozen, _Embedder())
@@ -166,7 +180,8 @@ def test_frozen_query_store_runs_real_recall_after_builder_retirement(tmp_path):
 
 def test_seal_rejects_service_corpus_replacement_after_build(tmp_path):
     r2, lineage = _r2(tmp_path)
-    built = build_frozen_profile(r2, RecallProfileSettings(), _Embedder(), _Reranker(), lineage)
+    embedder = _Embedder()
+    built = build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage)
     source = next(built.service_root.glob("corpus/codex-sessions/*/session.jsonl"))
     source.write_bytes(source.read_bytes().replace(b"prior context", b"forged context"))
     with pytest.raises(ManifestError, match="changed after the verified build"):
@@ -175,42 +190,62 @@ def test_seal_rejects_service_corpus_replacement_after_build(tmp_path):
 
 def test_embedding_preflight_is_cache_only_and_loopback_pinned(tmp_path):
     embedder = _Embedder()
-    marker = tmp_path / "cache-ready"
-    marker.write_text(embedder.fingerprint.model_digest)
-    preflight_embedding_backend(embedder, EmbeddingPreflight(
-        embedder.fingerprint.model_digest, marker, "http://127.0.0.1:11434"))
-    with pytest.raises(ManifestError):
-        preflight_embedding_backend(embedder, EmbeddingPreflight(
-            _sha(b"different"), marker, "http://127.0.0.1:11434"))
-    with pytest.raises(ManifestError):
-        EmbeddingPreflight(embedder.fingerprint.model_digest, marker, "https://example.com")
     r2, lineage = _r2(tmp_path / "build")
     production = _Embedder()
     production.fingerprint = EmbeddingFingerprint("phase-b-loopback-v1", production.fingerprint.model_digest,
                                                   2, production.fingerprint.document_parameters_sha256,
                                                   production.fingerprint.query_parameters_sha256, "v1")
+    production.base_url = "http://127.0.0.1:11434"
+    marker = tmp_path / "cached-model.bin"
+    marker.write_bytes(b"model")
     with pytest.raises(ManifestError, match="preflight"):
         build_frozen_profile(r2, RecallProfileSettings(), production, _Reranker(), lineage)
-    receipt = preflight_embedding_backend(production, EmbeddingPreflight(
-        production.fingerprint.model_digest, marker, "http://127.0.0.1:11434"))
+    receipt = preflight_embedding_backend(production, marker)
     assert receipt.capability
+    with pytest.raises(ManifestError):
+        preflight_embedding_backend(_Embedder(), marker)  # endpoint is read from the object
+    with pytest.raises(ManifestError):
+        build_frozen_profile(r2, RecallProfileSettings(embedding_preflight=receipt), _Embedder(), _Reranker(), lineage)
 
 
 def test_identical_profiles_have_path_independent_db_hashes(tmp_path):
     left, left_lineage = _r2(tmp_path / "left")
     right, right_lineage = _r2(tmp_path / "right")
-    left_profile = build_frozen_profile(left, RecallProfileSettings(git_commit="test"),
-                                        _Embedder(), _Reranker(), left_lineage)
-    right_profile = build_frozen_profile(right, RecallProfileSettings(git_commit="test"),
-                                         _Embedder(), _Reranker(), right_lineage)
+    left_embedder = _Embedder()
+    right_embedder = _Embedder()
+    left_profile = build_frozen_profile(left, _settings(left_embedder), left_embedder, _Reranker(), left_lineage)
+    right_profile = build_frozen_profile(right, _settings(right_embedder), right_embedder, _Reranker(), right_lineage)
     assert left_profile.index_sha256 == right_profile.index_sha256
     assert left_profile.membership_sha256 == right_profile.membership_sha256
+
+
+def test_identical_oracle_profiles_have_path_independent_hashes(tmp_path):
+    def oracle_layout(root):
+        root.mkdir(parents=True)
+        manifest, case_root, capture_root = _valid_case(root)
+        locked = lock_bundle(case_root, manifest, capture_root, _registry(root), _sandbox(), root / "locked")
+        return materialize_condition(locked, "oracle", root / "layout")
+    left = build_frozen_profile(oracle_layout(tmp_path / "left"), RecallProfileSettings(), None, None, None)
+    right = build_frozen_profile(oracle_layout(tmp_path / "right"), RecallProfileSettings(), None, None, None)
+    assert left.oracle_corpus_sha256 == right.oracle_corpus_sha256
+    assert left.index_sha256 == right.index_sha256
+
+
+def test_malformed_nested_profile_and_query_backend_fail_closed(tmp_path):
+    r2, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    frozen, _ = seal_profile(build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage))
+    object.__setattr__(frozen, "settings", "not-settings")
+    assert not verify_profile_hash(frozen)
+    with pytest.raises(ManifestError):
+        open_query_only_profile(frozen, "not-an-embedder")
 
 
 @pytest.mark.parametrize("mutation", ["membership", "auxiliary", "database", "corpus", "mode"])
 def test_seal_rejects_every_profile_member_mutation(tmp_path, mutation):
     r2, lineage = _r2(tmp_path)
-    built = build_frozen_profile(r2, RecallProfileSettings(), _Embedder(), _Reranker(), lineage)
+    embedder = _Embedder()
+    built = build_frozen_profile(r2, _settings(embedder), embedder, _Reranker(), lineage)
     if mutation == "membership":
         (built.service_root / "MEMBERSHIP.json").unlink()
     elif mutation == "auxiliary":

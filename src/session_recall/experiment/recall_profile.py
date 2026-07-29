@@ -39,12 +39,12 @@ from .models import ManifestError, canonical_json_bytes, sha256_path
 
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_LABEL = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
-_GIT_COMMIT = re.compile(r"^(?:[0-9a-f]{40}|test)$")
+_GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _AUXILIARY_SUFFIXES = ("-wal", "-shm", "-journal")
 _BUILD_CAPABILITIES: dict[str, tuple[object, ...]] = {}
 _BUILD_CONTEXTS: dict[str, tuple[str, CorpusLineageProof | None, dict[str, dict[str, str]]]] = {}
 _PROFILE_SEALS: dict[str, tuple[object, ...]] = {}
-_PREFLIGHT_CAPABILITIES: dict[str, tuple[str, str, str]] = {}
+_PREFLIGHT_CAPABILITIES: dict[str, tuple[int, str, str | None, str | None]] = {}
 _PATH_TYPE = type(Path())
 
 
@@ -192,7 +192,7 @@ Indexer = Callable[["ExperimentBuildStore", EmbeddingBackend, CorpusRoots], int]
 class RecallProfileSettings:
     query_limit: int = 20
     service_delay_ms: int = 0
-    git_commit: str = "test"
+    git_commit: str = "0000000000000000000000000000000000000000"
     embedding_preflight: "EmbeddingPreflight | None" = None
 
     def __post_init__(self) -> None:
@@ -211,50 +211,76 @@ ProfileSettings = RecallProfileSettings
 @dataclass(frozen=True)
 class EmbeddingPreflight:
     """Offline admission receipt for a Phase-B loopback embedding backend."""
-    model_digest: str
-    cache_marker: Path
-    loopback_url: str | None = None
-    capability: str | None = None
+    fingerprint_digest: str
+    backend_identity: int
+    endpoint: str | None
+    cache_sha256: str | None
+    capability: str
 
     def __post_init__(self) -> None:
-        _hash(self.model_digest, "preflight model digest")
-        if not isinstance(self.cache_marker, Path):
-            raise ManifestError("invalid embedding cache marker")
-        if self.loopback_url is not None:
-            parsed = urlparse(self.loopback_url)
+        _hash(self.fingerprint_digest, "preflight fingerprint digest")
+        _integer(self.backend_identity, "preflight backend identity")
+        if self.endpoint is not None:
+            parsed = urlparse(self.endpoint)
             if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}:
                 raise ManifestError("embedding backend is not pinned to loopback")
+        if self.cache_sha256 is not None:
+            _hash(self.cache_sha256, "preflight cache digest")
+        if not isinstance(self.capability, str) or not self.capability:
+            raise ManifestError("invalid preflight capability")
 
 
-def preflight_embedding_backend(embedder: EmbeddingBackend, receipt: EmbeddingPreflight) -> EmbeddingPreflight:
+def _backend_endpoint(embedder: object) -> str | None:
+    endpoint = getattr(embedder, "base_url", None)
+    if endpoint is None:
+        endpoint = getattr(embedder, "endpoint", None)
+    if endpoint is not None and not isinstance(endpoint, str):
+        raise ManifestError("backend endpoint is malformed")
+    return endpoint
+
+
+def register_in_process_embedding_backend(embedder: EmbeddingBackend) -> EmbeddingPreflight:
+    """Evaluator-only socketless registration for one concrete test object."""
+    if type(getattr(embedder, "fingerprint", None)) is not EmbeddingFingerprint:
+        raise ManifestError("in-process registration requires a typed backend")
+    if _backend_endpoint(embedder) is not None:
+        raise ManifestError("in-process backend must not report an endpoint")
+    capability = secrets.token_urlsafe(32)
+    fingerprint = embedder.fingerprint
+    _PREFLIGHT_CAPABILITIES[capability] = (id(embedder), fingerprint.digest, None, None)
+    return EmbeddingPreflight(fingerprint.digest, id(embedder), None, None, capability)
+
+
+def preflight_embedding_backend(embedder: EmbeddingBackend, cache_artifact: Path) -> EmbeddingPreflight:
     """Verify an already-cached digest without contacting the backend.
 
     The receipt is evaluator configuration; this function never constructs a
     client, opens a socket, follows redirects, or downloads a model.
     """
-    if not isinstance(embedder, object) or not isinstance(getattr(embedder, "fingerprint", None), EmbeddingFingerprint):
+    if type(getattr(embedder, "fingerprint", None)) is not EmbeddingFingerprint:
         raise ManifestError("preflight requires a typed embedding backend")
-    if embedder.fingerprint.model_digest != receipt.model_digest:
-        raise ManifestError("cached model digest does not match embedding backend")
-    marker = receipt.cache_marker
-    if (not marker.is_file() or marker.is_symlink() or marker.read_text(encoding="utf-8").strip() != receipt.model_digest):
+    marker = _exact_path(cache_artifact, "embedding cache artifact", exists=True)
+    endpoint = _backend_endpoint(embedder)
+    if endpoint is None:
+        raise ManifestError("non-test embedding preflight requires a backend loopback endpoint")
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}:
+        raise ManifestError("embedding backend is not pinned to loopback")
+    if not marker.is_file() or marker.is_symlink():
         raise ManifestError("pinned embedding model is not present in the local cache")
-    if receipt.loopback_url is None:
-        raise ManifestError("non-test embedding preflight requires a loopback URL")
+    cache_digest = sha256_path(marker)
+    if cache_digest != embedder.fingerprint.model_digest:
+        raise ManifestError("cached model bytes do not match embedding model digest")
     capability = secrets.token_urlsafe(32)
-    _PREFLIGHT_CAPABILITIES[capability] = (embedder.fingerprint.digest, receipt.model_digest, receipt.loopback_url)
-    return replace(receipt, capability=capability)
+    _PREFLIGHT_CAPABILITIES[capability] = (id(embedder), embedder.fingerprint.digest, endpoint, cache_digest)
+    return EmbeddingPreflight(embedder.fingerprint.digest, id(embedder), endpoint, cache_digest, capability)
 
 
 def _require_preflight(embedder: EmbeddingBackend, settings: RecallProfileSettings) -> None:
-    if embedder.fingerprint.backend_kind == "in-process-test-v1":
-        if settings.embedding_preflight is not None:
-            raise ManifestError("in-process test backend must not use network preflight")
-        return
     receipt = settings.embedding_preflight
-    if receipt is None or receipt.capability is None or receipt.loopback_url is None:
-        raise ManifestError("non-test embedding backend lacks evaluator-issued preflight")
-    expected = (embedder.fingerprint.digest, embedder.fingerprint.model_digest, receipt.loopback_url)
+    if type(receipt) is not EmbeddingPreflight:
+        raise ManifestError("embedding backend lacks evaluator-issued preflight")
+    expected = (id(embedder), embedder.fingerprint.digest, receipt.endpoint, receipt.cache_sha256)
     if _PREFLIGHT_CAPABILITIES.get(receipt.capability) != expected:
         raise ManifestError("embedding preflight capability is not evaluator-issued")
 
@@ -382,8 +408,9 @@ def _profile_metadata(profile: BuiltRecallProfile) -> dict[str, object]:
         "service_delay_ms": profile.settings.service_delay_ms,
         "ingestion_enabled": False,
         "embedding_preflight": (
-            {"model_digest": profile.settings.embedding_preflight.model_digest,
-             "loopback_url": profile.settings.embedding_preflight.loopback_url}
+            {"fingerprint_digest": profile.settings.embedding_preflight.fingerprint_digest,
+             "endpoint": profile.settings.embedding_preflight.endpoint,
+             "cache_sha256": profile.settings.embedding_preflight.cache_sha256}
             if profile.settings.embedding_preflight else None),
         "db_relpath": db_relpath,
         "sealed": profile.sealed,
@@ -511,6 +538,19 @@ def _persist_relative_paths(db_path: Path, service_root: Path) -> None:
         # The original absolute paths otherwise remain in free SQLite pages and
         # make byte hashes mount-dependent even though no live row references
         # them. VACUUM rewrites a compact canonical main database.
+        db.execute("VACUUM")
+    finally:
+        db.close()
+
+
+def _persist_oracle_relative_paths(db_path: Path, service_root: Path) -> None:
+    db = sqlite3.connect(str(db_path))
+    try:
+        rows = [row[0] for row in db.execute("SELECT path FROM exact_sources ORDER BY path")]
+        for path in rows:
+            db.execute("UPDATE exact_sources SET path = ? WHERE path = ?",
+                       (_relative_service_path(service_root, path), path))
+        db.commit()
         db.execute("VACUUM")
     finally:
         db.close()
@@ -699,6 +739,7 @@ def _verify_physical_vectors(db_path: Path, dimension: int) -> None:
 
 
 def _build_snapshot(profile: BuiltRecallProfile) -> tuple[object, ...]:
+    _validate_profile_shape(profile)
     return (str(profile.service_root), _profile_db_relpath(profile), profile.case_id, profile.condition,
             _stamp(profile.t0), profile.index_sha256,
             profile.membership_sha256, profile.build_sha256, profile.corpus_lineage_sha256,
@@ -710,6 +751,25 @@ def _build_snapshot(profile: BuiltRecallProfile) -> tuple[object, ...]:
             profile.sealed)
 
 
+def _validate_profile_shape(profile: BuiltRecallProfile) -> None:
+    if (type(profile.layout) is not ConditionLayout or type(profile.settings) is not RecallProfileSettings
+            or type(profile.t0) is not datetime or type(profile.condition) is not str
+            or profile.condition not in {"R2", "oracle"} or type(profile.case_id) is not str):
+        raise ManifestError("malformed recall profile")
+    _stamp(profile.t0)
+    for value, label in ((profile.index_sha256, "profile index hash"),
+                         (profile.membership_sha256, "membership hash"),
+                         (profile.build_sha256, "build hash")):
+        _hash(value, label)
+    if profile.condition == "R2":
+        if type(profile.embedding_fingerprint) is not EmbeddingFingerprint or type(profile.reranker_fingerprint) is not RerankerFingerprint:
+            raise ManifestError("malformed R2 backend fingerprints")
+        _integer(profile.vector_dimension, "profile vector dimension")
+    elif (profile.embedding_fingerprint is not None or profile.vector_dimension is not None
+          or type(profile.reranker_fingerprint) is not RerankerFingerprint):
+        raise ManifestError("malformed oracle profile")
+
+
 def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSettings,
                          embedder_or_none: EmbeddingBackend | None,
                          reranker_or_none: RerankerBackend | None,
@@ -719,7 +779,10 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
         raise ManifestError("profile build received malformed public dataclasses")
     if layout.condition not in {"R2", "oracle"} or layout.sealed or layout.service_root.exists():
         raise ManifestError("profile requires a fresh unsealed R2 or oracle layout")
-    _verify_layout_lock_binding(layout)
+    try:
+        _verify_layout_lock_binding(layout)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ManifestError("profile build layout is malformed") from exc
     oracle = layout.condition == "oracle"
     if oracle:
         if verified_lineage_or_none is not None or embedder_or_none is not None or reranker_or_none is not None:
@@ -762,6 +825,7 @@ def build_frozen_profile(layout: ConditionLayout, settings: RecallProfileSetting
                 db.commit()
             finally:
                 db.close()
+            _persist_oracle_relative_paths(db_path, layout.service_root)
             membership_bytes = canonical_json_bytes({"schema_version": 1, "chunks": []})
             (layout.service_root / "MEMBERSHIP.json").write_bytes(membership_bytes)
             index_digest = sha256_path(db_path)
@@ -976,9 +1040,12 @@ class ExperimentQueryStore:
             if query_embedder is not None:
                 raise ManifestError("oracle profile does not accept a query embedder")
         else:
-            if query_embedder is None or query_embedder.fingerprint.digest != profile.embedding_fingerprint.digest:
+            fingerprint = getattr(query_embedder, "fingerprint", None)
+            if type(fingerprint) is not EmbeddingFingerprint:
+                raise ManifestError("query embedder lacks a typed fingerprint")
+            if fingerprint.digest != profile.embedding_fingerprint.digest:
                 raise ManifestError("query embedding fingerprint mismatch")
-            if query_embedder.fingerprint.dimension != profile.vector_dimension:
+            if fingerprint.dimension != profile.vector_dimension:
                 raise ManifestError("query vector dimension mismatch")
         db_path = _served_db_path(profile)
         _check_auxiliary(db_path)
