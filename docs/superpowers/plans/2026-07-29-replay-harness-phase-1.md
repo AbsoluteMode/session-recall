@@ -475,7 +475,7 @@ git commit -m "feat(experiment): enforce causal transcript cutoffs"
   `materialize_condition(locked, condition, layout_root)`,
   `seal_layout(layout, profile_hash=None)`, and `verify_layout_hash(layout)`.
 
-- [ ] **Step 1: Write failing audit tests**
+- [x] **Step 1: Write failing audit tests**
 
 ```python
 def test_audit_rejects_undeclared_file_and_symlink(
@@ -502,13 +502,13 @@ missing capture root/attestation, and an evaluator-only file accidentally
 placed in an agent condition. Every fixture helper creates a literal synthetic
 capture record whose hash/prefix/system time is independently asserted.
 
-- [ ] **Step 2: Run bundle tests and verify RED**
+- [x] **Step 2: Run bundle tests and verify RED**
 
 Run: `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_bundle.py -q`
 
 Expected: import fails because `bundle.py` does not exist.
 
-- [ ] **Step 3: Implement deterministic auditing and locking**
+- [x] **Step 3: Implement deterministic auditing and locking**
 
 `audit_bundle` sorts findings by `(relpath, code)`, compares the actual
 regular-file set to the allowlist, opens files without following symlinks,
@@ -576,7 +576,7 @@ path or content.
 The returned `LockedBundle` exposes the locked root and hash but never the
 private source path.
 
-- [ ] **Step 4: Write condition-materialization tests**
+- [x] **Step 4: Write condition-materialization tests**
 
 ```python
 @pytest.mark.parametrize(
@@ -600,7 +600,7 @@ def test_materialize_condition_keeps_history_on_correct_side(
 
 Also assert evaluator artifacts never appear in any condition, oracle-only artifacts appear only in the oracle service corpus, output paths are fresh, and a second materialization into a nonempty root fails.
 
-- [ ] **Step 5: Implement R0/R1/R2/oracle projection**
+- [x] **Step 5: Implement R0/R1/R2/oracle projection**
 
 `ConditionLayout` is rooted at an existing `layout_root` and has three distinct
 subroots: writable `builder_root`, read-only
@@ -640,13 +640,13 @@ Add tests that R0/R1 are sealed and hash-verifiable immediately, R2/oracle are
 not, a byte mutation fails verification, and R2/oracle cannot be sealed
 without a profile hash.
 
-- [ ] **Step 6: Run Task 3 tests**
+- [x] **Step 6: Run Task 3 tests**
 
 Run: `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_models.py tests/experiment/test_provenance.py tests/experiment/test_attestation.py tests/experiment/test_bundle.py -q`
 
 Expected: all selected tests pass.
 
-- [ ] **Step 7: Commit Task 3**
+- [x] **Step 7: Commit Task 3**
 
 ```bash
 git add src/session_recall/experiment/attestation.py \
