@@ -9,6 +9,8 @@ import pytest
 
 from session_recall.experiment.bundle import lock_bundle, materialize_condition
 from session_recall.experiment.lineage import (
+    SourceRecord,
+    _validate_record,
     build_corpus_lineage,
     verify_corpus_lineage,
 )
@@ -155,6 +157,59 @@ def test_proof_validation_never_raises_type_error_for_malformed_source_shapes(tm
     proof, digest = build_corpus_lineage(r1, r2)
     with pytest.raises(ManifestError):
         verify_corpus_lineage(mutate(proof), digest)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda proof: replace(proof, records=(replace(proof.records[0], cursor=[]),)),
+        lambda proof: replace(proof, records=(replace(proof.records[0], artifact_id=[]),)),
+        lambda proof: replace(proof, records=(replace(proof.records[0], evidence_id=[]),)),
+        lambda proof: replace(proof, records=(replace(proof.records[0], source_adapter=[]),)),
+        lambda proof: replace(proof, records=(replace(proof.records[0], record_sha256=[]),)),
+    ],
+)
+def test_proof_validation_never_raises_type_error_for_malformed_record_scalars(tmp_path, mutate):
+    _, r1, r2 = _layouts(tmp_path)
+    proof, digest = build_corpus_lineage(r1, r2)
+
+    with pytest.raises(ManifestError):
+        verify_corpus_lineage(mutate(proof), digest)
+
+
+@pytest.mark.parametrize(
+    ("adapter", "record"),
+    [
+        ("codex-jsonl-v1", {
+            "timestamp": "2026-07-21T13:27:29Z",
+            "type": "event_msg",
+            "payload": {"type": "token_count"},
+        }),
+        ("codex-jsonl-v1", {
+            "timestamp": "2026-07-21T13:27:29Z",
+            "type": "response_item",
+            "payload": {"type": "function_call"},
+        }),
+        ("codex-jsonl-v1", {
+            "timestamp": "2026-07-21T13:27:29Z",
+            "type": "session_meta",
+            "payload": {},
+        }),
+        ("claude-jsonl-v1", {
+            "timestamp": "2026-07-21T13:27:29Z",
+            "type": "user",
+            "message": {"role": "user", "content": [7]},
+        }),
+        ("claude-jsonl-v1", {
+            "timestamp": "2026-07-21T13:27:29Z",
+            "type": "assistant",
+            "message": {"role": "assistant", "content": []},
+        }),
+    ],
+)
+def test_native_adapters_reject_underspecified_or_malformed_variants(adapter, record):
+    with pytest.raises(ManifestError):
+        _validate_record(adapter, record, T0)
 
 
 def test_lineage_rejects_a_nonnumeric_codex_message(tmp_path):

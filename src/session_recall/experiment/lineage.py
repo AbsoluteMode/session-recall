@@ -338,23 +338,41 @@ def _validate_record(adapter: str, record: dict[str, Any], t0: datetime) -> None
             raise ManifestError("invalid Codex reasoning event")
         if envelope == "event_msg" and kind == "task_started" and not isinstance(payload.get("turn_id"), str):
             raise ManifestError("invalid Codex task-start event")
-        if envelope == "response_item" and kind == "message" and (payload.get("role") not in {"user", "assistant"} or not isinstance(payload.get("content"), list)):
-            raise ManifestError("invalid Codex response message")
+        if envelope == "session_meta" and not _nonempty_string(payload.get("id")):
+            raise ManifestError("invalid Codex session metadata")
+        if envelope == "turn_context" and not _nonempty_string(payload.get("turn_id")):
+            raise ManifestError("invalid Codex turn context")
+        if envelope == "event_msg" and kind == "token_count":
+            info = payload.get("info")
+            totals = info.get("total_token_usage") if isinstance(info, dict) else None
+            if not isinstance(totals, dict) or not _nonnegative_int(totals.get("total_tokens")):
+                raise ManifestError("invalid Codex token count")
+        if envelope == "response_item" and kind == "message":
+            if payload.get("role") not in {"user", "assistant"}:
+                raise ManifestError("invalid Codex response message")
+            _validate_codex_content(payload.get("content"))
+        if envelope == "response_item" and kind == "function_call":
+            if (not _nonempty_string(payload.get("name")) or not _nonempty_string(payload.get("call_id"))
+                    or not isinstance(payload.get("arguments"), str)):
+                raise ManifestError("invalid Codex function call")
     elif adapter == "claude-jsonl-v1":
         if record.get("type") not in {"user", "assistant"}:
             raise ManifestError("unknown Claude history record variant")
         message = record.get("message")
-        if not isinstance(message, dict) or message.get("role") != record["type"] or not isinstance(message.get("content"), (str, list)):
+        if not isinstance(message, dict) or message.get("role") != record["type"]:
             raise ManifestError("unknown Claude message variant")
+        _validate_claude_content(record["type"], message.get("content"))
     else:
         raise ManifestError("unknown history source adapter")
 
 
 def _validate_proof(proof: CorpusLineageProof) -> None:
-    if not isinstance(proof, CorpusLineageProof) or proof.schema_version != 1:
+    if (not isinstance(proof, CorpusLineageProof) or not isinstance(proof.schema_version, int)
+            or isinstance(proof.schema_version, bool) or proof.schema_version != 1):
         raise ManifestError("invalid corpus lineage proof")
     _validate_identity(proof.case_id, proof.t0, proof.lock_sha256, proof.manifest_sha256, proof.prompt_sha256)
-    if not _is_hash(proof.corpus_lineage_sha256) or not proof.sources or not proof.records:
+    if (not _is_hash(proof.corpus_lineage_sha256) or not isinstance(proof.sources, tuple)
+            or not isinstance(proof.records, tuple) or not proof.sources or not proof.records):
         raise ManifestError("invalid corpus lineage proof contents")
     if not all(isinstance(source, LineageSource) for source in proof.sources):
         raise ManifestError("invalid proof source")
@@ -381,7 +399,10 @@ def _validate_proof(proof: CorpusLineageProof) -> None:
     seen_record_hashes: set[str] = set()
     previous_group = 0
     for expected, record in enumerate(proof.records, start=1):
-        if (not isinstance(record, SourceRecord) or expected > 999999
+        if (not isinstance(record, SourceRecord) or not isinstance(record.cursor, str)
+                or not isinstance(record.artifact_id, str) or not isinstance(record.evidence_id, str)
+                or not isinstance(record.source_adapter, str) or not isinstance(record.record_sha256, str)
+                or expected > 999999
                 or record.cursor != f"{proof.case_id}-R{expected:06d}" or record.cursor in seen_cursors):
             raise ManifestError("invalid proof cursor")
         seen_cursors.add(record.cursor)
@@ -407,6 +428,46 @@ def _validate_proof(proof: CorpusLineageProof) -> None:
     rendered = canonical_json_bytes(proof.canonical()).decode("utf-8")
     if "/" in rendered or "uuid" in rendered.casefold() or _UUID.search(rendered):
         raise ManifestError("proof leaks a private source identifier")
+
+
+def _validate_codex_content(content: object) -> None:
+    if not isinstance(content, list) or not content:
+        raise ManifestError("invalid Codex response message")
+    for block in content:
+        if (not isinstance(block, dict) or block.get("type") not in {"input_text", "output_text"}
+                or not isinstance(block.get("text"), str)):
+            raise ManifestError("invalid Codex response content block")
+
+
+def _validate_claude_content(role: str, content: object) -> None:
+    if isinstance(content, str):
+        if content:
+            return
+        raise ManifestError("invalid Claude message content")
+    if not isinstance(content, list) or not content:
+        raise ManifestError("invalid Claude message content")
+    for block in content:
+        if not isinstance(block, dict):
+            raise ManifestError("invalid Claude message content block")
+        kind = block.get("type")
+        if kind == "text" and isinstance(block.get("text"), str):
+            continue
+        if role == "assistant" and kind == "thinking" and isinstance(block.get("thinking"), str):
+            continue
+        if (role == "assistant" and kind == "tool_use" and _nonempty_string(block.get("id"))
+                and _nonempty_string(block.get("name")) and isinstance(block.get("input"), dict)):
+            continue
+        if role == "user" and kind == "tool_result" and isinstance(block.get("content"), (str, list)):
+            continue
+        raise ManifestError("invalid Claude message content block")
+
+
+def _nonempty_string(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _nonnegative_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def _validate_identity(case_id: str, t0: datetime, lock_sha256: str, manifest_sha256: str, prompt_sha256: str) -> None:
