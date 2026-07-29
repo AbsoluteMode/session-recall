@@ -242,3 +242,49 @@ def test_layout_inventory_detects_mode_mutation(tmp_path):
     layout = materialize_condition(locked, "R0", tmp_path / "layout")
     layout.agent_root.chmod(0o755)
     assert verify_layout_hash(layout) is False
+
+
+def test_seal_rejects_projected_fixed_input_mutated_before_r2_profile_seal(tmp_path):
+    manifest, root, capture_root = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture_root, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R2", tmp_path / "layout")
+    target = next(path for path in layout.builder_root.rglob("*") if path.is_file() and path.name != "native-session-map.json")
+    target.write_bytes(b"changed before profile seal")
+
+    with pytest.raises(ManifestError, match="expected fixed input"):
+        seal_layout(layout, "a" * 64)
+
+
+def test_verified_copy_refuses_symlinked_destination_parent(tmp_path):
+    import session_recall.experiment.bundle as bundle
+
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    (source_root / "input.bin").write_bytes(b"input")
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (destination_root / "parent").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ManifestError, match="unsafe destination"):
+        bundle._copy_verified(source_root, "input.bin", destination_root, "parent/output.bin", _sha(b"input"))
+    assert not (outside / "output.bin").exists()
+
+
+def test_verified_copy_completes_short_writes(tmp_path, monkeypatch):
+    import session_recall.experiment.bundle as bundle
+
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    data = b"short writes must be completed"
+    (source_root / "input.bin").write_bytes(data)
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    real_write = bundle.os.write
+    def short_write(fd, value):
+        return real_write(fd, memoryview(value)[:1])
+    monkeypatch.setattr(bundle.os, "write", short_write)
+
+    bundle._copy_verified(source_root, "input.bin", destination_root, "output.bin", _sha(data))
+    assert (destination_root / "output.bin").read_bytes() == data

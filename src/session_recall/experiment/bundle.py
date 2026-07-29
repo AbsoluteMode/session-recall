@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import re
 from typing import Any, Mapping
 
 from .attestation import SandboxRunner, TrustedVerifier, VerificationTrace, verify_provenance
@@ -59,6 +60,7 @@ class ConditionLayout:
     sealed: bool
     profile_hash: str | None = None
     seal_sha256: str | None = None
+    expected_inputs: tuple[tuple[str, str, str, str], ...] = ()
 
 
 def audit_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registry: Mapping[str, TrustedVerifier], runner: SandboxRunner) -> AuditReport:
@@ -68,6 +70,8 @@ def audit_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registr
     traces: list[VerificationTrace] = []
     if not root.is_dir() or root.is_symlink():
         return AuditReport((AuditFinding("invalid_root", "."),))
+    if not _safe_identifier(manifest.case_id) or any(not _safe_identifier(item.artifact_id) for item in manifest.artifacts):
+        return AuditReport((AuditFinding("invalid_identifier", "."),))
     actual = _scan(root, findings)
     declared = {artifact.relpath: artifact for artifact in manifest.artifacts}
     for relpath in sorted(actual - set(declared)):
@@ -125,8 +129,7 @@ def lock_bundle(root: Path, manifest: CaseManifest, capture_root: Path, registry
         captures: dict[str, str] = {}
         for artifact in manifest.artifacts:
             destination = target / artifact.relpath
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            _copy_verified(root, artifact.relpath, destination, artifact.sha256)
+            _copy_verified(root, artifact.relpath, target, artifact.relpath, artifact.sha256)
             artifact_hashes[artifact.artifact_id] = artifact.sha256
             source_versions[artifact.provenance_id] = artifact.source_version_sha256
             attestation = next(item for item in manifest.provenance_attestations if item.provenance_id == artifact.provenance_id)
@@ -162,6 +165,7 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
     builder.mkdir()
     opaque_map: dict[str, dict[str, str]] = {}
     native_map: dict[str, dict[str, str]] = {}
+    expected_inputs: list[tuple[str, str, str, str]] = []
     try:
         for artifact in locked.artifacts:
             placement = artifact.placement
@@ -199,12 +203,13 @@ def materialize_condition(locked: LockedBundle, condition: str, layout_root: Pat
                     native_map[artifact.artifact_id] = {"opaque_id": opaque_id, "sha256": artifact.sha256}
                     destination_id = opaque_id
             destination = destination_root / destination_id / Path(artifact.relpath).name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            _copy_verified(locked.root, artifact.relpath, destination, artifact.sha256)
+            destination_relpath = destination.relative_to(layout_root).as_posix()
+            _copy_verified(locked.root, artifact.relpath, layout_root, destination_relpath, artifact.sha256)
+            expected_inputs.append((destination_relpath, artifact.sha256, artifact.artifact_id, artifact.placement))
         (agent / "artifact-map.json").write_bytes(canonical_json_bytes(opaque_map))
         (builder / "native-session-map.json").write_bytes(canonical_json_bytes(native_map))
         _make_readonly(agent)
-        layout = ConditionLayout(layout_root, condition, agent, builder, layout_root / "service", locked.lock_sha256, locked.manifest_sha256, False)
+        layout = ConditionLayout(layout_root, condition, agent, builder, layout_root / "service", locked.lock_sha256, locked.manifest_sha256, False, expected_inputs=tuple(expected_inputs))
         if condition in {"R0", "R1"}:
             return seal_layout(layout)
         return layout
@@ -224,6 +229,7 @@ def seal_layout(layout: ConditionLayout, profile_hash: str | None = None) -> Con
     layout_path = layout.root / "LAYOUT.json"
     if layout_path.exists():
         raise ValueError("layout already has a seal")
+    _validate_expected_inputs(layout)
     layout_path.write_bytes(b"")
     _make_readonly(layout.root)
     hashes = _layout_hashes(layout.root)
@@ -312,23 +318,55 @@ def _read_regular(root: Path, relpath: str) -> bytes:
         os.close(current)
 
 
-def _copy_verified(root: Path, relpath: str, destination: Path, expected_sha256: str) -> None:
+def _copy_verified(root: Path, relpath: str, destination_root: Path, destination_relpath: str, expected_sha256: str) -> None:
     """Copy from a no-follow descriptor and verify both ends before use."""
-    if destination.exists() or destination.is_symlink():
-        raise ManifestError("unsafe copy target")
     source_fd = _open_regular(root, relpath)
     try:
         digest = hashlib.sha256()
-        with destination.open("xb") as write_handle:
+        destination_fd = _open_destination(destination_root, destination_relpath)
+        try:
             while block := os.read(source_fd, 1024 * 1024):
                 digest.update(block)
-                write_handle.write(block)
-            write_handle.flush()
-            os.fsync(write_handle.fileno())
-        if digest.hexdigest() != expected_sha256 or sha256_path(destination) != expected_sha256:
-            raise ManifestError("artifact changed during verified copy")
+                _write_all(destination_fd, block)
+            os.fsync(destination_fd)
+            os.lseek(destination_fd, 0, os.SEEK_SET)
+            destination_digest = hashlib.sha256()
+            while block := os.read(destination_fd, 1024 * 1024):
+                destination_digest.update(block)
+            if digest.hexdigest() != expected_sha256 or destination_digest.hexdigest() != expected_sha256:
+                raise ManifestError("artifact changed during verified copy")
+        finally:
+            os.close(destination_fd)
     finally:
         os.close(source_fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise ManifestError("short destination write")
+        view = view[written:]
+
+
+def _open_destination(root: Path, relpath: str) -> int:
+    components = Path(relpath).parts
+    current = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in components[:-1]:
+            try:
+                next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+            except FileNotFoundError:
+                os.mkdir(component, mode=0o700, dir_fd=current)
+                next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+            os.close(current)
+            current = next_fd
+        return os.open(components[-1], os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=current)
+    except OSError as exc:
+        raise ManifestError("unsafe destination path") from exc
+    finally:
+        os.close(current)
 
 
 def _open_regular(root: Path, relpath: str) -> int:
@@ -370,6 +408,18 @@ def _verify_locked_bundle(locked: LockedBundle) -> None:
             raise ManifestError("locked artifact declaration mismatch")
         if sha256_bytes(_read_regular(locked.root, artifact.relpath)) != artifact.sha256:
             raise ManifestError("locked artifact hash mismatch")
+
+
+def _validate_expected_inputs(layout: ConditionLayout) -> None:
+    for relpath, expected_sha256, artifact_id, placement in layout.expected_inputs:
+        if not _safe_identifier(artifact_id) or placement not in {"task", "history", "oracle_history"}:
+            raise ManifestError("invalid expected fixed input")
+        try:
+            actual = sha256_bytes(_read_regular(layout.root, relpath))
+        except ManifestError as exc:
+            raise ManifestError("missing expected fixed input") from exc
+        if actual != expected_sha256:
+            raise ManifestError("expected fixed input changed before seal")
 
 
 def _manifest_sha(manifest: CaseManifest) -> str:
@@ -425,6 +475,10 @@ def _make_writable(root: Path) -> None:
 
 def _is_hash(value: str) -> bool:
     return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
+
+
+def _safe_identifier(value: str) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value) is not None
 
 
 def _placement_compatible(artifact: ArtifactSpec) -> bool:

@@ -17,6 +17,7 @@ _TEMPORAL_CLASSES = frozenset({"pre_t0", "prompt", "post_t0_evaluator"})
 _VERIFIERS = frozenset({"jsonl_prefix", "git_object", "signed_export"})
 _SEVERITIES = frozenset({"critical", "high", "medium", "low"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PROMPT_CONDITIONS = frozenset({"R0", "R1", "R2", "oracle"})
 _PLACEMENTS = frozenset({"task", "history", "oracle_history", "evaluator"})
 
@@ -118,7 +119,7 @@ def load_case_manifest(path: Path) -> CaseManifest:
     schema_version = _integer(raw["schema_version"], "schema_version")
     if schema_version != 1:
         raise ManifestError(f"unsupported schema version {schema_version}")
-    case_id = _string(raw["case_id"], "case_id")
+    case_id = _identifier(raw["case_id"], "case_id")
     t0 = _timestamp(raw["t0"], "t0")
     prompt_artifact_id = _string(raw["prompt_artifact_id"], "prompt_artifact_id")
 
@@ -197,8 +198,8 @@ def _attestation(raw: Any) -> ProvenanceAttestation:
     if verifier not in _VERIFIERS:
         raise ManifestError(f"invalid verifier {verifier}")
     return ProvenanceAttestation(
-        attestation_id=_string(raw["attestation_id"], "attestation_id"),
-        provenance_id=_string(raw["provenance_id"], "provenance_id"),
+        attestation_id=_identifier(raw["attestation_id"], "attestation_id"),
+        provenance_id=_identifier(raw["provenance_id"], "provenance_id"),
         verifier=verifier,
         capture_relpath=_relpath(raw["capture_relpath"], "capture_relpath"),
         capture_record_sha256=_sha256(raw["capture_record_sha256"], "capture_record_sha256"),
@@ -226,12 +227,12 @@ def _artifact(raw: Any) -> ArtifactSpec:
     if placement not in _PLACEMENTS:
         raise ManifestError(f"invalid artifact placement {placement}")
     return ArtifactSpec(
-        artifact_id=_string(raw["artifact_id"], "artifact_id"),
+        artifact_id=_identifier(raw["artifact_id"], "artifact_id"),
         relpath=_relpath(raw["relpath"], "relpath"),
         kind=_string(raw["kind"], "kind"),
         placement=placement,
         sha256=_sha256(raw["sha256"], "artifact sha256"),
-        provenance_id=_string(raw["provenance_id"], "provenance_id"),
+        provenance_id=_identifier(raw["provenance_id"], "provenance_id"),
         source_version_sha256=_sha256(raw["source_version_sha256"], "source_version_sha256"),
         available_in=available_in,
         temporal_class=temporal_class,
@@ -332,6 +333,13 @@ def _strings(value: Any, name: str) -> tuple[str, ...]:
 def _string(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value:
         raise ManifestError(f"{name} must be a non-empty string")
+    return value
+
+
+def _identifier(value: Any, name: str) -> str:
+    value = _string(value, name)
+    if not _IDENTIFIER_RE.fullmatch(value):
+        raise ManifestError(f"{name} must be a path-safe identifier")
     return value
 
 
