@@ -10,7 +10,7 @@ import pytest
 from session_recall.experiment.runner import (
     RunnerConfig, RunSpec, build_exploration_command, build_report_command,
     build_report_envelope, count_visible_tokens, parse_codex_events,
-    validate_report, write_client_config,
+    validate_report, write_client_config, execute_run,
 )
 
 
@@ -286,3 +286,25 @@ def test_immutable_writer_retries_short_writes_and_leaves_no_partial_root(tmp_pa
     with pytest.raises(OSError, match="disk failed"):
         runner._publish_immutable(failed, {"events.jsonl": b"x", "report.json": b"{}", "usage.json": b"{}", "RUN.json": b"{}"})
     assert not failed.exists()
+
+
+def test_execute_preflight_failure_stops_live_service_and_publishes_terminal_set(run_spec):
+    """Every admitted terminal path owns service shutdown and durable status."""
+    class FakeProcess:
+        pid = 999999
+        stdin = stdout = stderr = None
+        returncode = 0
+        def communicate(self, _input, timeout): return ("{}\n", "")
+        def poll(self): return 0
+        def wait(self, timeout=None): return 0
+    class FakeExecutor:
+        def start(self, argv, *, cwd, env): return FakeProcess()
+    class Clock:
+        def monotonic(self): return 0.0
+    result = execute_run(run_spec, FakeExecutor(), Clock())
+    assert result.status == "not_ready" and result.reason == "isolation preflight failed"
+    assert {p.name for p in run_spec.result_root.iterdir()} == {"events.jsonl", "report.json", "usage.json", "RUN.json"}
+    from session_recall.experiment.models import ManifestError
+    from session_recall.experiment.replay_tools import attest_replay_service
+    with pytest.raises(ManifestError, match="not live"):
+        attest_replay_service(run_spec.replay_service, run_spec.layout, None)
