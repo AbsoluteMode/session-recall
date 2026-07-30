@@ -853,6 +853,28 @@ class _ServiceState:
     transport_receipt: _TransportReceipt
 
 
+@dataclass(frozen=True)
+class ReplayServiceAttestation:
+    """Path-free public binding statement for one live replay service.
+
+    This is deliberately a value object rather than a second capability.  Its
+    fields are the manifest-level identity needed by the evaluator's runner;
+    it does not disclose replay roots, trace locations, native mappings, or
+    any issuer receipt.
+    """
+
+    condition: str
+    case_id: str
+    t0: str
+    lock_sha256: str
+    manifest_sha256: str
+    layout_seal_sha256: str
+    profile_sha256: str | None
+    registry_digest: str
+    catalog_sha256: str
+    url: str
+
+
 class ReplayServiceHandle:
     def __init__(self, state: _ServiceState) -> None:
         self._capability = secrets.token_urlsafe(32)
@@ -890,6 +912,84 @@ class ReplayServiceHandle:
         _stop_replay_service(cap, self)
         self._stopped = True
         self._finalizer.detach()
+
+
+def attest_replay_service(service: ReplayServiceHandle, layout: ConditionLayout,
+                          profile_or_none: FrozenRecallProfile | None) -> ReplayServiceAttestation:
+    """Prove that ``service`` is the exact evaluator-issued live binding.
+
+    A caller cannot substitute an equivalently-shaped layout, profile, or
+    handle: the retained evaluator capabilities bind object identity in
+    addition to re-verifying every seal and the in-process transport seal.
+    """
+    try:
+        # ``isinstance`` would admit a subclass with attacker-controlled
+        # lifecycle methods or mirrors.  The handle registry is identity based.
+        if type(service) is not ReplayServiceHandle or type(layout) is not ConditionLayout:
+            raise ManifestError("replay service binding is not evaluator-issued")
+        if profile_or_none is not None and type(profile_or_none) is not FrozenRecallProfile:
+            raise ManifestError("replay service binding is not evaluator-issued")
+        state = service._state()
+        if type(state) is not _ServiceState or state.layout is not layout or state.profile is not profile_or_none:
+            raise ManifestError("replay service binding is not evaluator-issued")
+        if not verify_layout_hash(layout) or (profile_or_none is not None and not verify_profile_hash(profile_or_none)):
+            raise ManifestError("replay service binding seal changed")
+        if type(state.clock) is not VirtualClock or state.clock.now != layout.t0:
+            raise ManifestError("replay service binding T0 changed")
+        if (profile_or_none is None and layout.profile_hash is not None) or (
+                profile_or_none is not None and (
+                    profile_or_none.layout is not layout or profile_or_none.condition != layout.condition
+                    or profile_or_none.case_id != layout.case_id or profile_or_none.t0 != layout.t0
+                    or layout.profile_hash != profile_or_none.profile_sha256)):
+            raise ManifestError("replay service binding profile changed")
+
+        receipt = state.transport_receipt
+        descriptor = _TRANSPORT_CAPS.get(receipt) if type(receipt) is _TransportReceipt else None
+        if (descriptor is None or type(descriptor) is not _PreflightDescriptor or descriptor.claimed is not True
+                or receipt not in _LIVE_TRANSPORTS or descriptor.layout is not layout
+                or descriptor.profile is not profile_or_none or descriptor.clock.now != state.clock.now
+                or descriptor.sink is not state.sink):
+            raise ManifestError("replay service transport is not evaluator-owned")
+        if type(descriptor.registry) is not ReplayToolRegistry:
+            raise ManifestError("replay service registry changed")
+        descriptor.registry._validate_locked()
+        _validate_start_arguments(layout, profile_or_none, state.clock, descriptor.embedder,
+                                  descriptor.reranker, descriptor.registry, descriptor.sink,
+                                  descriptor.host, descriptor.port)
+        descriptor.sink._fd()
+        if state.sink._capability not in _LIVE_SINKS:
+            raise ManifestError("replay service transport ownership changed")
+
+        if (state.ready is not True or state.server.should_exit or state.server.force_exit
+                or not state.thread.is_alive() or type(state.port) is not int
+                or not 1 <= state.port <= 65535
+                or state.url != f"http://127.0.0.1:{state.port}/mcp"):
+            raise ManifestError("replay service loopback readiness changed")
+        bound = state.sock.getsockname()
+        if (type(bound) is not tuple or len(bound) != 2 or bound[0] != "127.0.0.1"
+                or bound[1] != state.port or state.sock.fileno() < 0):
+            raise ManifestError("replay service loopback binding changed")
+        if (state.registry_digest != descriptor.registry.digest.sha256
+                or type(state.schema_sha256) is not str or not _HASH.fullmatch(state.schema_sha256)
+                or state.schema_sha256 != descriptor.catalog_sha256):
+            raise ManifestError("replay service manifest changed")
+        current_seal = _transport_seal(layout, profile_or_none, state.clock, descriptor.embedder,
+            descriptor.reranker, descriptor.reranker_receipt, descriptor.registry, descriptor.host,
+            descriptor.port, descriptor.delay_ms, descriptor.app, descriptor.catalog_sha256)
+        if current_seal != descriptor.seal:
+            raise ManifestError("replay service transport seal changed")
+
+        return ReplayServiceAttestation(
+            condition=layout.condition, case_id=layout.case_id, t0=_stamp(layout.t0),
+            lock_sha256=layout.lock_sha256, manifest_sha256=layout.manifest_sha256,
+            layout_seal_sha256=layout.seal_sha256, profile_sha256=(
+                profile_or_none.profile_sha256 if profile_or_none is not None else None),
+            registry_digest=state.registry_digest, catalog_sha256=state.schema_sha256, url=state.url,
+        )
+    except ManifestError:
+        raise
+    except Exception as exc:
+        raise ManifestError("invalid replay service binding") from exc
 
 
 def _stop_replay_service(capability: str, handle: ReplayServiceHandle | None = None) -> None:

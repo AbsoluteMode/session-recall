@@ -38,16 +38,120 @@ def test_replay_tool_module_exposes_closed_service_contract():
     from session_recall.experiment.replay_tools import (
         NormalizedRecallTools,
         OracleExactTools,
+        ReplayServiceAttestation,
         ReplayServiceHandle,
         ReplayTraceSink,
+        attest_replay_service,
         start_replay_service,
         write_mcp_config,
     )
 
     assert all(value is not None for value in (
         NormalizedRecallTools, OracleExactTools, ReplayTraceSink,
-        ReplayServiceHandle, start_replay_service, write_mcp_config,
+        ReplayServiceAttestation, ReplayServiceHandle, attest_replay_service,
+        start_replay_service, write_mcp_config,
     ))
+
+
+def test_attest_replay_service_binds_the_exact_live_r0_service(tmp_path):
+    """Task5 receives a path-free statement for the exact live service pair."""
+    from dataclasses import FrozenInstanceError, fields
+    import session_recall.experiment.replay_tools as module
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import (
+        ReplayServiceAttestation, ReplayTraceSink, attest_replay_service, start_replay_service,
+    )
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.bin", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
+    handle = start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
+                                  transport_receipt=_transport_receipt(registry, layout, sink))
+    try:
+        attestation = attest_replay_service(handle, layout, None)
+        assert type(attestation) is ReplayServiceAttestation
+        assert attestation.condition == layout.condition
+        assert attestation.case_id == layout.case_id
+        assert attestation.t0 == "2026-07-21T13:27:30Z"
+        assert attestation.layout_seal_sha256 == layout.seal_sha256
+        assert attestation.profile_sha256 is None
+        assert attestation.registry_digest == registry.digest.sha256
+        assert attestation.catalog_sha256 == handle.tool_schema_sha256
+        assert attestation.url == handle.url
+        assert {item.name for item in fields(attestation)} == {
+            "condition", "case_id", "t0", "lock_sha256", "manifest_sha256",
+            "layout_seal_sha256", "profile_sha256", "registry_digest", "catalog_sha256", "url",
+        }
+        assert all(type(getattr(attestation, item.name)) in {str, type(None)} for item in fields(attestation))
+        assert not ({"root", "path", "native", "profile"} & set(attestation.__dict__))
+        with pytest.raises(FrozenInstanceError):
+            attestation.url = "http://127.0.0.1:1/mcp"
+
+        receipt = handle._state().transport_receipt
+        module._LIVE_TRANSPORTS.discard(receipt)
+        try:
+            with pytest.raises(ManifestError):
+                attest_replay_service(handle, layout, None)
+        finally:
+            module._LIVE_TRANSPORTS.add(receipt)
+
+        with pytest.raises(ManifestError):
+            attest_replay_service(object(), layout, None)
+        forged = object.__new__(type(handle))
+        with pytest.raises(ManifestError):
+            attest_replay_service(forged, layout, None)
+        import copy
+        with pytest.raises(ManifestError):
+            attest_replay_service(copy.copy(handle), layout, None)
+        with pytest.raises(ManifestError):
+            attest_replay_service(handle, __import__("dataclasses").replace(layout), None)
+        original_case = layout.case_id
+        object.__setattr__(layout, "case_id", "forged-case")
+        with pytest.raises(ManifestError):
+            attest_replay_service(handle, layout, None)
+        object.__setattr__(layout, "case_id", original_case)
+        original_url = handle.url
+        handle.url = "http://127.0.0.1:1/mcp"
+        with pytest.raises(ManifestError):
+            attest_replay_service(handle, layout, None)
+        handle.url = original_url
+    finally:
+        handle.stop()
+    with pytest.raises(ManifestError):
+        attest_replay_service(handle, layout, None)
+
+
+def test_attest_replay_service_rejects_copied_or_mutated_profile(tmp_path):
+    from dataclasses import replace
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.recall_profile import build_frozen_profile, seal_profile
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, attest_replay_service, start_replay_service
+    from tests.experiment.test_recall_profile import _Embedder, _Reranker, _r2, _settings
+
+    layout, lineage = _r2(tmp_path)
+    embedder = _Embedder()
+    profile, sealed = seal_profile(build_frozen_profile(layout, _settings(embedder), embedder, _Reranker(), lineage))
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.bin", forbidden_roots=(sealed.root,))
+    registry = ReplayToolRegistry().lock()
+    handle = start_replay_service(sealed, profile, VirtualClock(T0), embedder, None, registry, sink,
+                                  transport_receipt=_transport_receipt(registry, sealed, sink, profile, embedder=embedder))
+    try:
+        assert attest_replay_service(handle, sealed, profile).profile_sha256 == profile.profile_sha256
+        with pytest.raises(ManifestError):
+            attest_replay_service(handle, sealed, replace(profile))
+        original = profile.case_id
+        object.__setattr__(profile, "case_id", "forged-case")
+        with pytest.raises(ManifestError):
+            attest_replay_service(handle, sealed, profile)
+        object.__setattr__(profile, "case_id", original)
+    finally:
+        handle.stop()
 
 
 def test_trace_sink_rejects_unsafe_and_noncanonical_events(tmp_path):
