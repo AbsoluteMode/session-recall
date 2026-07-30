@@ -61,7 +61,7 @@ _PATH = __import__("re").compile(r"(?:^|[\s\"'=(])(?:/[^\s\"']+|[A-Za-z]:\\[^\s\
 _MAX_TEXT = 240
 _MAX_QUERY = 4096
 _MAX_LIMIT = 100
-_HANDLE_CAPS: dict[str, tuple[weakref.ReferenceType["ReplayServiceHandle"], "_ServiceState"]] = {}
+_HANDLE_CAPS: dict[str, "_ServiceCapability"] = {}
 _SINK_CAPS: dict[str, tuple["ReplayTraceSink", int, int]] = {}
 _RERANKER_CAPS: dict[str, tuple[object, str]] = {}
 _SINK_LOCKS: dict[str, threading.Lock] = {}
@@ -878,6 +878,14 @@ class _ServiceState:
     ready: bool
     transport_versions: dict[str, str]
     transport_receipt: _TransportReceipt
+
+
+@dataclass(frozen=True)
+class _ServiceCapability:
+    """Evaluator-owned mutable-lifecycle and dispatch authority."""
+
+    handle_ref: weakref.ReferenceType["ReplayServiceHandle"]
+    state: _ServiceState
     lifecycle: _ServiceLifecycle
     dispatch_seal: _UvicornDispatchSeal
 
@@ -905,20 +913,21 @@ class ReplayServiceAttestation:
 
 
 class ReplayServiceHandle:
-    def __init__(self, state: _ServiceState) -> None:
+    def __init__(self, state: _ServiceState, lifecycle: _ServiceLifecycle,
+                 dispatch_seal: _UvicornDispatchSeal) -> None:
         self._capability = secrets.token_urlsafe(32)
         self.url, self.port, self.ready = state.url, state.port, state.ready
         self.tool_schema_sha256, self.registry_digest = state.schema_sha256, state.registry_digest
         self.transport_versions = dict(state.transport_versions)
         self._stopped = False
-        _HANDLE_CAPS[self._capability] = (weakref.ref(self), state)
+        _HANDLE_CAPS[self._capability] = _ServiceCapability(weakref.ref(self), state, lifecycle, dispatch_seal)
         self._finalizer = weakref.finalize(self, _abandon_replay_service, self._capability)
 
     def _state(self) -> _ServiceState:
         receipt = _HANDLE_CAPS.get(getattr(self, "_capability", None))
-        if receipt is None or receipt[0]() is not self or self._stopped:
+        if receipt is None or receipt.handle_ref() is not self or self._stopped:
             raise ManifestError("replay service handle is not live")
-        state = receipt[1]
+        state = receipt.state
         if (self.url != state.url or self.port != state.port or self.ready is not state.ready
                 or self.tool_schema_sha256 != state.schema_sha256 or self.registry_digest != state.registry_digest
                 or self.transport_versions != state.transport_versions):
@@ -936,7 +945,7 @@ class ReplayServiceHandle:
         if receipt is None:
             if self._stopped: return
             raise ManifestError("replay service handle is not evaluator-issued")
-        if receipt[0]() is not self:
+        if receipt.handle_ref() is not self:
             raise ManifestError("replay service handle is not evaluator-issued")
         _stop_replay_service(cap, self)
         self._stopped = True
@@ -959,25 +968,27 @@ def attest_replay_service(service: ReplayServiceHandle, layout: ConditionLayout,
         if profile_or_none is not None and type(profile_or_none) is not FrozenRecallProfile:
             raise ManifestError("replay service binding is not evaluator-issued")
         preliminary = service._state()
-        if type(preliminary) is not _ServiceState or type(preliminary.lifecycle) is not _ServiceLifecycle:
+        capability = _HANDLE_CAPS.get(service._capability)
+        if (type(preliminary) is not _ServiceState or type(capability) is not _ServiceCapability
+                or capability.handle_ref() is not service or capability.state is not preliminary):
             raise ManifestError("replay service binding is not evaluator-issued")
         # The lifecycle transition only holds this lock to mark the service as
         # stopping.  It releases before its bounded join, so attestation never
         # waits on teardown while still guaranteeing an all-or-nothing result.
-        with preliminary.lifecycle.lock:
-            if preliminary.lifecycle.stopping:
+        with capability.lifecycle.lock:
+            if capability.lifecycle.stopping:
                 raise ManifestError("replay service handle is not live")
             state = service._state()
-            if state is not preliminary:
+            if _HANDLE_CAPS.get(service._capability) is not capability or state is not preliminary:
                 raise ManifestError("replay service binding is not evaluator-issued")
-            return _attest_live_replay_service(state, layout, profile_or_none)
+            return _attest_live_replay_service(state, capability, layout, profile_or_none)
     except ManifestError:
         raise
     except Exception as exc:
         raise ManifestError("invalid replay service binding") from exc
 
 
-def _attest_live_replay_service(state: _ServiceState, layout: ConditionLayout,
+def _attest_live_replay_service(state: _ServiceState, capability: _ServiceCapability, layout: ConditionLayout,
                                 profile_or_none: FrozenRecallProfile | None) -> ReplayServiceAttestation:
     """Validate an exact live state while its lifecycle lock is held."""
     if state.layout is not layout or state.profile is not profile_or_none:
@@ -1009,7 +1020,7 @@ def _attest_live_replay_service(state: _ServiceState, layout: ConditionLayout,
     descriptor.sink._fd()
     if state.sink._capability not in _LIVE_SINKS:
         raise ManifestError("replay service transport ownership changed")
-    _verify_live_uvicorn_dispatch(state, descriptor)
+    _verify_live_uvicorn_dispatch(state, descriptor, capability.dispatch_seal)
 
     if (state.ready is not True or state.server.should_exit or state.server.force_exit
             or not state.thread.is_alive() or type(state.port) is not int
@@ -1030,13 +1041,21 @@ def _attest_live_replay_service(state: _ServiceState, layout: ConditionLayout,
     if current_seal != descriptor.seal:
         raise ManifestError("replay service transport seal changed")
 
-    return ReplayServiceAttestation(
+    attestation = ReplayServiceAttestation(
         condition=layout.condition, case_id=layout.case_id, t0=_stamp(layout.t0),
         lock_sha256=layout.lock_sha256, manifest_sha256=layout.manifest_sha256,
         layout_seal_sha256=layout.seal_sha256, profile_sha256=(
             profile_or_none.profile_sha256 if profile_or_none is not None else None),
         registry_digest=state.registry_digest, catalog_sha256=state.schema_sha256, url=state.url,
     )
+    # This is the attestation linearization point.  Recheck the evaluator
+    # roots after every fallible seal operation so a mutation while the first
+    # check ran cannot produce a stale result.
+    _verify_live_transport_ownership(state, descriptor, layout, profile_or_none)
+    _verify_live_uvicorn_dispatch(state, descriptor, capability.dispatch_seal)
+    if capability.lifecycle.stopping:
+        raise ManifestError("replay service handle is not live")
+    return attestation
 
 
 def _seal_live_uvicorn_dispatch(server: uvicorn.Server, expected_asgi: object) -> _UvicornDispatchSeal:
@@ -1055,8 +1074,8 @@ def _seal_live_uvicorn_dispatch(server: uvicorn.Server, expected_asgi: object) -
     return seal
 
 
-def _verify_live_uvicorn_dispatch(state: _ServiceState, descriptor: _PreflightDescriptor) -> None:
-    seal = state.dispatch_seal
+def _verify_live_uvicorn_dispatch(state: _ServiceState, descriptor: _PreflightDescriptor,
+                                  seal: _UvicornDispatchSeal) -> None:
     if type(seal) is not _UvicornDispatchSeal or state.server.config is not seal.config:
         raise ManifestError("replay service dispatch changed")
     config = seal.config
@@ -1072,6 +1091,20 @@ def _verify_live_uvicorn_dispatch(state: _ServiceState, descriptor: _PreflightDe
             or config.http_protocol_class is not seal.http_protocol_class
             or config.ws_protocol_class is not seal.ws_protocol_class):
         raise ManifestError("replay service dispatch changed")
+
+
+def _verify_live_transport_ownership(state: _ServiceState, descriptor: _PreflightDescriptor,
+                                     layout: ConditionLayout,
+                                     profile_or_none: FrozenRecallProfile | None) -> None:
+    receipt = state.transport_receipt
+    if (_TRANSPORT_CAPS.get(receipt) is not descriptor or descriptor.claimed is not True
+            or receipt not in _LIVE_TRANSPORTS or descriptor.layout is not layout
+            or descriptor.profile is not profile_or_none or descriptor.clock.now != state.clock.now
+            or descriptor.sink is not state.sink):
+        raise ManifestError("replay service transport ownership changed")
+    descriptor.sink._fd()
+    if state.sink._capability not in _LIVE_SINKS:
+        raise ManifestError("replay service transport ownership changed")
 
 
 def _asgi_dispatch_chain(app: object) -> tuple[object, ...]:
@@ -1092,28 +1125,29 @@ def _asgi_dispatch_chain(app: object) -> tuple[object, ...]:
 def _stop_replay_service(capability: str, handle: ReplayServiceHandle | None = None) -> None:
     """Stop only after join succeeds; a timed-out caller may safely retry."""
     receipt = _HANDLE_CAPS.get(capability)
-    if receipt is None or (handle is not None and receipt[0]() is not handle):
+    if receipt is None or (handle is not None and receipt.handle_ref() is not handle):
         raise ManifestError("replay service handle is not evaluator-issued")
-    state = receipt[1]
-    if type(state) is not _ServiceState or type(state.lifecycle) is not _ServiceLifecycle:
+    state = receipt.state
+    lifecycle = receipt.lifecycle
+    if type(state) is not _ServiceState or type(lifecycle) is not _ServiceLifecycle:
         raise ManifestError("replay service handle is not evaluator-issued")
     # Marking is atomic with attestation, but the bounded thread join is not
     # performed under that lock.  Once marked, future attestations fail even
     # if shutdown needs a retry after a timed-out join.
-    with state.lifecycle.lock:
+    with lifecycle.lock:
         current = _HANDLE_CAPS.get(capability)
-        if (current is None or (handle is not None and current[0]() is not handle)
-                or current[1] is not state):
+        if (current is not receipt or (handle is not None and current.handle_ref() is not handle)
+                or current.state is not state):
             raise ManifestError("replay service handle is not evaluator-issued")
-        state.lifecycle.stopping = True
+        lifecycle.stopping = True
         state.server.should_exit = True
     # Concurrent/retried stops serialize destructive cleanup without making
     # attestation wait through an unbounded operation.
-    with state.lifecycle.teardown_lock:
+    with lifecycle.teardown_lock:
         current = _HANDLE_CAPS.get(capability)
         if current is None:
             return
-        if (handle is not None and current[0]() is not handle) or current[1] is not state:
+        if current is not receipt or (handle is not None and current.handle_ref() is not handle) or current.state is not state:
             raise ManifestError("replay service handle is not evaluator-issued")
         state.thread.join(timeout=5)
         if state.thread.is_alive():
@@ -1586,8 +1620,8 @@ def start_replay_service(layout: ConditionLayout, profile_or_none: FrozenRecallP
         versions = {"mcp": _package_version("mcp"), "uvicorn": _package_version("uvicorn"), "fastmcp": "mcp.server.fastmcp@" + _package_version("mcp")}
         state = _ServiceState(layout, profile_or_none, clock, replay_registry.digest.sha256, descriptor.catalog_sha256,
             url, actual_port, server, sock, thread, descriptor.core, descriptor.store, trace_sink, True, versions,
-            transport_receipt, _ServiceLifecycle(), _seal_live_uvicorn_dispatch(server, descriptor.asgi))
-        return ReplayServiceHandle(state)
+            transport_receipt)
+        return ReplayServiceHandle(state, _ServiceLifecycle(), _seal_live_uvicorn_dispatch(server, descriptor.asgi))
     except BaseException as exc:
         if server is not None:
             server.should_exit = True
