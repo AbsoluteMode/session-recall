@@ -1193,7 +1193,7 @@ Task 4A or Task 4B files.
   host="127.0.0.1", port=0)`, and
   `write_mcp_config(service, destination)`.
 
-- [ ] **Step 1: Write failing normalized Recall/oracle parity tests**
+- [x] **Step 1: Write failing normalized Recall/oracle parity tests**
 
 R2 and oracle expose exactly the same tool names, descriptions, input schemas,
 and output schemas: `search`, `expand`, `step`, `grep`, and
@@ -1244,14 +1244,14 @@ The service combination is strict before binding:
   `degraded` fallback marks the call/run invalid rather than silently changing
   R2 into FTS-only retrieval.
 
-- [ ] **Step 2: Run normalized-tool tests and verify RED**
+- [x] **Step 2: Run normalized-tool tests and verify RED**
 
 Run:
 `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_replay_tools.py -q`
 
 Expected: import fails because `replay_tools.py` does not exist.
 
-- [ ] **Step 3: Implement normalized R2/oracle tools**
+- [x] **Step 3: Implement normalized R2/oracle tools**
 
 Implement the public evidence/cursor mapping, native-reference isolation,
 strict condition/backend combinations, query-failure invalidation,
@@ -1259,7 +1259,7 @@ strict condition/backend combinations, query-failure invalidation,
 specified in Step 1. Reuse Task 4B file/current-time/record-replay primitives;
 do not duplicate their path, schema, clock, or registry validation.
 
-- [ ] **Step 4: Write failing loopback lifecycle, config, and trace tests**
+- [x] **Step 4: Write failing loopback lifecycle, config, and trace tests**
 
 Before binding, the service verifies the Task 4B registry digest against the
 locked case configuration. It never mutates or extends that registry.
@@ -1304,7 +1304,7 @@ call, one R2 call, graceful stop, and immediate port reuse. Add rejected-bind,
 wrong-condition/backend, config-leak, trace-isolation, fixed-additive-delay,
 and post-stop hash-verification tests.
 
-- [ ] **Step 5: Run lifecycle tests and verify RED**
+- [x] **Step 5: Run lifecycle tests and verify RED**
 
 Run:
 `PYTHONPATH=src /Users/maxim/session-recall/.venv/bin/python -m pytest tests/experiment/test_replay_tools.py -q`
@@ -1312,7 +1312,7 @@ Run:
 Expected: normalized in-process tests pass while the unimplemented real
 transport/lifecycle tests fail for the intended reason.
 
-- [ ] **Step 6: Implement the MCP lifecycle above**
+- [x] **Step 6: Implement the MCP lifecycle above**
 
 Build one new FastMCP/ASGI server per handle, bind the socket before server
 startup, perform MCP readiness, route only the prebuilt Task 4B core and Task
@@ -1320,7 +1320,7 @@ startup, perform MCP readiness, route only the prebuilt Task 4B core and Task
 perform bounded shutdown plus post-stop verification exactly as specified in
 Step 4.
 
-- [ ] **Step 7: Run Task 4C plus broad production regressions**
+- [x] **Step 7: Run Task 4C plus broad production regressions**
 
 Run:
 
@@ -1343,7 +1343,7 @@ unless a separately tested platform adapter exists; record OS, architecture,
 Python, SQLite, sqlite-vec, MCP SDK, and filesystem behavior in the sealed
 profile. Do not claim Windows support from chmod-only tests.
 
-- [ ] **Step 8: Commit Task 4C**
+- [x] **Step 8: Commit Task 4C**
 
 ```bash
 git add src/session_recall/experiment/replay_tools.py \
