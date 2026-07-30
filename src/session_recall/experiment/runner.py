@@ -175,8 +175,19 @@ def _run(executor:PopenExecutor,argv:Sequence[str],s:RunSpec,p:SandboxProfiles,s
 def verify_codex_cli_contract(s:RunSpec,executor:PopenExecutor)->IsolationVerdict:
     # This parser-only gate intentionally does not request model inference.
     p=write_client_config(s); version=_run(executor,["codex","--version"],s,p,timeout=10); agent=_run(executor,build_exploration_command(s)[:-2]+["--help"],s,p,timeout=10); report=_run(executor,build_report_command(s)[:-2]+["--help"],s,p,timeout=10)
-    ok=version[0]==0 and version[1].strip()=="codex-cli 0.144.1" and agent[0]==report[0]==0
-    return IsolationVerdict({k:(ok if k=="native_tool_catalog_empty" else False) for k in _CHECKS},{"version":version[1].strip(),"agent_exit":agent[0],"report_exit":report[0]})
+    models=_run(executor,["codex","debug","models"],s,p,timeout=15)
+    disables=[]
+    for feature in _FEATURES:disables += ["--disable",feature]
+    a=_attest(s)
+    prompt_a=_run(executor,["codex","-c",f'mcp_servers.replay.url="{a.url}"',*disables,"debug","prompt-input","contract probe"],s,p,timeout=15)
+    prompt_r=_run(executor,["codex","-c","mcp_servers={}",*disables,"debug","prompt-input","contract probe"],s,p,timeout=15)
+    try:catalog=json.loads(models[1]); catalog_hash=hashlib.sha256(canonical_json_bytes(catalog)).hexdigest()
+    except Exception:catalog_hash=""
+    forbidden=("current date","current time","condition","instructions.md","agents.md")
+    agent_text=prompt_a[1].lower();report_text=prompt_r[1].lower()
+    tools_ok=all(x in agent_text for x in ("search","expand","step","grep","recent_sessions")) and not any(x in report_text for x in ("search","expand","step","grep","recent_sessions","shell","browser"))
+    ok=version[0]==0 and version[1].strip()=="codex-cli 0.144.1" and agent[0]==report[0]==0 and models[0]==0 and catalog_hash==s.config.catalog_sha256 and s.config.resolved_model_id in models[1] and prompt_a[0]==prompt_r[0]==0 and tools_ok and not any(x in agent_text or x in report_text for x in forbidden)
+    return IsolationVerdict({k:(ok if k=="native_tool_catalog_empty" else False) for k in _CHECKS},{"version":version[1].strip(),"catalog_sha256":catalog_hash,"agent_exit":agent[0],"report_exit":report[0],"prompt_agent_exit":prompt_a[0],"prompt_report_exit":prompt_r[0]})
 def _literal(executor:PopenExecutor,s:RunSpec,p:SandboxProfiles,phase:str,script:str)->tuple[bool,str]:
     """Run a literal evaluator probe below the same outer profile prefix.
 
