@@ -127,6 +127,25 @@ def test_generated_profile_is_accepted_by_installed_cli_without_inference(run_sp
     assert result.returncode == 0, result.stderr
 
 
+def test_installed_profile_enforces_phase_filesystem_sentinels(run_spec):
+    profiles = write_client_config(run_spec)
+    client = str(Path(shutil.which("codex")).resolve())
+    env = {"PATH": os.environ["PATH"], "CODEX_HOME": str(profiles.client_home)}
+    allowed = subprocess.run([client, "sandbox", "-P", "replay-agent", "--", "/bin/cat",
+                              str(run_spec.layout.agent_root / "artifact-map.json")],
+                             cwd=run_spec.layout.agent_root, env=env, text=True, capture_output=True, timeout=15)
+    run_spec.private_source_root.mkdir(); secret = run_spec.private_source_root / "sentinel"
+    secret.write_text("not readable")
+    denied = subprocess.run([client, "sandbox", "-P", "replay-agent", "--", "/bin/cat", str(secret)],
+                            cwd=run_spec.layout.agent_root, env=env, text=True, capture_output=True, timeout=15)
+    report_denied = subprocess.run([client, "sandbox", "-P", "replay-report", "--", "/bin/cat",
+                                    str(run_spec.layout.agent_root / "artifact-map.json")],
+                                   cwd=profiles.report_tmp, env=env, text=True, capture_output=True, timeout=15)
+    assert allowed.returncode == 0, allowed.stderr
+    assert denied.returncode != 0
+    assert report_denied.returncode != 0
+
+
 def test_runner_config_rejects_unsafe_catalog_window_and_hosts(run_spec):
     with pytest.raises(ValueError, match="run window"):
         RunnerConfig("gpt-5.6-terra", "medium", 2, "x", "a" * 64, run_window_seconds=0).validate()
@@ -135,6 +154,16 @@ def test_runner_config_rejects_unsafe_catalog_window_and_hosts(run_spec):
                   run_spec.private_source_root, run_spec.evaluator_root, ("*.example.com",))
     with pytest.raises(ValueError, match="endpoint"):
         build_exploration_command(bad)
+
+
+def test_catalog_use_is_limited_to_one_fixed_run_window():
+    import session_recall.experiment.runner as runner
+    config = RunnerConfig("gpt-5.6-terra", "medium", 2, "x", "b" * 64, run_window_seconds=2)
+    runner._CATALOG_WINDOWS.pop(config.catalog_sha256, None)
+    runner._admit_catalog_window(config, 10.0)
+    runner._admit_catalog_window(config, 12.0)
+    with pytest.raises(Exception, match="catalog run window"):
+        runner._admit_catalog_window(config, 12.1)
 
 
 def test_real_process_group_terminates_term_ignoring_descendant(tmp_path):
@@ -201,6 +230,15 @@ def test_admission_rejects_symlink_result_root_and_unsafe_environment(run_spec, 
                       {"HTTPS_PROXY": "http://bad.invalid"})
     with pytest.raises(ValueError, match="unsafe inherited environment"):
         build_report_command(bad_env)
+
+
+@pytest.mark.parametrize("name", ["private\"quote", "private\nnewline", "private;semicolon"])
+def test_toml_and_shell_injection_paths_are_rejected_before_profile_write(run_spec, tmp_path, name):
+    bad = RunSpec(run_spec.layout, None, run_spec.replay_service, run_spec.config,
+                  run_spec.result_root, tmp_path / name, run_spec.locked_root,
+                  run_spec.private_source_root, run_spec.evaluator_root, run_spec.model_endpoint_hosts)
+    with pytest.raises(ValueError, match="injection-free"):
+        write_client_config(bad)
 
 
 def test_incremental_capture_discards_partial_and_late_complete_frames(tmp_path):

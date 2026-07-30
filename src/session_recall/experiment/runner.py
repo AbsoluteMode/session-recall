@@ -54,6 +54,7 @@ _UNSAFE_ENV = re.compile(
     r"proxy|^CODEX_|^CLAUDE_|key|token|secret|password|^CI$|^SSH_|cloud|vault",
     re.IGNORECASE,
 )
+_CATALOG_WINDOWS: dict[str, tuple[float, int]] = {}
 
 
 class RunningProcess(Protocol):
@@ -231,12 +232,21 @@ def _git_contained(path: Path) -> bool:
     return path.is_relative_to(Path(root).resolve())
 
 
+def _admit_catalog_window(config: RunnerConfig, now: float | None = None) -> None:
+    """Keep all uses of one verified catalog inside its fixed bounded window."""
+    current = time.monotonic() if now is None else now
+    first, limit = _CATALOG_WINDOWS.setdefault(config.catalog_sha256, (current, config.run_window_seconds))
+    if limit != config.run_window_seconds or current < first or current - first > limit:
+        raise ManifestError("catalog run window expired or changed")
+
+
 def _attest(spec: RunSpec):
     if type(spec.layout) is not ConditionLayout or type(spec.replay_service) is not ReplayServiceHandle:
         raise ManifestError("evaluator-issued layout and replay service required")
     if spec.profile is not None and type(spec.profile) is not FrozenRecallProfile:
         raise ManifestError("evaluator-issued profile required")
     spec.config.validate()
+    _admit_catalog_window(spec.config)
     roots = _roots(spec)
     _hosts(spec.model_endpoint_hosts)
     if roots["locked"] != spec.layout.locked_root:
