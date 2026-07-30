@@ -888,6 +888,16 @@ def _publish_immutable(root: Path, files: Mapping[str, bytes]) -> None:
             os.fsync(parent_fd)
         finally:
             os.close(parent_fd)
+        # Verify the published names through fresh no-follow descriptors.
+        for name, expected in files.items():
+            fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                actual = bytearray()
+                while block := os.read(fd, 65536): actual.extend(block)
+            finally:
+                os.close(fd)
+            if bytes(actual) != expected:
+                raise ManifestError("post-publication output verification failed")
     except Exception:
         shutil.rmtree(stage, ignore_errors=True)
         raise
@@ -900,14 +910,22 @@ def _stop_verified(spec: RunSpec) -> None:
         raise ManifestError("sealed inputs changed during terminal shutdown")
 
 
-def _result_files(result: RunResult) -> dict[str, bytes]:
+def _result_files(result: RunResult, spec: RunSpec) -> dict[str, bytes]:
     """Construct the complete immutable set before publication begins."""
     events = b"".join(canonical_json_bytes(event) + b"\n" for event in result.accepted_events)
-    report = canonical_json_bytes(dict(result.report or {}))
+    # ``null`` is the explicit absent-report representation; ``{}`` would
+    # misleadingly look like a malformed readiness report.
+    report = canonical_json_bytes(dict(result.report) if result.report is not None else None)
     usage = canonical_json_bytes(dict(result.usage))
     run = {
         "schema_version": 1, "status": result.status, "reason": result.reason,
-        "catalog_sha256": result.verdict.evidence.get("catalog_sha256"),
+        "catalog_sha256": spec.config.catalog_sha256,
+        "model": spec.config.model, "resolved_model_id": spec.config.resolved_model_id,
+        "reasoning_effort": spec.config.reasoning_effort, "deadline_minutes": spec.config.deadline_minutes,
+        "context_window_tokens": spec.config.context_window_tokens,
+        "provider_hosts": list(spec.model_endpoint_hosts),
+        "layout_seal_sha256": spec.layout.seal_sha256,
+        "report_schema_sha256": sha256_path(Path(__file__).with_name("report.schema.json")),
         "checks": dict(result.verdict.checks), "probe_evidence": dict(result.verdict.evidence),
         "events_sha256": hashlib.sha256(events).hexdigest(),
         "report_sha256": hashlib.sha256(report).hexdigest(),
@@ -958,7 +976,10 @@ def execute_run(spec: RunSpec, executor: PopenExecutor, clock: MonotonicClock) -
                 report_argv, _ = _pin_argv(spec, build_report_command(spec))
                 report_process = executor.start(report_argv, cwd=profiles.report_tmp,
                                                 env=_environment(spec, profiles, "report"))
-                out, _err = report_process.communicate(envelope.decode("utf-8"), timeout=120)  # type: ignore[attr-defined]
+                remaining = deadline + 120 - clock.monotonic()
+                if remaining <= 0:
+                    raise ManifestError("absolute report cutoff elapsed")
+                out, _err = report_process.communicate(envelope.decode("utf-8"), timeout=remaining)  # type: ignore[attr-defined]
                 _terminate_group(report_process)
                 report_process = None
                 report, provider_usage = parse_codex_events((out or "").splitlines(), report_phase=True)
@@ -990,7 +1011,7 @@ def execute_run(spec: RunSpec, executor: PopenExecutor, clock: MonotonicClock) -
         result = RunResult(status, tuple(events), report, usage, verdict, spec.result_root, reason)
         if admitted:
             try:
-                _publish_immutable(spec.result_root, _result_files(result))
+                _publish_immutable(spec.result_root, _result_files(result, spec))
             except BaseException as exc:
                 # Publishing failure must never masquerade as a successful run.
                 result = RunResult("not_ready", tuple(events), report, usage, verdict,

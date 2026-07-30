@@ -332,6 +332,10 @@ def test_execute_preflight_failure_stops_live_service_and_publishes_terminal_set
     result = execute_run(run_spec, FakeExecutor(), Clock())
     assert result.status == "not_ready" and result.reason == "isolation preflight failed"
     assert {p.name for p in run_spec.result_root.iterdir()} == {"events.jsonl", "report.json", "usage.json", "RUN.json"}
+    assert (run_spec.result_root / "report.json").read_bytes() == b"null"
+    run = json.loads((run_spec.result_root / "RUN.json").read_bytes())
+    assert run["catalog_sha256"] == run_spec.config.catalog_sha256
+    assert run["model"] == "gpt-5.6-terra" and run["deadline_minutes"] == 2
     from session_recall.experiment.models import ManifestError
     from session_recall.experiment.replay_tools import attest_replay_service
     with pytest.raises(ManifestError, match="not live"):
