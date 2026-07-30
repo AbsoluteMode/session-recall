@@ -154,6 +154,91 @@ def test_attest_replay_service_rejects_copied_or_mutated_profile(tmp_path):
         handle.stop()
 
 
+def test_attestation_rejects_mutated_uvicorn_live_dispatch(tmp_path):
+    """The dispatch object Uvicorn actually consults is part of the binding."""
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import ManifestError, VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, attest_replay_service, start_replay_service
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.bin", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
+    handle = start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
+                                  transport_receipt=_transport_receipt(registry, layout, sink))
+    try:
+        config = handle._state().server.config
+        original = config.loaded_app
+
+        async def replacement(scope, receive, send):
+            await send({"type": "http.response.start", "status": 204, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        config.loaded_app = replacement
+        with pytest.raises(ManifestError, match="dispatch"):
+            attest_replay_service(handle, layout, None)
+        config.loaded_app = original
+    finally:
+        handle.stop()
+
+
+def test_attestation_and_stop_are_atomic_at_the_transport_seal(tmp_path, monkeypatch):
+    """Stopping cannot finish while a live attestation holds its seal check."""
+    import threading
+    import session_recall.experiment.replay_tools as module
+    from session_recall.experiment.bundle import lock_bundle, materialize_condition
+    from session_recall.experiment.models import VirtualClock
+    from session_recall.experiment.replay_core import ReplayToolRegistry
+    from session_recall.experiment.replay_tools import ReplayTraceSink, attest_replay_service, start_replay_service
+    from tests.experiment.test_bundle import _registry, _sandbox, _valid_case
+
+    manifest, root, capture = _valid_case(tmp_path)
+    locked = lock_bundle(root, manifest, capture, _registry(tmp_path), _sandbox(), tmp_path / "locked")
+    layout = materialize_condition(locked, "R0", tmp_path / "layout")
+    sink = ReplayTraceSink(tmp_path / "evaluator" / "trace.bin", forbidden_roots=(layout.root,))
+    registry = ReplayToolRegistry().lock()
+    handle = start_replay_service(layout, None, VirtualClock(T0), None, None, registry, sink,
+                                  transport_receipt=_transport_receipt(registry, layout, sink))
+    entered, release, stop_done = threading.Event(), threading.Event(), threading.Event()
+    original = module._transport_seal
+
+    def paused_seal(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, "_transport_seal", paused_seal)
+    outcome = []
+
+    def attest() -> None:
+        try:
+            outcome.append(attest_replay_service(handle, layout, None))
+        except BaseException as exc:
+            outcome.append(exc)
+
+    def stop() -> None:
+        try:
+            handle.stop()
+        finally:
+            stop_done.set()
+
+    attester = threading.Thread(target=attest)
+    stopper = threading.Thread(target=stop)
+    attester.start()
+    assert entered.wait(5)
+    stopper.start()
+    assert not stop_done.wait(0.25)
+    release.set()
+    attester.join(timeout=5)
+    stopper.join(timeout=5)
+    assert not attester.is_alive() and not stopper.is_alive()
+    assert len(outcome) == 1 and not isinstance(outcome[0], BaseException)
+    assert stop_done.is_set()
+
+
 def test_trace_sink_rejects_unsafe_and_noncanonical_events(tmp_path):
     from session_recall.experiment.models import ManifestError
     from session_recall.experiment.replay_tools import ReplayTraceSink
