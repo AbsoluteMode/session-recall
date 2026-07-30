@@ -176,6 +176,8 @@ def _stamp(value: datetime) -> str:
 def _no_symlink_components(path: Path, name: str) -> Path:
     if not path.is_absolute() or any(c in str(path) for c in "\n\r\"' ;|&$`()<>*?[]{}\\"):
         raise ValueError(f"{name} must be an absolute injection-free path")
+    if ".." in path.parts:
+        raise ValueError(f"{name} must not contain parent traversal")
     probe = path
     while probe != probe.parent:
         try:
@@ -212,8 +214,10 @@ def _hosts(hosts: tuple[str, ...]) -> tuple[str, ...]:
     if not hosts:
         raise ValueError("pinned endpoint hosts are required")
     forbidden = {"localhost", "127.0.0.1", "::1", "169.254.169.254"}
-    if any(not isinstance(host, str) or not _HOST.fullmatch(host) or host in forbidden
-           or "*" in host or "/" in host or host.replace(".", "").isdigit()
+    if any(not isinstance(host, str) or host != host.lower() or not _HOST.fullmatch(host) or host in forbidden
+           or ".." in host or host.endswith(".") or host.endswith(".internal")
+           or "metadata" in host or "*" in host or "/" in host or host.replace(".", "").isdigit()
+           or host.startswith("0x")
            for host in hosts):
         raise ValueError("invalid endpoint host")
     if len(set(hosts)) != len(hosts):
@@ -222,9 +226,12 @@ def _hosts(hosts: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _git_contained(path: Path) -> bool:
+    parent = path.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
     try:
         root = subprocess.check_output(
-            ["git", "-C", str(path.parent), "rev-parse", "--show-toplevel"],
+            ["git", "-C", str(parent), "rev-parse", "--show-toplevel"],
             text=True, stderr=subprocess.DEVNULL, timeout=2,
         ).strip()
     except (OSError, subprocess.SubprocessError):
@@ -309,9 +316,12 @@ def _copy_minimal_auth(destination: Path) -> None:
         if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode) and info.st_size <= 1024 * 1024:
             fd = os.open(destination / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
-                with source.open("rb") as read_handle:
-                    for block in iter(lambda: read_handle.read(65536), b""):
-                        os.write(fd, block)
+                source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    while block := os.read(source_fd, 65536):
+                        _write_all(fd, block)
+                finally:
+                    os.close(source_fd)
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -350,13 +360,19 @@ def write_client_config(spec: RunSpec) -> SandboxProfiles:
     # The default is top-level; ``permissions`` itself is the profile map.
     # This prevents a silent fallback to a user-global permission profile.
     lines = ["default_permissions = \"replay-agent\"", ""]
+    runtime_paths = _runtime_dependencies(spec.config)
+    runtime_allow = tuple(dict.fromkeys((*runtime_paths, *(path.parent for path in runtime_paths),
+                                         runtime_paths[0].parent.parent,
+                                         Path("/System/Library/OpenSSL"), Path("/etc/ssl"))))
     for name, agent in (("replay-agent", True), ("replay-report", False)):
         temp = client_tmp if agent else report_tmp
         lines.extend((
             f"[permissions.{name}.filesystem]", '":minimal" = "read"',
             f"{quote(roots['agent'])} = \"read\"" if agent else f"{quote(roots['agent'])} = \"deny\"",
+            f"{quote(home)} = \"read\"",
             f"{quote(temp)} = \"write\"",
         ))
+        lines.extend(f"{quote(path)} = \"read\"" for path in runtime_allow)
         if not agent:
             lines.append(f"{quote(schema)} = \"read\"")
         for key in ("layout", "service", "locked", "source", "evaluator", "result"):
@@ -428,7 +444,7 @@ def _debug_command(spec: RunSpec, phase: str, *command: str) -> list[str]:
 
 def _project_event(event: Mapping[str, object]) -> dict[str, object]:
     """Structural allowlist of complete model-visible Codex events only."""
-    if set(event) <= {"type", "message", "tool_call", "tool_result", "content"}:
+    if event.get("type") in {"assistant", "tool_call", "tool_result"} and set(event) <= {"type", "message", "tool_call", "tool_result", "content"}:
         allowed = {"type", "message", "tool_call", "tool_result", "content"}
         if set(event) - allowed or not isinstance(event.get("type"), str):
             raise ValueError("non-model-visible event")
@@ -482,22 +498,24 @@ def count_visible_tokens(text: str) -> dict[str, int | str]:
 
 def _runtime_path(spec: RunSpec) -> str:
     """Build PATH from the resolved client and its inspected interpreter only."""
-    executable, _ = _resolved_codex(spec.config)
-    paths = [executable.parent, Path("/usr/bin"), Path("/bin")]
+    paths = [path.parent for path in _runtime_dependencies(spec.config)] + [Path("/usr/bin"), Path("/bin")]
+    return os.pathsep.join(str(path) for path in dict.fromkeys(paths))
+
+
+def _runtime_dependencies(config: RunnerConfig) -> tuple[Path, ...]:
+    executable, _ = _resolved_codex(config)
+    paths = [executable]
     try:
         first_line = executable.open("rb").readline(512).decode("utf-8", "strict")
-    except (OSError, UnicodeDecodeError):
-        first_line = ""
+    except (OSError, UnicodeDecodeError): first_line = ""
     if first_line.startswith("#!") and "/env node" in first_line:
         node = shutil.which("node")
-        if node is None:
-            raise ManifestError("pinned Codex node runtime is unavailable")
+        if node is None: raise ManifestError("pinned Codex node runtime is unavailable")
         runtime = Path(node).resolve(strict=True)
-        info = runtime.stat()
-        if not runtime.is_file() or not (info.st_mode & stat.S_IXUSR):
+        if not runtime.is_file() or not (runtime.stat().st_mode & stat.S_IXUSR):
             raise ManifestError("pinned Codex node runtime is unsafe")
-        paths.insert(1, runtime.parent)
-    return os.pathsep.join(str(path) for path in dict.fromkeys(paths))
+        paths.append(runtime)
+    return tuple(paths)
 
 
 def _environment(spec: RunSpec, profiles: SandboxProfiles, phase: str) -> dict[str, str]:
@@ -527,8 +545,20 @@ def _resolved_codex(config: RunnerConfig) -> tuple[Path, str]:
 
 def _pin_argv(spec: RunSpec, argv: Sequence[str]) -> tuple[list[str], dict[str, str]]:
     executable, digest = _resolved_codex(spec.config)
-    pinned = [str(executable) if item == "codex" else item for item in argv]
-    return pinned, {"executable": str(executable), "sha256": digest}
+    dependencies = _runtime_dependencies(spec.config)
+    node = next((path for path in dependencies if path.name == "node"), None)
+    pinned: list[str] = []
+    for item in argv:
+        if item != "codex":
+            pinned.append(item)
+        elif node is None:
+            pinned.append(str(executable))
+        else:
+            # Do not rely on /usr/bin/env finding node after the outer sandbox
+            # deliberately removes inherited PATH entries.
+            pinned.extend((str(node), str(executable)))
+    return pinned, {"executable": str(executable), "sha256": digest,
+                    "runtime": [str(path) for path in dependencies]}
 
 
 def _terminate_group(proc: RunningProcess, grace_seconds: float = 1.0) -> None:
@@ -587,8 +617,8 @@ def _verify_codex_cli_contract(spec: RunSpec, executor: PopenExecutor,
     """Seal syntax/catalog/prompt-input facts using no-inference client commands."""
     _attest(spec)
     version = _run(executor, ["codex", "--version"], spec, profiles, "exploration", timeout=10)
-    agent_help = _run(executor, build_exploration_command(spec)[:-2] + ["--help"], spec, profiles, "exploration", timeout=10)
-    report_help = _run(executor, build_report_command(spec)[:-2] + ["--help"], spec, profiles, "report", timeout=10)
+    agent_help = _run(executor, build_exploration_command(spec) + ["--help"], spec, profiles, "exploration", timeout=10)
+    report_help = _run(executor, build_report_command(spec) + ["--help"], spec, profiles, "report", timeout=10)
     catalog = _run(executor, _debug_command(spec, "exploration", "debug", "models"), spec, profiles, "exploration", timeout=15)
     try:
         catalog_value = json.loads(catalog[1])
@@ -802,12 +832,15 @@ def _capture_exploration(proc: RunningProcess, clock: MonotonicClock, deadline: 
                     raw_event = json.loads(frame)
                     if not isinstance(raw_event, dict):
                         raise ValueError
+                    if raw_event.get("type") in {"turn.completed", "response.completed", "usage", "thread.started"}:
+                        continue
                     projected = _project_event(raw_event)
                 except (ValueError, json.JSONDecodeError) as exc:
                     raise ManifestError("malformed exploration JSONL") from exc
-                if clock.monotonic() <= deadline:
+                receipt_time = clock.monotonic()
+                if receipt_time <= deadline:
                     events.append(projected)
-                    receipts.append({"received_monotonic": clock.monotonic(), "sha256": hashlib.sha256(frame).hexdigest()})
+                    receipts.append({"received_monotonic": receipt_time, "sha256": hashlib.sha256(frame).hexdigest()})
         if proc.poll() is not None and not selected:
             break
     selector.close()
@@ -861,7 +894,7 @@ def _publish_immutable(root: Path, files: Mapping[str, bytes]) -> None:
 
 
 def _stop_verified(spec: RunSpec) -> None:
-    _attest(spec)
+    # Lifecycle ownership must not depend on a second successful admission.
     spec.replay_service.stop()
     if not verify_layout_hash(spec.layout) or (spec.profile is not None and not verify_profile_hash(spec.profile)):
         raise ManifestError("sealed inputs changed during terminal shutdown")
@@ -926,6 +959,7 @@ def execute_run(spec: RunSpec, executor: PopenExecutor, clock: MonotonicClock) -
                 report_process = executor.start(report_argv, cwd=profiles.report_tmp,
                                                 env=_environment(spec, profiles, "report"))
                 out, _err = report_process.communicate(envelope.decode("utf-8"), timeout=120)  # type: ignore[attr-defined]
+                _terminate_group(report_process)
                 report_process = None
                 report, provider_usage = parse_codex_events((out or "").splitlines(), report_phase=True)
                 usage = {**provider_usage, **usage}

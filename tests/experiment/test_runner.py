@@ -80,6 +80,9 @@ def test_report_envelope_never_accepts_harness_or_usage_records(run_spec):
         build_report_envelope(run_spec, [{"type": "turn.completed", "usage": {}}])
     with pytest.raises(ValueError, match="private"):
         build_report_envelope(run_spec, [{"type": "assistant", "content": "private source"}])
+    from session_recall.experiment.runner import _project_event
+    with pytest.raises(ValueError, match="model-visible"):
+        _project_event({"type": "usage", "content": "x"})
 
 
 def test_event_and_provider_usage_parser_requires_one_complete_receipt():
@@ -214,6 +217,31 @@ def test_admission_rejects_loopback_ip_wildcard_and_path_hosts(run_spec, host):
                   run_spec.private_source_root, run_spec.evaluator_root, (host,))
     with pytest.raises(ValueError, match="endpoint"):
         build_exploration_command(bad)
+
+
+@pytest.mark.parametrize("host", ["api..openai.com", "0x7f000001", "metadata.google.internal", "METADATA.GOOGLE.INTERNAL"])
+def test_admission_rejects_encoded_and_metadata_hosts(run_spec, host):
+    bad = RunSpec(run_spec.layout, None, run_spec.replay_service, run_spec.config,
+                  run_spec.result_root, run_spec.private_root, run_spec.locked_root,
+                  run_spec.private_source_root, run_spec.evaluator_root, (host,))
+    with pytest.raises(ValueError, match="endpoint"):
+        build_exploration_command(bad)
+
+
+def test_nonexistent_result_below_git_worktree_is_rejected(run_spec):
+    from session_recall.experiment.runner import _git_contained
+    inside = Path(__file__).parents[2] / ".task5-result-does-not-exist" / "run"
+    assert _git_contained(inside) is True
+
+
+def test_exact_inner_cli_help_has_runtime_and_private_auth_read_access(run_spec):
+    from session_recall.experiment.runner import _environment, _pin_argv
+    profiles = write_client_config(run_spec)
+    argv, _ = _pin_argv(run_spec, build_exploration_command(run_spec) + ["--help"])
+    result = subprocess.run(argv, cwd=run_spec.layout.agent_root,
+                            env=_environment(run_spec, profiles, "exploration"), text=True,
+                            capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stderr
 
 
 def test_admission_rejects_symlink_result_root_and_unsafe_environment(run_spec, tmp_path):
