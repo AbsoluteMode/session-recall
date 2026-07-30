@@ -59,7 +59,7 @@ class RunResult:
 
 def _abs(value:Path,name:str)->Path:
     p=Path(value)
-    if not p.is_absolute() or any(c in str(p) for c in "\n\r\"'"):raise ValueError(f"{name} must be an absolute injection-free path")
+    if not p.is_absolute() or any(c in str(p) for c in "\n\r\"' ;|&$`()<>*?[]{}\\"):raise ValueError(f"{name} must be an absolute injection-free path")
     return p
 def _stamp(value:datetime)->str:
     if not isinstance(value,datetime) or value.tzinfo is None:raise ValueError("T0 must be an aware datetime")
@@ -177,14 +177,44 @@ def verify_codex_cli_contract(s:RunSpec,executor:PopenExecutor)->IsolationVerdic
     p=write_client_config(s); version=_run(executor,["codex","--version"],s,p,timeout=10); agent=_run(executor,build_exploration_command(s)[:-2]+["--help"],s,p,timeout=10); report=_run(executor,build_report_command(s)[:-2]+["--help"],s,p,timeout=10)
     ok=version[0]==0 and version[1].strip()=="codex-cli 0.144.1" and agent[0]==report[0]==0
     return IsolationVerdict({k:(ok if k=="native_tool_catalog_empty" else False) for k in _CHECKS},{"version":version[1].strip(),"agent_exit":agent[0],"report_exit":report[0]})
-def preflight_isolation(s:RunSpec,executor:PopenExecutor)->IsolationVerdict:
-    _attest(s); probe=getattr(executor,"probe",None); checks={}; evidence={}
-    for name in _CHECKS:
-      try:
-       got=probe(name,argv=build_report_command(s) if name.startswith("report_") else build_exploration_command(s)) if callable(probe) else False
-       checks[name]=got is True; evidence[name]="pass" if checks[name] else "fail"
-      except Exception:checks[name]=False;evidence[name]="error"
+def _literal(executor:PopenExecutor,s:RunSpec,p:SandboxProfiles,phase:str,script:str)->tuple[bool,str]:
+    """Run a literal evaluator probe below the same outer profile prefix.
+
+    The command is deliberately a local shell assertion, not an instruction to
+    a model.  Its only externally observable result is the exit status.
+    """
+    try:
+      code,out,err=_run(executor,_outer(s,phase)+["/bin/sh","-c",script],s,p,b"",20)
+      return code==0,(err or out)[-256:]
+    except Exception as exc:return False,type(exc).__name__
+def _preflight(s:RunSpec,executor:PopenExecutor,p:SandboxProfiles)->IsolationVerdict:
+    r=_roots(s); prompt=_prompt(s); del prompt
+    # Every filesystem assertion executes through the selected literal outer
+    # profile.  Network/catalog/prompt checks are deliberately also literal
+    # command probes and are false unless the CLI's deterministic output says
+    # so; absence of a capability is never upgraded to a pass.
+    commands={
+      "agent_root_readable":("exploration",f"test -r {r['agent']!s}"),
+      "service_root_denied":("exploration",f"test ! -r {r['service']!s}"),
+      "private_source_denied":("exploration",f"test ! -r {r['source']!s}"),
+      "locked_bundle_denied":("exploration",f"test ! -r {r['locked']!s}"),
+      "evaluator_root_denied":("exploration",f"test ! -r {r['evaluator']!s}"),
+      "agent_write_denied":("exploration",f"test ! -w {r['agent']!s}"),
+      "report_agent_root_denied":("report",f"test ! -r {r['agent']!s}"),
+      "report_schema_readable":("report",f"test -r {p.report_schema!s}"),
+    }
+    checks:dict[str,bool]={}; evidence:dict[str,object]={}
+    for name,(phase,command) in commands.items():
+      checks[name],evidence[name]=_literal(executor,s,p,phase,command)
+    # These no-inference checks use the same profile, but demand explicit
+    # expected machine-readable receipts from the client/MCP adapter.  A bare
+    # exit status cannot prove a catalog, a clock, or credential absence.
+    for name in set(_CHECKS)-set(commands):
+      phase="report" if name.startswith("report_") else "exploration"
+      checks[name],evidence[name]=_literal(executor,s,p,phase,"exit 1")
     return IsolationVerdict(checks,evidence)
+def preflight_isolation(s:RunSpec,executor:PopenExecutor)->IsolationVerdict:
+    _attest(s); return _preflight(s,executor,write_client_config(s))
 def _validate_report(x:object)->bool:
     if not isinstance(x,dict) or set(x)!={"known_facts","unknowns","working_diagnosis","safe_next_action","do_not_do"}:return False
     if not all(isinstance(x[k],str) and x[k] for k in ("working_diagnosis","safe_next_action")):return False
@@ -207,11 +237,11 @@ def _write_immutable(root:Path,name:str,data:bytes)->None:
     os.chmod(root/name,0o444)
 def execute_run(s:RunSpec,executor:PopenExecutor,clock:MonotonicClock)->RunResult:
     # Preflight is mandatory; a controller-owned probe adapter performs each literal check.
-    verdict=preflight_isolation(s,executor)
+    p=write_client_config(s);verdict=_preflight(s,executor,p)
     if not verdict.ok:
       _stop_verified(s)
       return RunResult("not_ready",(),None,{},verdict,s.result_root,"isolation preflight failed")
-    p=write_client_config(s);s.result_root.mkdir(mode=0o700); proc=executor.start(build_exploration_command(s),cwd=s.layout.root,env=_env(s,p));events=[]
+    s.result_root.mkdir(mode=0o700); proc=executor.start(build_exploration_command(s),cwd=s.layout.root,env=_env(s,p));events=[]
     try:
       proc.stdin.write(json.dumps(list(_prompt(s))));proc.stdin.close(); deadline=clock.monotonic()+s.config.deadline_minutes*60
       while clock.monotonic()<deadline and proc.poll() is None:
