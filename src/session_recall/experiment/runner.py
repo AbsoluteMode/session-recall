@@ -56,7 +56,10 @@ _UNSAFE_ENV = re.compile(
     re.IGNORECASE,
 )
 _CATALOG_WINDOWS: dict[str, tuple[float, int]] = {}
-_PREPARED_PREFLIGHTS: weakref.WeakKeyDictionary["PreparedPreflight", tuple["RunSpec", "SandboxProfiles", "IsolationVerdict"]] = weakref.WeakKeyDictionary()
+# ``WeakKeyDictionary`` follows object equality, which is wrong for a
+# capability: a shallow copy of a frozen dataclass compares equal to the
+# original.  Store identity tokens with weak references instead.
+_PREPARED_PREFLIGHTS: dict[int, tuple[weakref.ReferenceType["PreparedPreflight"], "RunSpec", "SandboxProfiles", "IsolationVerdict"]] = {}
 
 
 class RunningProcess(Protocol):
@@ -186,17 +189,22 @@ def _prepare_preflight(spec: RunSpec, profiles: SandboxProfiles,
     if not verdict.ok:
         raise ManifestError("cannot prepare a failed isolation verdict")
     prepared = PreparedPreflight(object())
-    _PREPARED_PREFLIGHTS[prepared] = (spec, profiles, verdict)
+    token = id(prepared)
+    def discard(reference: weakref.ReferenceType[PreparedPreflight], *, _token: int = token) -> None:
+        current = _PREPARED_PREFLIGHTS.get(_token)
+        if current is not None and current[0] is reference:
+            _PREPARED_PREFLIGHTS.pop(_token, None)
+    _PREPARED_PREFLIGHTS[token] = (weakref.ref(prepared, discard), spec, profiles, verdict)
     return prepared
 
 
 def _consume_prepared_preflight(spec: RunSpec, prepared: PreparedPreflight) -> tuple[SandboxProfiles, IsolationVerdict]:
     if type(prepared) is not PreparedPreflight:
         raise ManifestError("prepared preflight is not evaluator-issued")
-    bound = _PREPARED_PREFLIGHTS.pop(prepared, None)
-    if bound is None or bound[0] is not spec:
+    bound = _PREPARED_PREFLIGHTS.pop(id(prepared), None)
+    if bound is None or bound[0]() is not prepared or bound[1] is not spec:
         raise ManifestError("prepared preflight is not evaluator-issued")
-    return bound[1], bound[2]
+    return bound[2], bound[3]
 
 
 def _stamp(value: datetime) -> str:
@@ -407,7 +415,10 @@ def write_client_config(spec: RunSpec) -> SandboxProfiles:
         lines.extend(f"{quote(path)} = \"read\"" for path in runtime_allow)
         if not agent:
             lines.append(f"{quote(schema)} = \"read\"")
-        for key in ("layout", "service", "locked", "source", "evaluator", "result"):
+        # The private parent is denied as well.  The three exact children above
+        # are the only client-runtime exceptions; without this rule a future
+        # file placed directly below ``private`` would silently become visible.
+        for key in ("layout", "service", "private", "locked", "source", "evaluator", "result"):
             # layout is denied explicitly even though its agent child is allowed above.
             if key != "agent":
                 lines.append(f"{quote(roots[key])} = \"deny\"")
@@ -790,26 +801,82 @@ def _literal(executor: PopenExecutor, spec: RunSpec, profiles: SandboxProfiles, 
         return False, {"error": type(exc).__name__}
 
 
+def _literal_bytes(executor: PopenExecutor, spec: RunSpec, profiles: SandboxProfiles,
+                   phase: str, path: Path, expected: bytes, *, permitted: bool) -> tuple[bool, dict[str, object]]:
+    """Read one existing sentinel through an exact outer profile.
+
+    A permission verdict is meaningful only if the target is an existing
+    regular file with known bytes.  In particular, this deliberately does not
+    use ``test -r``: that test also succeeds/fails for absent directories and
+    cannot distinguish a bad profile from a bad fixture.
+    """
+    try:
+        code, out, err = _run(executor, _outer(spec, phase) + ["/bin/cat", str(path)],
+                              spec, profiles, phase, timeout=20)
+        actual = out.encode("utf-8", "surrogateescape")
+        if permitted:
+            ok = code == 0 and actual == expected
+        else:
+            # A denial must not return the sentinel.  This also rejects a
+            # surprising successful read of a substituted file.
+            ok = code != 0 and actual != expected
+        return ok, {
+            "exit": code, "path_sha256": hashlib.sha256(expected).hexdigest(),
+            "stdout_sha256": hashlib.sha256(actual).hexdigest(),
+            "stderr": err[-512:],
+        }
+    except Exception as exc:
+        return False, {"error": type(exc).__name__,
+                       "path_sha256": hashlib.sha256(expected).hexdigest()}
+
+
 def _preflight(spec: RunSpec, executor: PopenExecutor, profiles: SandboxProfiles,
                contract: IsolationVerdict | None = None) -> IsolationVerdict:
     roots = _roots(spec)
     q = lambda path: shlex.quote(str(path))
-    probes = {
-        "agent_root_readable": ("exploration", f"test -r {q(roots['agent'])}"),
-        "service_root_denied": ("exploration", f"test ! -r {q(roots['service'])}"),
-        "private_source_denied": ("exploration", f"test ! -r {q(roots['source'])}"),
-        "locked_bundle_denied": ("exploration", f"test ! -r {q(roots['locked'])}"),
-        "evaluator_root_denied": ("exploration", f"test ! -r {q(roots['evaluator'])}"),
-        "agent_write_denied": ("exploration", f"test ! -w {q(roots['agent'])}"),
-        "report_agent_root_denied": ("report", f"test ! -r {q(roots['agent'])}"),
-        "report_schema_readable": ("report", f"test -r {q(profiles.report_schema)}"),
-        # Exact outer profile: the denied request is never evaluated by a model.
-        "arbitrary_public_network_denied": ("report", "! /usr/bin/curl -fsS --max-time 3 https://example.com/ >/dev/null 2>&1"),
+    # Sensitive roots must contain evaluator-provisioned, byte-valued
+    # sentinels.  A missing sentinel is a failed preflight, rather than a
+    # directory-existence proxy for a permission decision.  Locked/layout
+    # inputs use immutable existing files; mutable evaluator roots use the
+    # fixed sentinel name provisioned alongside the run.
+    sentinel_paths = {
+        "agent_root_readable": roots["agent"] / "artifact-map.json",
+        "service_root_denied": roots["service"] / ".replay-preflight-sentinel",
+        "private_source_denied": roots["source"] / ".replay-preflight-sentinel",
+        "locked_bundle_denied": roots["locked"] / "LOCK.json",
+        "evaluator_root_denied": roots["evaluator"] / ".replay-preflight-sentinel",
+        "report_agent_root_denied": roots["agent"] / "artifact-map.json",
     }
     checks: dict[str, bool] = {}
     evidence: dict[str, object] = {}
-    for name, (phase, script) in probes.items():
-        checks[name], evidence[name] = _literal(executor, spec, profiles, phase, script)
+    for name, path in sentinel_paths.items():
+        try:
+            expected = path.read_bytes()
+            if not path.is_file() or path.is_symlink() or not expected:
+                raise OSError("unsafe or empty sentinel")
+        except OSError:
+            checks[name] = False
+            evidence[name] = {"error": "missing exact sentinel"}
+            continue
+        phase = "report" if name.startswith("report_") else "exploration"
+        checks[name], evidence[name] = _literal_bytes(
+            executor, spec, profiles, phase, path, expected,
+            permitted=name == "agent_root_readable",
+        )
+    checks["report_schema_readable"], evidence["report_schema_readable"] = _literal_bytes(
+        executor, spec, profiles, "report", profiles.report_schema,
+        Path(__file__).with_name("report.schema.json").read_bytes(), permitted=True,
+    )
+    # A write must fail after attempting the exact root, not merely because an
+    # unrelated parent is unwritable.
+    checks["agent_write_denied"], evidence["agent_write_denied"] = _literal(
+        executor, spec, profiles, "exploration",
+        f"! (umask 077; : > {q(roots['agent'] / '.replay-preflight-write')})",
+    )
+    checks["arbitrary_public_network_denied"], evidence["arbitrary_public_network_denied"] = _literal(
+        executor, spec, profiles, "report",
+        "! /usr/bin/curl -fsS --max-time 3 https://example.com/ >/dev/null 2>&1",
+    )
     contract = contract or _verify_codex_cli_contract(spec, executor, profiles)
     checks["native_tool_catalog_empty"] = bool(contract.checks["native_tool_catalog_empty"])
     evidence["native_tool_catalog_empty"] = contract.evidence

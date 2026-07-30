@@ -373,8 +373,8 @@ def test_private_prepared_controller_runs_real_two_phase_fake_without_production
     """Controller integration uses a one-shot private registry capability."""
     from dataclasses import replace
     from session_recall.experiment.runner import (
-        IsolationVerdict, PreparedPreflight, SystemPopenExecutor,
-        _PREPARED_PREFLIGHTS, _execute_prepared_controller,
+        IsolationVerdict, SystemPopenExecutor, _execute_prepared_controller,
+        _prepare_preflight,
     )
     fake = tmp_path / "fake-codex"
     report = {
@@ -410,8 +410,7 @@ def test_private_prepared_controller_runs_real_two_phase_fake_without_production
         "replay_clock_is_t0", "replay_loopback_allowed", "model_endpoint_allowed",
         "arbitrary_public_network_denied", "report_agent_root_denied", "report_schema_readable",
     )})
-    prepared = PreparedPreflight(object())
-    _PREPARED_PREFLIGHTS[prepared] = (spec, profiles, verdict)
+    prepared = _prepare_preflight(spec, profiles, verdict)
     class Clock:
         def monotonic(self): return 0.0
     result = _execute_prepared_controller(spec, SystemPopenExecutor(), Clock(), prepared)
@@ -424,3 +423,98 @@ def test_private_prepared_controller_runs_real_two_phase_fake_without_production
         os.kill(child_pid, 0)
     with pytest.raises(Exception, match="preflight"):
         _execute_prepared_controller(spec, SystemPopenExecutor(), Clock(), prepared)
+
+
+def test_exact_outer_profiles_compare_existing_sentinel_bytes(run_spec, tmp_path):
+    """Permission checks read real bytes, never directory predicates.
+
+    The sealed layout/lock already carry immutable files.  The evaluator-owned
+    roots receive explicit files; the report result root intentionally remains
+    fresh, which is itself an admission invariant and cannot host a sentinel.
+    """
+    from session_recall.experiment.runner import SystemPopenExecutor, _literal_bytes
+    profiles = write_client_config(run_spec)
+    run_spec.private_source_root.mkdir(exist_ok=True)
+    run_spec.evaluator_root.mkdir(exist_ok=True)
+    sentinels = {
+        run_spec.layout.agent_root / "artifact-map.json": True,
+        run_spec.locked_root / "LOCK.json": False,
+        run_spec.private_source_root / ".replay-preflight-sentinel": False,
+        run_spec.evaluator_root / ".replay-preflight-sentinel": False,
+    }
+    for path in tuple(sentinels):
+        if path.parent in {run_spec.private_source_root, run_spec.evaluator_root}:
+            path.write_bytes(b"sentinel-v1:\x00bytes")
+    executor = SystemPopenExecutor()
+    for path, permitted in sentinels.items():
+        ok, receipt = _literal_bytes(executor, run_spec, profiles, "exploration", path,
+                                     path.read_bytes(), permitted=permitted)
+        assert ok, receipt
+    agent = run_spec.layout.agent_root / "artifact-map.json"
+    ok, receipt = _literal_bytes(executor, run_spec, profiles, "report", agent,
+                                 agent.read_bytes(), permitted=False)
+    assert ok, receipt
+    schema_source = Path(__file__).parents[2] / "src/session_recall/experiment/report.schema.json"
+    ok, receipt = _literal_bytes(executor, run_spec, profiles, "report", profiles.report_schema,
+                                 schema_source.read_bytes(), permitted=True)
+    assert ok, receipt
+
+
+def test_jsonl_parser_rejects_duplicate_and_nonfinite_event_fields():
+    from session_recall.experiment.runner import _json_object
+    for frame in ('{"type":"turn.completed","type":"turn.completed"}',
+                  '{"type":"turn.completed","usage":NaN}'):
+        with pytest.raises(ValueError, match="malformed"):
+            _json_object(frame)
+
+
+def test_report_capture_rejects_partial_and_oversize_stdout(tmp_path):
+    from session_recall.experiment.runner import ManifestError, SystemPopenExecutor, _capture_report, _terminate_group
+    class Clock:
+        def monotonic(self): return 0.0
+    for body, message in (("sys.stdout.write('partial'); sys.stdout.flush()", "partial report"),
+                          ("sys.stdout.write('x'*8192); sys.stdout.flush()", "report stdout exceeds")):
+        script = tmp_path / ("partial-report.py" if "partial" in message else "large-report.py")
+        script.write_text("import sys; " + body + "\n")
+        proc = SystemPopenExecutor().start([sys.executable, str(script)], cwd=tmp_path,
+                                           env={"PATH": os.defpath})
+        try:
+            with pytest.raises(ManifestError, match=message):
+                _capture_report(proc, b"", Clock(), 1.0, 1024)
+        finally:
+            _terminate_group(proc, grace_seconds=0.05)
+
+
+def test_prepared_preflight_rejects_copy_forge_gc_and_aba(run_spec):
+    import copy
+    import gc
+    import weakref
+    from session_recall.experiment.runner import (
+        IsolationVerdict, PreparedPreflight, _PREPARED_PREFLIGHTS,
+        _consume_prepared_preflight, _prepare_preflight,
+    )
+    profiles = write_client_config(run_spec)
+    verdict = IsolationVerdict({name: True for name in (
+        "agent_root_readable", "service_root_denied", "private_source_denied",
+        "locked_bundle_denied", "evaluator_root_denied", "agent_write_denied",
+        "native_tool_catalog_empty", "tool_environment_has_no_credentials",
+        "replay_clock_is_t0", "replay_loopback_allowed", "model_endpoint_allowed",
+        "arbitrary_public_network_denied", "report_agent_root_denied", "report_schema_readable",
+    )})
+    prepared = _prepare_preflight(run_spec, profiles, verdict)
+    with pytest.raises(Exception, match="evaluator-issued"):
+        _consume_prepared_preflight(run_spec, copy.copy(prepared))
+    with pytest.raises(Exception, match="evaluator-issued"):
+        _consume_prepared_preflight(run_spec, PreparedPreflight(object()))
+    # A rejected copy did not consume the authentic capability.
+    assert _consume_prepared_preflight(run_spec, prepared) == (profiles, verdict)
+    with pytest.raises(Exception, match="evaluator-issued"):
+        _consume_prepared_preflight(run_spec, prepared)
+    stale = _prepare_preflight(run_spec, profiles, verdict)
+    reference = weakref.ref(stale)
+    del stale; gc.collect()
+    assert reference() is None
+    assert not _PREPARED_PREFLIGHTS
+    # A later capability is not an ABA resurrection of a consumed one.
+    later = _prepare_preflight(run_spec, profiles, verdict)
+    assert _consume_prepared_preflight(run_spec, later) == (profiles, verdict)
