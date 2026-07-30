@@ -387,10 +387,12 @@ def test_private_prepared_controller_runs_real_two_phase_fake_without_production
              "reasoning_output_tokens": 0}
     fake.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, sys\n"
+        "import json, os, signal, subprocess, sys\n"
         "report = " + repr(report) + "\n"
         "usage = " + repr(usage) + "\n"
         "if 'replay-report' in sys.argv:\n"
+        "  child = subprocess.Popen([sys.executable, '-c', 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+        "  open(os.path.join(os.environ['TMPDIR'], 'fake-report-child'), 'w').write(str(child.pid))\n"
         "  sys.stdin.read()\n"
         "  print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':json.dumps(report)}}))\n"
         "else:\n"
@@ -417,5 +419,8 @@ def test_private_prepared_controller_runs_real_two_phase_fake_without_production
     assert result.usage["exploration"]["output_tokens"] == 2
     assert result.usage["report"]["output_tokens"] == 2
     assert result.usage["event_receipts"]
+    child_pid = int((profiles.report_tmp / "fake-report-child").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
     with pytest.raises(Exception, match="preflight"):
         _execute_prepared_controller(spec, SystemPopenExecutor(), Clock(), prepared)
