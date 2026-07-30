@@ -79,7 +79,8 @@ def test_report_envelope_never_accepts_harness_or_usage_records(run_spec):
     with pytest.raises(ValueError, match="model-visible"):
         build_report_envelope(run_spec, [{"type": "turn.completed", "usage": {}}])
     with pytest.raises(ValueError, match="private"):
-        build_report_envelope(run_spec, [{"type": "assistant", "content": "private source"}])
+        build_report_envelope(run_spec, [{"type": "item.completed", "item": {
+            "type": "agent_message", "text": "private source"}}])
     from session_recall.experiment.runner import _project_event
     with pytest.raises(ValueError, match="model-visible"):
         _project_event({"type": "usage", "content": "x"})
@@ -274,7 +275,7 @@ def test_incremental_capture_discards_partial_and_late_complete_frames(tmp_path)
     partial = tmp_path / "partial.py"
     partial.write_text("import sys,time; sys.stdout.write('{\\\"type\\\":\\\"assistant\\\"}'); sys.stdout.flush(); time.sleep(60)\n")
     late = tmp_path / "late.py"
-    late.write_text("import sys,time; print('{\\\"type\\\":\\\"assistant\\\",\\\"content\\\":\\\"late\\\"}', flush=True); time.sleep(60)\n")
+    late.write_text("import sys,time; print('{\\\"type\\\":\\\"item.completed\\\",\\\"item\\\":{\\\"type\\\":\\\"agent_message\\\",\\\"text\\\":\\\"late\\\"}}', flush=True); time.sleep(60)\n")
     class Deadline:
         def __init__(self): self.values = iter((0.0, 2.0, 2.0, 2.0))
         def monotonic(self): return next(self.values, 2.0)
@@ -340,3 +341,81 @@ def test_execute_preflight_failure_stops_live_service_and_publishes_terminal_set
     from session_recall.experiment.replay_tools import attest_replay_service
     with pytest.raises(ManifestError, match="not live"):
         attest_replay_service(run_spec.replay_service, run_spec.layout, None)
+
+
+def test_provider_usage_requires_every_pinned_counter_and_exact_wrapper():
+    base = {"input_tokens": 1, "cached_input_tokens": 0,
+            "cache_creation_input_tokens": 0, "output_tokens": 2,
+            "reasoning_output_tokens": 0}
+    with pytest.raises(ValueError, match="provider usage"):
+        parse_codex_events([json.dumps({"type": "turn.completed", "usage": {
+            key: value for key, value in base.items() if key != "reasoning_output_tokens"}})], report_phase=False)
+    with pytest.raises(ValueError, match="provider usage"):
+        parse_codex_events([json.dumps({"type": "turn.completed", "id": "hidden", "usage": base})], report_phase=False)
+
+
+def test_model_and_prompt_input_contracts_are_structural(run_spec):
+    from session_recall.experiment.runner import _catalog_binding, _prompt_input_tools
+    record = {"alias": "gpt-5.6-terra", "id": "terra-pinned",
+              "context_window_tokens": 16384, "provider_hosts": ["api.openai.com"]}
+    assert _catalog_binding({"models": [record]}, run_spec)["id"] == "terra-pinned"
+    with pytest.raises(ValueError, match="model record"):
+        _catalog_binding({"models": [{**record, "id": "contains-terra-pinned-only"}]}, run_spec)
+    agent_tools = ["list_files", "read_file", "literal_search", "current_time", "replay_invoke"]
+    rendered = {"messages": [], "tools": [{"name": name} for name in agent_tools]}
+    assert _prompt_input_tools(rendered, run_spec, "exploration") == tuple(agent_tools)
+    with pytest.raises(ValueError, match="catalog drift"):
+        _prompt_input_tools({"tools": [{"name": "shell"}]}, run_spec, "exploration")
+    assert _prompt_input_tools({"tools": []}, run_spec, "report") == ()
+
+
+def test_private_prepared_controller_runs_real_two_phase_fake_without_production_bypass(run_spec, tmp_path):
+    """Controller integration uses a one-shot private registry capability."""
+    from dataclasses import replace
+    from session_recall.experiment.runner import (
+        IsolationVerdict, PreparedPreflight, SystemPopenExecutor,
+        _PREPARED_PREFLIGHTS, _execute_prepared_controller,
+    )
+    fake = tmp_path / "fake-codex"
+    report = {
+        "known_facts": [{"claim": "Observed a fact.", "evidence": ["C01-H01"]}],
+        "unknowns": [], "working_diagnosis": "A bounded diagnosis.",
+        "safe_next_action": "Inspect evidence.", "do_not_do": [],
+    }
+    usage = {"input_tokens": 1, "cached_input_tokens": 0,
+             "cache_creation_input_tokens": 0, "output_tokens": 2,
+             "reasoning_output_tokens": 0}
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "report = " + repr(report) + "\n"
+        "usage = " + repr(usage) + "\n"
+        "if 'replay-report' in sys.argv:\n"
+        "  sys.stdin.read()\n"
+        "  print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':json.dumps(report)}}))\n"
+        "else:\n"
+        "  sys.stdin.read()\n"
+        "  print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'observed'}}))\n"
+        "print(json.dumps({'type':'turn.completed','usage':usage}))\n"
+    )
+    fake.chmod(0o700)
+    spec = replace(run_spec, config=replace(run_spec.config, codex_executable=fake))
+    profiles = write_client_config(spec)
+    verdict = IsolationVerdict({name: True for name in (
+        "agent_root_readable", "service_root_denied", "private_source_denied",
+        "locked_bundle_denied", "evaluator_root_denied", "agent_write_denied",
+        "native_tool_catalog_empty", "tool_environment_has_no_credentials",
+        "replay_clock_is_t0", "replay_loopback_allowed", "model_endpoint_allowed",
+        "arbitrary_public_network_denied", "report_agent_root_denied", "report_schema_readable",
+    )})
+    prepared = PreparedPreflight(object())
+    _PREPARED_PREFLIGHTS[prepared] = (spec, profiles, verdict)
+    class Clock:
+        def monotonic(self): return 0.0
+    result = _execute_prepared_controller(spec, SystemPopenExecutor(), Clock(), prepared)
+    assert result.status == "ready", result.reason
+    assert result.usage["exploration"]["output_tokens"] == 2
+    assert result.usage["report"]["output_tokens"] == 2
+    assert result.usage["event_receipts"]
+    with pytest.raises(Exception, match="preflight"):
+        _execute_prepared_controller(spec, SystemPopenExecutor(), Clock(), prepared)

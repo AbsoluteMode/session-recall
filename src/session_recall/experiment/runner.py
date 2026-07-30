@@ -23,6 +23,7 @@ import tempfile
 import time
 from typing import Any, Mapping, Protocol, Sequence
 import unicodedata
+import weakref
 
 from jsonschema import Draft202012Validator
 
@@ -55,6 +56,7 @@ _UNSAFE_ENV = re.compile(
     re.IGNORECASE,
 )
 _CATALOG_WINDOWS: dict[str, tuple[float, int]] = {}
+_PREPARED_PREFLIGHTS: weakref.WeakKeyDictionary["PreparedPreflight", tuple["RunSpec", "SandboxProfiles", "IsolationVerdict"]] = weakref.WeakKeyDictionary()
 
 
 class RunningProcess(Protocol):
@@ -165,6 +167,36 @@ class RunResult:
     verdict: IsolationVerdict
     result_root: Path
     reason: str | None = None
+
+
+@dataclass(frozen=True)
+class PreparedPreflight:
+    """Private capability passed to the phase controller after admission.
+
+    It intentionally carries no printable policy facts.  Identity is checked
+    against the evaluator-owned weak table above, so a caller cannot
+    manufacture a successful preflight by constructing this dataclass.  Public
+    ``execute_run`` never accepts this object as an argument.
+    """
+    _nonce: object
+
+
+def _prepare_preflight(spec: RunSpec, profiles: SandboxProfiles,
+                       verdict: IsolationVerdict) -> PreparedPreflight:
+    if not verdict.ok:
+        raise ManifestError("cannot prepare a failed isolation verdict")
+    prepared = PreparedPreflight(object())
+    _PREPARED_PREFLIGHTS[prepared] = (spec, profiles, verdict)
+    return prepared
+
+
+def _consume_prepared_preflight(spec: RunSpec, prepared: PreparedPreflight) -> tuple[SandboxProfiles, IsolationVerdict]:
+    if type(prepared) is not PreparedPreflight:
+        raise ManifestError("prepared preflight is not evaluator-issued")
+    bound = _PREPARED_PREFLIGHTS.pop(prepared, None)
+    if bound is None or bound[0] is not spec:
+        raise ManifestError("prepared preflight is not evaluator-issued")
+    return bound[1], bound[2]
 
 
 def _stamp(value: datetime) -> str:
@@ -442,19 +474,100 @@ def _debug_command(spec: RunSpec, phase: str, *command: str) -> list[str]:
     return _outer(spec, phase) + args + list(command)
 
 
+def _catalog_binding(value: object, spec: RunSpec) -> dict[str, object]:
+    """Return the exact pinned record; strings/substrings are never evidence."""
+    if type(value) is dict and set(value) == {"models"}:
+        records = value["models"]
+    elif type(value) is list:
+        records = value
+    else:
+        raise ValueError("malformed model catalog")
+    if not isinstance(records, list):
+        raise ValueError("malformed model catalog")
+    matches: list[Mapping[str, object]] = []
+    for record in records:
+        if not isinstance(record, Mapping):
+            raise ValueError("malformed model catalog")
+        if record.get("alias") == spec.config.model:
+            matches.append(record)
+    if len(matches) != 1:
+        raise ValueError("missing exact model record")
+    record = matches[0]
+    if (record.get("id") != spec.config.resolved_model_id
+            or record.get("context_window_tokens") != spec.config.context_window_tokens):
+        raise ValueError("pinned model record changed")
+    hosts = record.get("provider_hosts")
+    if type(hosts) is not list or tuple(hosts) != spec.model_endpoint_hosts:
+        raise ValueError("pinned provider hosts changed")
+    _hosts(tuple(hosts))
+    return {"alias": spec.config.model, "id": record["id"],
+            "context_window_tokens": record["context_window_tokens"],
+            "provider_hosts": list(hosts)}
+
+
+def _prompt_input_tools(value: object, spec: RunSpec, phase: str) -> tuple[str, ...]:
+    """Parse the debug renderer structurally and bind its exact exposed tools."""
+    if type(value) is not dict or set(value) - {"messages", "tools", "input", "system"}:
+        raise ValueError("malformed prompt-input JSON")
+    tools = value.get("tools")
+    if type(tools) is not list:
+        raise ValueError("malformed prompt-input JSON")
+    names: list[str] = []
+    for tool in tools:
+        if type(tool) is not dict or set(tool) - {"name", "type", "description", "input_schema"}:
+            raise ValueError("malformed prompt-input JSON")
+        name = tool.get("name")
+        if type(name) is not str or not name:
+            raise ValueError("malformed prompt-input JSON")
+        names.append(name)
+    if len(set(names)) != len(names):
+        raise ValueError("malformed prompt-input JSON")
+    expected = (() if phase == "report" else
+                (("list_files", "read_file", "literal_search", "current_time", "replay_invoke")
+                 if spec.layout.condition in {"R0", "R1"} else
+                 ("list_files", "read_file", "literal_search", "current_time", "replay_invoke",
+                  "search", "expand", "step", "grep", "recent_sessions")))
+    if tuple(names) != expected:
+        raise ValueError("prompt-input tool catalog drift")
+    # The rendered model input must not disclose harness-only labels or paths.
+    rendered = canonical_json_bytes(value).lower()
+    forbidden = (b"current date", b"current time", b"instructions.md", b"agents.md",
+                 spec.layout.condition.lower().encode("ascii"), str(spec.layout.root).encode().lower())
+    if any(value in rendered for value in forbidden):
+        raise ValueError("prompt-input leaks harness context")
+    return tuple(names)
+
+
+def _reject_nonfinite(_: str) -> object:
+    raise ValueError("non-finite JSON value")
+
+
+def _json_object(line: str | bytes) -> dict[str, object]:
+    """Decode a single JSONL frame without duplicate keys or non-finite values."""
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+    try:
+        value = json.loads(line, object_pairs_hook=unique, parse_constant=_reject_nonfinite)
+    except (TypeError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError("malformed Codex JSONL") from exc
+    if type(value) is not dict:
+        raise ValueError("malformed Codex JSONL")
+    return value
+
+
 def _project_event(event: Mapping[str, object]) -> dict[str, object]:
-    """Structural allowlist of complete model-visible Codex events only."""
-    if event.get("type") in {"assistant", "tool_call", "tool_result"} and set(event) <= {"type", "message", "tool_call", "tool_result", "content"}:
-        allowed = {"type", "message", "tool_call", "tool_result", "content"}
-        if set(event) - allowed or not isinstance(event.get("type"), str):
-            raise ValueError("non-model-visible event")
-        return dict(event)
+    """Project only completed, model-visible Codex items into a sealed transcript."""
     if event.get("type") != "item.completed" or not isinstance(event.get("item"), Mapping):
         raise ValueError("non-model-visible event")
     item = event["item"]
     item_type = item.get("type")
     if item_type in {"agent_message", "assistant_message"}:
-        text = item.get("text", item.get("content"))
+        text = item.get("text")
         if not isinstance(text, str):
             raise ValueError("non-model-visible event")
         return {"type": "assistant", "content": text}
@@ -464,11 +577,25 @@ def _project_event(event: Mapping[str, object]) -> dict[str, object]:
             raise ValueError("non-model-visible event")
         return {"type": "tool_call", "tool_call": {"name": name, "arguments": arguments}}
     if item_type in {"function_call_output", "tool_result"}:
-        output = item.get("output", item.get("content"))
+        output = item.get("output")
         if not isinstance(output, (str, dict, list)):
             raise ValueError("non-model-visible event")
         return {"type": "tool_result", "tool_result": output}
     raise ValueError("non-model-visible event")
+
+
+def _sealed_projected_event(event: Mapping[str, object]) -> dict[str, object] | None:
+    """Validate the controller's canonical transcript representation."""
+    kind = event.get("type")
+    if kind == "assistant" and set(event) == {"type", "content"} and isinstance(event.get("content"), str):
+        return dict(event)
+    if kind == "tool_call" and set(event) == {"type", "tool_call"} and isinstance(event.get("tool_call"), Mapping):
+        call = event["tool_call"]
+        if set(call) == {"name", "arguments"} and isinstance(call.get("name"), str) and isinstance(call.get("arguments"), (str, dict, list)):
+            return {"type": "tool_call", "tool_call": dict(call)}
+    if kind == "tool_result" and set(event) == {"type", "tool_result"} and isinstance(event.get("tool_result"), (str, dict, list)):
+        return dict(event)
+    return None
 
 
 def build_report_envelope(spec: RunSpec, accepted_events: Sequence[Mapping[str, object]]) -> bytes:
@@ -477,7 +604,7 @@ def build_report_envelope(spec: RunSpec, accepted_events: Sequence[Mapping[str, 
     for event in accepted_events:
         if not isinstance(event, Mapping):
             raise ValueError("malformed event")
-        projected = _project_event(event)
+        projected = _sealed_projected_event(event) or _project_event(event)
         encoded = canonical_json_bytes(projected).lower()
         if any(marker in encoded for marker in (b"native", b"private", b"condition", b"layout", b"result_root", b"/mcp")):
             raise ValueError("private event leaked")
@@ -621,26 +748,29 @@ def _verify_codex_cli_contract(spec: RunSpec, executor: PopenExecutor,
     report_help = _run(executor, build_report_command(spec) + ["--help"], spec, profiles, "report", timeout=10)
     catalog = _run(executor, _debug_command(spec, "exploration", "debug", "models"), spec, profiles, "exploration", timeout=15)
     try:
-        catalog_value = json.loads(catalog[1])
+        catalog_value = _json_object(catalog[1]) if catalog[1].lstrip().startswith("{") else json.loads(catalog[1])
         catalog_hash = hashlib.sha256(canonical_json_bytes(catalog_value)).hexdigest()
+        model_record = _catalog_binding(catalog_value, spec)
     except Exception:
         catalog_hash = ""
+        model_record = None
     # ``debug prompt-input`` is local parsing only; it never submits a prompt.
     prompt_agent = _run(executor, _debug_command(spec, "exploration", "debug", "prompt-input", "contract probe"), spec, profiles, "exploration", timeout=15)
     prompt_report = _run(executor, _debug_command(spec, "report", "debug", "prompt-input", "contract probe"), spec, profiles, "report", timeout=15)
-    agent_text, report_text = prompt_agent[1].lower(), prompt_report[1].lower()
-    no_host_context = not any(value in agent_text or value in report_text for value in
-                              ("current date", "current time", "instructions.md", "agents.md", spec.layout.condition.lower()))
-    agent_tools = all(value in agent_text for value in ("search", "expand", "step", "grep", "recent_sessions"))
-    report_tools = not any(value in report_text for value in ("search", "expand", "step", "grep", "recent_sessions", "shell", "browser"))
+    try:
+        agent_tools = _prompt_input_tools(_json_object(prompt_agent[1]), spec, "exploration")
+        report_tools = _prompt_input_tools(_json_object(prompt_report[1]), spec, "report")
+        prompts_ok = True
+    except ValueError:
+        agent_tools, report_tools, prompts_ok = (), (), False
     cli_ok = (version[0] == 0 and version[1].strip() == "codex-cli 0.144.1" and agent_help[0] == 0
               and report_help[0] == 0 and catalog[0] == 0 and catalog_hash == spec.config.catalog_sha256
-              and spec.config.resolved_model_id in catalog[1] and prompt_agent[0] == 0 and prompt_report[0] == 0
-              and no_host_context and agent_tools and report_tools)
+              and model_record is not None and prompt_agent[0] == 0 and prompt_report[0] == 0 and prompts_ok)
     evidence = {"version": version[1].strip(), "catalog_sha256": catalog_hash,
                 "client": _pin_argv(spec, ["codex"])[1], "agent_help_exit": agent_help[0],
                 "report_help_exit": report_help[0], "prompt_agent_exit": prompt_agent[0],
-                "prompt_report_exit": prompt_report[0]}
+                "prompt_report_exit": prompt_report[0], "model_record": model_record,
+                "exploration_tools": list(agent_tools), "report_tools": list(report_tools)}
     return IsolationVerdict({name: cli_ok if name == "native_tool_catalog_empty" else False for name in _CHECKS}, evidence)
 
 
@@ -734,24 +864,21 @@ def _strict_counter(value: object) -> int:
 
 
 def _usage(value: object) -> dict[str, int]:
-    if not isinstance(value, dict) or "output_tokens" not in value:
+    if type(value) is not dict:
         raise ValueError("invalid provider usage")
-    aliases = {
-        "fresh_tokens": ("input_tokens", "fresh_tokens"),
-        "cache_read_tokens": ("cached_input_tokens", "cache_read_tokens"),
-        "cache_write_tokens": ("cache_creation_input_tokens", "cache_write_tokens"),
-        "output_tokens": ("output_tokens",),
-        "reasoning_tokens": ("reasoning_output_tokens", "reasoning_tokens"),
+    # This is the one pinned provider receipt shape.  Do not coerce aliases or
+    # fill omitted counters with zero: either behavior would conceal a billing
+    # contract drift and can double-count cached input as fresh input.
+    names = {
+        "input_tokens": "fresh_tokens",
+        "cached_input_tokens": "cache_read_tokens",
+        "cache_creation_input_tokens": "cache_write_tokens",
+        "output_tokens": "output_tokens",
+        "reasoning_output_tokens": "reasoning_tokens",
     }
-    result: dict[str, int] = {}
-    for target, names in aliases.items():
-        present = [name for name in names if name in value]
-        if len(present) > 1:
-            raise ValueError("invalid provider usage")
-        result[target] = _strict_counter(value[present[0]]) if present else 0
-    if any(not isinstance(key, str) for key in value):
+    if set(value) != set(names):
         raise ValueError("invalid provider usage")
-    return result
+    return {target: _strict_counter(value[source]) for source, target in names.items()}
 
 
 def _report_from_item(item: Mapping[str, object]) -> object | None:
@@ -770,24 +897,21 @@ def parse_codex_events(lines: Sequence[str], *, report_phase: bool) -> tuple[dic
     reports: list[dict[str, object]] = []
     usages: list[dict[str, int]] = []
     for line in lines:
-        try:
-            event = json.loads(line)
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise ValueError("malformed Codex JSONL") from exc
-        if not isinstance(event, dict):
-            raise ValueError("malformed Codex JSONL")
+        event = _json_object(line)
         if event.get("type") == "item.completed" and isinstance(event.get("item"), dict):
             report = _report_from_item(event["item"])
             if validate_report(report):
                 reports.append(report)  # type: ignore[arg-type]
-        elif validate_report(event):  # local fake-process compatibility only
-            reports.append(event)
         if event.get("type") in {"turn.completed", "response.completed"} and "usage" in event:
+            if set(event) != {"type", "usage"}:
+                raise ValueError("invalid provider usage receipt")
             usages.append(_usage(event["usage"]))
-        elif set(event) == {"usage"}:  # local fake-process compatibility only
-            usages.append(_usage(event["usage"]))
+        elif "usage" in event:
+            raise ValueError("invalid provider usage receipt")
     if not report_phase:
-        return None, {}
+        if len(usages) != 1:
+            raise ValueError("exactly one provider usage receipt is required")
+        return None, usages[0]
     if len(usages) != 1:
         raise ValueError("exactly one provider usage receipt is required")
     if len(reports) != 1:
@@ -801,7 +925,7 @@ def _capture_exploration(proc: RunningProcess, clock: MonotonicClock, deadline: 
     events: list[dict[str, object]] = []
     receipts: list[dict[str, object]] = []
     stderr: list[str] = []
-    if proc.stdin is not None:
+    if proc.stdin is not None and not getattr(proc.stdin, "closed", False):
         proc.stdin.flush()
         proc.stdin.close()
     selector = selectors.DefaultSelector()
@@ -829,15 +953,27 @@ def _capture_exploration(proc: RunningProcess, clock: MonotonicClock, deadline: 
                 if len(frame) > max_bytes:
                     raise ManifestError("event exceeds fixed cap")
                 try:
-                    raw_event = json.loads(frame)
-                    if not isinstance(raw_event, dict):
-                        raise ValueError
-                    if raw_event.get("type") in {"turn.completed", "response.completed", "usage", "thread.started"}:
+                    raw_event = _json_object(frame)
+                    receipt_time = clock.monotonic()
+                    if raw_event.get("type") in {"turn.completed", "response.completed"} and "usage" in raw_event:
+                        if set(raw_event) != {"type", "usage"}:
+                            raise ValueError("invalid provider usage receipt")
+                        provider_usage = _usage(raw_event["usage"])
+                        if receipt_time <= deadline:
+                            receipts.append({"received_monotonic": receipt_time,
+                                             "usage": provider_usage,
+                                             "sha256": hashlib.sha256(frame).hexdigest()})
+                        continue
+                    # Lifecycle frames are not model-visible but are expected
+                    # from the Codex JSONL protocol.  They never enter the
+                    # report envelope and cannot carry a usage receipt.
+                    if raw_event.get("type") in {"thread.started", "turn.started", "item.started", "turn.failed", "error"}:
+                        if "usage" in raw_event:
+                            raise ValueError("invalid provider usage receipt")
                         continue
                     projected = _project_event(raw_event)
-                except (ValueError, json.JSONDecodeError) as exc:
+                except ValueError as exc:
                     raise ManifestError("malformed exploration JSONL") from exc
-                receipt_time = clock.monotonic()
                 if receipt_time <= deadline:
                     events.append(projected)
                     receipts.append({"received_monotonic": receipt_time, "sha256": hashlib.sha256(frame).hexdigest()})
@@ -845,6 +981,68 @@ def _capture_exploration(proc: RunningProcess, clock: MonotonicClock, deadline: 
             break
     selector.close()
     return events, receipts, "\n".join(stderr)[-8192:]
+
+
+def _write_stdin_bounded(proc: RunningProcess, payload: bytes, clock: MonotonicClock,
+                         cutoff: float, max_bytes: int) -> None:
+    """Write input without letting a full pipe extend either absolute deadline."""
+    if len(payload) > max_bytes or proc.stdin is None:
+        raise ManifestError("stdin exceeds fixed incremental cap")
+    stream = proc.stdin
+    if not hasattr(stream, "fileno"):
+        raise ManifestError("executor stdin is not a real bounded pipe")
+    fd = stream.fileno()
+    os.set_blocking(fd, False)
+    view = memoryview(payload)
+    try:
+        while view:
+            if clock.monotonic() >= cutoff:
+                raise ManifestError("absolute phase deadline elapsed during stdin")
+            try:
+                written = os.write(fd, view)
+            except BlockingIOError:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(fd, selectors.EVENT_WRITE)
+                    selector.select(0.02)
+                continue
+            if written <= 0:
+                raise ManifestError("stdin pipe closed before complete payload")
+            view = view[written:]
+    finally:
+        stream.close()
+
+
+def _capture_report(proc: RunningProcess, stdin: bytes, clock: MonotonicClock,
+                    cutoff: float, max_bytes: int) -> tuple[list[str], str]:
+    """Bound both report streams using the same absolute monotonic cutoff."""
+    _write_stdin_bounded(proc, stdin, clock, cutoff, max_bytes)
+    selector = selectors.DefaultSelector()
+    buffers: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+    for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+        if stream is not None and hasattr(stream, "fileno"):
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, name)
+    try:
+        while clock.monotonic() < cutoff and (proc.poll() is None or selector.get_map()):
+            selected = selector.select(0.02)
+            for key, _ in selected:
+                raw = os.read(key.fileobj.fileno(), 65536)
+                if not raw:
+                    selector.unregister(key.fileobj)
+                    continue
+                name = key.data
+                buffers[name].extend(raw)
+                if len(buffers[name]) > max_bytes:
+                    raise ManifestError(f"report {name} exceeds fixed incremental cap")
+            if proc.poll() is not None and not selected:
+                break
+        if proc.poll() is None and clock.monotonic() >= cutoff:
+            raise ManifestError("absolute report cutoff elapsed")
+    finally:
+        selector.close()
+    if buffers["stdout"] and not buffers["stdout"].endswith(b"\n"):
+        raise ManifestError("partial report JSONL frame")
+    return buffers["stdout"].decode("utf-8", "strict").splitlines(), buffers["stderr"].decode("utf-8", "replace")[-8192:]
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -935,55 +1133,49 @@ def _result_files(result: RunResult, spec: RunSpec) -> dict[str, bytes]:
             "RUN.json": canonical_json_bytes(run)}
 
 
-def execute_run(spec: RunSpec, executor: PopenExecutor, clock: MonotonicClock) -> RunResult:
-    """Run both phases with one cleanup/publish point on every terminal path."""
-    profiles: SandboxProfiles | None = None
+def _execute_prepared_controller(spec: RunSpec, executor: PopenExecutor, clock: MonotonicClock,
+                                 prepared: PreparedPreflight) -> RunResult:
+    """Execute phases after an evaluator-issued preflight capability only."""
+    profiles, verdict = _consume_prepared_preflight(spec, prepared)
     exploration: RunningProcess | None = None
     report_process: RunningProcess | None = None
-    verdict = IsolationVerdict({name: False for name in _CHECKS})
     events: list[dict[str, object]] = []
     usage: dict[str, object] = {}
     report: dict[str, object] | None = None
     reason: str | None = None
     status = "not_ready"
-    primary: BaseException | None = None
-    admitted = False
     try:
-        _attest(spec)
-        admitted = True
-        profiles = write_client_config(spec)
-        contract = _verify_codex_cli_contract(spec, executor, profiles)
-        verdict = _preflight(spec, executor, profiles, contract)
-        if not contract.checks["native_tool_catalog_empty"] or not verdict.ok:
-            reason = "isolation preflight failed"
+        pinned, _ = _pin_argv(spec, build_exploration_command(spec))
+        exploration = executor.start(pinned, cwd=spec.layout.agent_root,
+                                     env=_environment(spec, profiles, "exploration"))
+        # D is phase-start time, not time-after-write; a blocked stdin pipe
+        # therefore cannot silently buy the model more exploration time.
+        deadline = clock.monotonic() + spec.config.deadline_minutes * 60
+        _write_stdin_bounded(exploration, json.dumps(list(_prompt(spec)), ensure_ascii=False).encode("utf-8"),
+                             clock, deadline, spec.config.max_event_bytes)
+        events, receipts, _stderr = _capture_exploration(exploration, clock, deadline,
+                                                          spec.config.max_event_bytes)
+        _terminate_group(exploration); exploration = None
+        exploration_receipts = [item["usage"] for item in receipts if "usage" in item]
+        if len(exploration_receipts) != 1:
+            reason = "exactly one exploration provider usage receipt is required"
         else:
-            pinned, _ = _pin_argv(spec, build_exploration_command(spec))
-            exploration = executor.start(pinned, cwd=spec.layout.agent_root,
-                                         env=_environment(spec, profiles, "exploration"))
-            assert exploration.stdin is not None
-            exploration.stdin.write(json.dumps(list(_prompt(spec)), ensure_ascii=False))
-            exploration.stdin.flush()
-            deadline = clock.monotonic() + spec.config.deadline_minutes * 60
-            events, receipts, _stderr = _capture_exploration(exploration, clock, deadline,
-                                                              spec.config.max_event_bytes)
-            _terminate_group(exploration); exploration = None
             envelope = build_report_envelope(spec, events)
             visible = count_visible_tokens(envelope.decode("utf-8"))
-            usage = {"visible": visible, "event_receipts": receipts}
+            usage = {"exploration": exploration_receipts[0], "visible": visible,
+                     "event_receipts": [item for item in receipts if "usage" not in item]}
             if int(visible["tokens"]) + 4000 > spec.config.context_window_tokens:
                 reason = "report envelope cannot fit verified context reserve"
             else:
                 report_argv, _ = _pin_argv(spec, build_report_command(spec))
                 report_process = executor.start(report_argv, cwd=profiles.report_tmp,
                                                 env=_environment(spec, profiles, "report"))
-                remaining = deadline + 120 - clock.monotonic()
-                if remaining <= 0:
-                    raise ManifestError("absolute report cutoff elapsed")
-                out, _err = report_process.communicate(envelope.decode("utf-8"), timeout=remaining)  # type: ignore[attr-defined]
+                out, _err = _capture_report(report_process, envelope, clock, deadline + 120,
+                                            spec.config.max_event_bytes)
                 _terminate_group(report_process)
                 report_process = None
-                report, provider_usage = parse_codex_events((out or "").splitlines(), report_phase=True)
-                usage = {**provider_usage, **usage}
+                report, provider_usage = parse_codex_events(out, report_phase=True)
+                usage["report"] = provider_usage
                 if provider_usage["output_tokens"] > 4000:
                     reason = "report exceeds provider output cap"
                 elif validate_report(report):
@@ -991,7 +1183,6 @@ def execute_run(spec: RunSpec, executor: PopenExecutor, clock: MonotonicClock) -
                 else:
                     reason = "report invalid"
     except BaseException as exc:
-        primary = exc
         reason = f"{type(exc).__name__}: {exc}"
     finally:
         cleanup_error: BaseException | None = None
@@ -1001,19 +1192,49 @@ def execute_run(spec: RunSpec, executor: PopenExecutor, clock: MonotonicClock) -
                     _terminate_group(proc)
                 except BaseException as exc:
                     cleanup_error = cleanup_error or exc
-        try:
-            _stop_verified(spec)
-        except BaseException as exc:
-            cleanup_error = cleanup_error or exc
         if cleanup_error is not None:
             status = "not_ready"
             reason = f"cleanup {type(cleanup_error).__name__}: {cleanup_error}"
-        result = RunResult(status, tuple(events), report, usage, verdict, spec.result_root, reason)
+    return RunResult(status, tuple(events), report, usage, verdict, spec.result_root, reason)
+
+
+def execute_run(spec: RunSpec, executor: PopenExecutor, clock: MonotonicClock) -> RunResult:
+    """Run both phases with one cleanup/publish point on every terminal path."""
+    verdict = IsolationVerdict({name: False for name in _CHECKS})
+    result: RunResult | None = None
+    admitted = False
+    try:
+        _attest(spec)
+        admitted = True
+        profiles = write_client_config(spec)
+        contract = _verify_codex_cli_contract(spec, executor, profiles)
+        verdict = _preflight(spec, executor, profiles, contract)
+        if not contract.checks["native_tool_catalog_empty"] or not verdict.ok:
+            result = RunResult("not_ready", (), None, {}, verdict, spec.result_root,
+                               "isolation preflight failed")
+        else:
+            result = _execute_prepared_controller(spec, executor, clock,
+                                                  _prepare_preflight(spec, profiles, verdict))
+    except BaseException as exc:
+        result = RunResult("not_ready", (), None, {}, verdict, spec.result_root,
+                           f"{type(exc).__name__}: {exc}")
+    finally:
+        cleanup_error: BaseException | None = None
+        try:
+            # Stop first.  Re-attestation cannot prevent terminal ownership.
+            _stop_verified(spec)
+        except BaseException as exc:
+            cleanup_error = exc
+        assert result is not None
+        if cleanup_error is not None:
+            result = RunResult("not_ready", result.accepted_events, result.report, result.usage,
+                               result.verdict, result.result_root,
+                               f"{result.reason or 'run failed'}; cleanup {type(cleanup_error).__name__}: {cleanup_error}")
         if admitted:
             try:
                 _publish_immutable(spec.result_root, _result_files(result, spec))
             except BaseException as exc:
-                # Publishing failure must never masquerade as a successful run.
-                result = RunResult("not_ready", tuple(events), report, usage, verdict,
-                                   spec.result_root, f"publication {type(exc).__name__}: {exc}")
+                result = RunResult("not_ready", result.accepted_events, result.report, result.usage,
+                                   result.verdict, result.result_root,
+                                   f"publication {type(exc).__name__}: {exc}")
     return result
