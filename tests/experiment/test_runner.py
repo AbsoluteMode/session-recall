@@ -165,3 +165,86 @@ def test_immutable_publication_stages_complete_set_and_rejects_overwrite(tmp_pat
     assert all(not (path.stat().st_mode & 0o222) for path in root.iterdir())
     with pytest.raises(Exception, match="result root"):
         _publish_immutable(root, files)
+
+
+@pytest.mark.parametrize("usage", [
+    {"output_tokens": -1},
+    {"output_tokens": True},
+    {"output_tokens": 1.5},
+    {"input_tokens": 1, "fresh_tokens": 1, "output_tokens": 1},
+])
+def test_provider_usage_rejects_negative_bool_float_and_alias_duplication(usage):
+    with pytest.raises(ValueError, match="provider usage"):
+        parse_codex_events([json.dumps({"usage": usage})], report_phase=True)
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "10.0.0.7", "*.example.com", "api.example.com/path"])
+def test_admission_rejects_loopback_ip_wildcard_and_path_hosts(run_spec, host):
+    bad = RunSpec(run_spec.layout, None, run_spec.replay_service, run_spec.config,
+                  run_spec.result_root, run_spec.private_root, run_spec.locked_root,
+                  run_spec.private_source_root, run_spec.evaluator_root, (host,))
+    with pytest.raises(ValueError, match="endpoint"):
+        build_exploration_command(bad)
+
+
+def test_admission_rejects_symlink_result_root_and_unsafe_environment(run_spec, tmp_path):
+    target = tmp_path / "target"; target.mkdir()
+    linked = tmp_path / "linked"; linked.symlink_to(target, target_is_directory=True)
+    bad_root = RunSpec(run_spec.layout, None, run_spec.replay_service, run_spec.config,
+                       linked, run_spec.private_root, run_spec.locked_root,
+                       run_spec.private_source_root, run_spec.evaluator_root, run_spec.model_endpoint_hosts)
+    with pytest.raises(ValueError, match="symlink"):
+        write_client_config(bad_root)
+    bad_env = RunSpec(run_spec.layout, None, run_spec.replay_service, run_spec.config,
+                      run_spec.result_root, run_spec.private_root, run_spec.locked_root,
+                      run_spec.private_source_root, run_spec.evaluator_root, run_spec.model_endpoint_hosts,
+                      {"HTTPS_PROXY": "http://bad.invalid"})
+    with pytest.raises(ValueError, match="unsafe inherited environment"):
+        build_report_command(bad_env)
+
+
+def test_incremental_capture_discards_partial_and_late_complete_frames(tmp_path):
+    from session_recall.experiment.runner import SystemPopenExecutor, _capture_exploration, _terminate_group
+    partial = tmp_path / "partial.py"
+    partial.write_text("import sys,time; sys.stdout.write('{\\\"type\\\":\\\"assistant\\\"}'); sys.stdout.flush(); time.sleep(60)\n")
+    late = tmp_path / "late.py"
+    late.write_text("import sys,time; print('{\\\"type\\\":\\\"assistant\\\",\\\"content\\\":\\\"late\\\"}', flush=True); time.sleep(60)\n")
+    class Deadline:
+        def __init__(self): self.values = iter((0.0, 2.0, 2.0, 2.0))
+        def monotonic(self): return next(self.values, 2.0)
+    for script in (partial, late):
+        proc = SystemPopenExecutor().start([sys.executable, str(script)], cwd=tmp_path, env={"PATH": os.defpath})
+        try:
+            events, receipts, _ = _capture_exploration(proc, Deadline(), 1.0, 4096)
+            assert events == [] and receipts == []
+        finally:
+            _terminate_group(proc, grace_seconds=0.05)
+
+
+def test_incremental_capture_bounds_stderr_without_deadlocking(tmp_path):
+    from session_recall.experiment.runner import ManifestError, SystemPopenExecutor, _capture_exploration, _terminate_group
+    script = tmp_path / "stderr.py"
+    script.write_text("import sys,time; sys.stderr.write('x'*8192); sys.stderr.flush(); time.sleep(60)\n")
+    class Clock:
+        def monotonic(self): return 0.0
+    proc = SystemPopenExecutor().start([sys.executable, str(script)], cwd=tmp_path, env={"PATH": os.defpath})
+    try:
+        with pytest.raises(ManifestError, match="stderr exceeds"):
+            _capture_exploration(proc, Clock(), 1.0, 1024)
+    finally:
+        _terminate_group(proc, grace_seconds=0.05)
+
+
+def test_immutable_writer_retries_short_writes_and_leaves_no_partial_root(tmp_path, monkeypatch):
+    import session_recall.experiment.runner as runner
+    root = tmp_path / "result"
+    original = os.write
+    def short(fd, data): return original(fd, data[:1])
+    monkeypatch.setattr(runner.os, "write", short)
+    runner._publish_immutable(root, {"events.jsonl": b"abc", "report.json": b"{}", "usage.json": b"{}", "RUN.json": b"{}"})
+    assert (root / "events.jsonl").read_bytes() == b"abc"
+    monkeypatch.setattr(runner.os, "write", lambda _fd, _data: (_ for _ in ()).throw(OSError("disk failed")))
+    failed = tmp_path / "failed"
+    with pytest.raises(OSError, match="disk failed"):
+        runner._publish_immutable(failed, {"events.jsonl": b"x", "report.json": b"{}", "usage.json": b"{}", "RUN.json": b"{}"})
+    assert not failed.exists()
