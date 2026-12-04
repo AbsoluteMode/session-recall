@@ -36,6 +36,9 @@ make every masked transcript look truncated and re-upload forever.
 import json
 import os
 import re
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 # One segment of a relative path. Deliberately narrow: transcript names are
@@ -122,16 +125,49 @@ def is_safe_rel(rel: str) -> bool:
     return True
 
 
+# Windows refuses to replace a file another process has open — the indexer or
+# a concurrent manifest read holds the ledger for a moment. Waiting that out is
+# cheaper than failing the upload and making the client resend.
+_REPLACE_ATTEMPTS = 8
+_REPLACE_BACKOFF_S = 0.05
+
+
+def _replace(tmp: Path, path: Path) -> None:
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_BACKOFF_S * (attempt + 1))
+
+
 class Ledger:
     """How many bytes of each client-side file we have consumed.
 
     Kept outside the transcript trees (the indexer walks those) and written
     atomically, so an interrupted upload resumes from a truthful number rather
     than a half-written one.
+
+    One member can push from two processes at once (a long first upload plus
+    the one a session hook starts), and the hub serves each request on its own
+    thread. `lock(owner)` serialises everything that reads and then rewrites
+    that member's state, so neither the ledger nor a transcript sees two
+    writers. It guards threads of one hub process, which is the only writer.
     """
 
     def __init__(self, state_dir: Path):
         self.dir = Path(state_dir)
+        self._locks: dict[str, threading.RLock] = {}
+        self._locks_guard = threading.Lock()
+
+    @contextmanager
+    def lock(self, owner: str):
+        with self._locks_guard:
+            owner_lock = self._locks.setdefault(owner, threading.RLock())
+        with owner_lock:
+            yield
 
     def _path(self, owner: str) -> Path:
         if not valid_owner(owner):
@@ -146,13 +182,14 @@ class Ledger:
         return {k: int(v) for k, v in data.items() if isinstance(v, int)}
 
     def write(self, owner: str, rel: str, received: int) -> None:
-        data = self.read(owner)
-        data[rel] = received
         path = self._path(owner)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, sort_keys=True))
-        tmp.replace(path)
+        with self.lock(owner):
+            data = self.read(owner)
+            data[rel] = received
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, sort_keys=True))
+            _replace(tmp, path)
 
 
 def manifest(root: Path, owner: str, ledger: Ledger) -> dict[str, int]:
@@ -164,8 +201,11 @@ def manifest(root: Path, owner: str, ledger: Ledger) -> dict[str, int]:
     file on the hub is re-sent whole instead of being silently skipped.
     """
     base = owner_root(root, owner)
-    return {rel: received for rel, received in ledger.read(owner).items()
-            if (base / rel).is_file()}
+    # Under the lock: on Windows a read that lands mid-replace fails, and a
+    # failed read means "nothing received" — the client would resend everything.
+    with ledger.lock(owner):
+        received = ledger.read(owner)
+    return {rel: n for rel, n in received.items() if (base / rel).is_file()}
 
 
 def append(root: Path, owner: str, rel: str, offset: int, data: bytes,
@@ -185,19 +225,22 @@ def append(root: Path, owner: str, rel: str, offset: int, data: bytes,
     if offset < 0:
         raise UnsafePath(f"negative offset: {offset}")
     target = resolve(root, owner, rel)
-    current = ledger.read(owner).get(rel, 0) if target.exists() else 0
-    if offset not in (0, current):
-        raise OffsetMismatch(current)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # "wb" for a replacement, "ab" to extend. Not "r+b": appending through the
-    # append flag is atomic against a concurrent push from the same member's
-    # second machine, where a seek+write pair is not.
-    with open(target, "wb" if offset == 0 else "ab") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    total = offset + (len(data) if received_len is None else received_len)
-    ledger.write(owner, rel, total)
+    # Check-then-write under the member's lock: two pushes that both read the
+    # same offset would otherwise both pass the check and store the tail twice.
+    with ledger.lock(owner):
+        current = ledger.read(owner).get(rel, 0) if target.exists() else 0
+        if offset not in (0, current):
+            raise OffsetMismatch(current)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # "wb" for a replacement, "ab" to extend. Not "r+b": appending through
+        # the append flag is atomic against a concurrent writer, where a
+        # seek+write pair is not.
+        with open(target, "wb" if offset == 0 else "ab") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        total = offset + (len(data) if received_len is None else received_len)
+        ledger.write(owner, rel, total)
     return total
 
 
