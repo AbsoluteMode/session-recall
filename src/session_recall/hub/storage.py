@@ -4,10 +4,16 @@ One tree per member, mirroring the roots each client has locally:
 
     <root>/transcripts/<owner>/claude/<project-dir>/<session>.jsonl
     <root>/transcripts/<owner>/codex/<yyyy>/<mm>/<dd>/<rollout>.jsonl
+    <root>/transcripts/<owner>/antigravity/<surface>/brain/<id>/logs/<transcript>.jsonl
+    <root>/transcripts/<owner>/antigravity/<surface>/conversation_summaries.jsonl
 
 That mirroring is load-bearing, not cosmetic: `index.index_corpus` walks
 exactly these shapes, so a hub indexes a colleague's history through the same
-code that indexes a laptop's own.
+code that indexes a laptop's own. Antigravity is the one near-mirror: on disk
+its logs sit under `.system_generated/logs`, which no segment rule here
+accepts, so the client drops that segment and the indexer knows both shapes.
+Its app store (SQLite) does not travel; the client exports what the indexer
+reads from it as `conversation_summaries.jsonl`.
 
 Every segment of a stored path arrives over the network, which makes `resolve`
 the security boundary of the ingest side. Three things it must survive, all of
@@ -41,6 +47,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from ..config import ANTIGRAVITY_SURFACE_NAMES
+
 # One segment of a relative path. Deliberately narrow: transcript names are
 # session ids, project directories and date parts, none of which need more.
 # The first character cannot be a dot, which rules out `..` and hidden files.
@@ -52,7 +60,13 @@ _SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$")
 _OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
 # The only roots a client may write into. `source` names match the indexer's.
-SOURCES = ("claude", "codex")
+SOURCES = ("claude", "codex", "antigravity")
+
+# WHY: docs/decisions/2026-12-05-antigravity-on-hub.md
+# Sources whose files are not append-only. Antigravity rewrites its logs, so a
+# client resends such a file whole whenever its size changes instead of
+# sending a tail that would graft new bytes onto a different old prefix.
+WHOLE_FILE_SOURCES = ("antigravity",)
 
 MAX_DEPTH = 8
 
@@ -257,3 +271,9 @@ def source_roots(root: Path, owner: str) -> dict[str, Path]:
     """The per-source directories to hand to the indexer for one member."""
     base = owner_root(root, owner)
     return {source: base / source for source in SOURCES}
+
+
+def antigravity_roots(root: Path, owner: str) -> tuple[Path, ...]:
+    """One member's Antigravity app surfaces, shaped like `~/.gemini/<surface>`."""
+    base = owner_root(root, owner) / "antigravity"
+    return tuple(base / name for name in ANTIGRAVITY_SURFACE_NAMES)

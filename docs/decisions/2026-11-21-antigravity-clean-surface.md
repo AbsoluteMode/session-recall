@@ -28,6 +28,8 @@
   если JSON обрезан.
 - На командный хаб Antigravity не уходит: `hub/client.local_files` шлёт
   только Claude и Codex, `hub/storage.SOURCES` других не примет.
+  **Пересмотрено 2026-12-05:** хаб принимает Antigravity, см.
+  `docs/decisions/2026-12-05-antigravity-on-hub.md`.
 
 ## Почему
 

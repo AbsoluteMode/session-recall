@@ -45,7 +45,9 @@ def index_all(hub, embedder=None) -> dict:
             roots = storage.source_roots(hub.transcripts, owner)
             try:
                 counts[owner] = index_corpus(
-                    store, embedder, roots["claude"], [roots["codex"]])
+                    store, embedder, roots["claude"], [roots["codex"]],
+                    antigravity_dirs=storage.antigravity_roots(
+                        hub.transcripts, owner))
             except Exception as failure:                   # noqa: BLE001
                 counts[owner] = f"failed: {type(failure).__name__}: {failure}"
                 print(f"claude-recall: indexing {owner} failed: {failure}",
