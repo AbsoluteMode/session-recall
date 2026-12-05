@@ -50,13 +50,16 @@ from pathlib import Path
 from ..config import ANTIGRAVITY_SURFACE_NAMES
 
 # One segment of a relative path. Deliberately narrow: transcript names are
-# session ids, project directories and date parts, none of which need more.
+# session ids, project directories and date parts. Up to 255 characters, the
+# file-name limit of every filesystem a hub runs on: Claude Code names a
+# project directory after its whole cwd, and macOS scratch directories made
+# names of 169 characters that a 128 limit refused on every push.
 # The first character cannot be a dot, which rules out `..` and hidden files.
 # A LEADING DASH IS ALLOWED and must stay allowed: Claude Code names its
 # project directories after the encoded cwd (`-Users-alice-proj`), so rejecting
 # them would reject every Claude transcript there is. Nothing here reaches a
 # shell or an argv, so a flag-shaped name is inert.
-_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$")
+_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}$")
 _OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
 # The only roots a client may write into. `source` names match the indexer's.

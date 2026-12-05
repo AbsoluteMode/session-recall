@@ -42,7 +42,7 @@ def fts_match(query: str) -> str:
 
 
 class Store:
-    def __init__(self, db_path: Path, read_only: bool = False):
+    def __init__(self, db_path: Path, read_only: bool = False, shared: bool = False):
         """`read_only` opens the index for search only.
 
         A hub runs two processes against one database: the HTTP service reads,
@@ -51,12 +51,17 @@ class Store:
         writes fail with "could not write to vector blob" — 63 transcripts
         were silently dropped from one real run before this was found. A
         read-only connection cannot take part in that: one writer, many
-        readers, which is what SQLite is actually good at."""
+        readers, which is what SQLite is actually good at.
+
+        `shared` lets the connection move between threads. The hub serves
+        each request on a new thread and keeps Stores in a pool, so one is
+        used by many threads over its life — never by two at once."""
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         if read_only:
-            self.db = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True)
+            self.db = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True,
+                                      check_same_thread=not shared)
         else:
-            self.db = sqlite3.connect(str(db_path))
+            self.db = sqlite3.connect(str(db_path), check_same_thread=not shared)
         self.db.enable_load_extension(True)
         sqlite_vec.load(self.db)
         self.db.enable_load_extension(False)
@@ -120,6 +125,13 @@ class Store:
             "CREATE INDEX IF NOT EXISTS idx_chunks_ts ON chunks(ts)")
         self.db.execute(
             "CREATE INDEX IF NOT EXISTS idx_chunks_source_ts ON chunks(source, ts)")
+        # expand/step find an anchor's file by uuid, and by session_id with no
+        # source. Without these both scanned every chunk: 4.3 s on a cold
+        # connection over a 95k-chunk hub index, on every expand.
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chunks_uuid ON chunks(uuid)")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chunks_session ON chunks(session_id)")
         # Per-session facts read from tool calls and metadata (repos.py): which
         # repos a session worked on and who opened it. Keyed by file_path like
         # chunks, so the per-file delete/re-index cycle keeps them in step;
