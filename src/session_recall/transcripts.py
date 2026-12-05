@@ -52,6 +52,15 @@ _HARNESS_LINK_WORKSPACE = re.compile(r"\bWorkspace:\s*(/[^\s(]+)")
 # db_path -> (mtime_ns, {conversation_id: (cwd, is_sidechain)})
 _ANTIGRAVITY_DB_CACHE: dict[str, tuple[int, dict[str, tuple[str, bool]]]] = {}
 
+# A team hub receives the transcripts but not the app's SQLite store, so the
+# client exports the two facts the indexer needs from it (workspace and
+# subagent flag) as one JSON line per conversation, next to `brain/`.
+ANTIGRAVITY_SUMMARY_SIDECAR = "conversation_summaries.jsonl"
+# Where a transcript sits under a conversation directory. On disk Antigravity
+# uses `.system_generated/logs`; the hub stores the same file under `logs`,
+# because a dot-leading path segment never passes its ingest boundary.
+_ANTIGRAVITY_LOG_DIRS = ((".system_generated", "logs"), ("logs",))
+
 
 @dataclass(frozen=True)
 class TranscriptFileMeta:
@@ -149,6 +158,10 @@ def _antigravity_id_and_app_dir(path: str | Path) -> tuple[str, Path | None]:
             and p.parents[1].name == ".system_generated"
             and p.parents[3].name == "brain"):
         return p.parents[2].name, p.parents[4]
+    # The hub's copy: brain/<id>/logs/<file> (see _ANTIGRAVITY_LOG_DIRS).
+    if (len(p.parents) >= 4 and p.parent.name == "logs"
+            and p.parents[2].name == "brain"):
+        return p.parents[1].name, p.parents[3]
     match = _ANTIGRAVITY_UUID.search(p.as_posix())
     if match:
         return match.group(1), None
@@ -182,11 +195,22 @@ def _antigravity_db_summary(app_dir: Path | None,
                             session_id: str) -> tuple[str, bool] | None:
     if app_dir is None:
         return None
+    summaries = antigravity_summaries(app_dir)
+    return None if summaries is None else summaries.get(session_id)
+
+
+def antigravity_summaries(app_dir: Path) -> dict[str, tuple[str, bool]] | None:
+    """conversation id -> (workspace cwd, is subagent) for one app surface.
+
+    Read from the app's own `conversation_summaries.db`; where that is absent
+    (a hub's copy of the surface), from the exported sidecar. None when
+    neither is readable, so callers fall back to reading the transcript.
+    """
     db_path = Path(app_dir) / "conversation_summaries.db"
     try:
         st = db_path.stat()
     except OSError:
-        return None
+        return _antigravity_sidecar_summaries(Path(app_dir) / ANTIGRAVITY_SUMMARY_SIDECAR)
     key = str(db_path)
     cached = _ANTIGRAVITY_DB_CACHE.get(key)
     if cached is None or cached[0] != st.st_mtime_ns:
@@ -219,7 +243,50 @@ def _antigravity_db_summary(app_dir: Path | None,
             mapping[str(conv_id)] = (cwd, sidechain)
         _ANTIGRAVITY_DB_CACHE[key] = (st.st_mtime_ns, mapping)
         cached = _ANTIGRAVITY_DB_CACHE[key]
-    return cached[1].get(session_id)
+    return cached[1]
+
+
+def _antigravity_sidecar_summaries(path: Path) -> dict[str, tuple[str, bool]] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    cached = _ANTIGRAVITY_DB_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns:
+        return cached[1]
+    mapping: dict[str, tuple[str, bool]] = {}
+    try:
+        with open(path, "rb") as handle:
+            for raw in handle:
+                try:
+                    row = json.loads(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                conv_id, cwd = row.get("conversation_id"), row.get("cwd")
+                if not isinstance(conv_id, str) or not conv_id:
+                    continue
+                mapping[conv_id] = (cwd if isinstance(cwd, str) else "",
+                                    row.get("sidechain") is True)
+    except OSError:
+        return None
+    _ANTIGRAVITY_DB_CACHE[key] = (st.st_mtime_ns, mapping)
+    return mapping
+
+
+def antigravity_sidecar_text(app_dir: Path) -> str:
+    """The sidecar a client uploads for one surface; empty when there is no
+    store to export. Sorted, so an unchanged store yields identical bytes and
+    the push has nothing to resend."""
+    summaries = antigravity_summaries(app_dir)
+    if not summaries:
+        return ""
+    return "".join(
+        json.dumps({"conversation_id": conv_id, "cwd": cwd, "sidechain": sidechain},
+                   ensure_ascii=False, sort_keys=True) + "\n"
+        for conv_id, (cwd, sidechain) in sorted(summaries.items()))
 
 
 def antigravity_file_header(path: str | Path) -> TranscriptFileMeta:
@@ -283,12 +350,17 @@ def antigravity_transcript_files(roots: Iterable[Path]) -> list[Path]:
         for conv_dir in sorted(brain.iterdir()):
             if not conv_dir.is_dir():
                 continue
-            logs = conv_dir / ".system_generated" / "logs"
-            candidate = logs / "transcript_full.jsonl"
-            if not candidate.is_file():
-                candidate = logs / "transcript.jsonl"
-                if not candidate.is_file():
-                    continue
+            candidate = None
+            for parts in _ANTIGRAVITY_LOG_DIRS:
+                logs = conv_dir.joinpath(*parts)
+                for name in ("transcript_full.jsonl", "transcript.jsonl"):
+                    if (logs / name).is_file():
+                        candidate = logs / name
+                        break
+                if candidate is not None:
+                    break
+            if candidate is None:
+                continue
             try:
                 st = candidate.stat()
             except OSError:

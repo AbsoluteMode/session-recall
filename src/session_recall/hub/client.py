@@ -26,11 +26,14 @@ import os
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 from .. import config
 from ..share.scanner import redact
+from ..transcripts import (ANTIGRAVITY_SUMMARY_SIDECAR, antigravity_sidecar_text,
+                           antigravity_summaries, antigravity_transcript_files)
 from . import storage
 
 CONFIG_PATH = config.DATA_DIR / "hub.json"
@@ -140,17 +143,26 @@ class _Conflict(Exception):
 
 def local_files(claude_root: Path | None = None,
                 codex_sessions: Path | None = None,
-                codex_archive: Path | None = None) -> list[tuple[str, Path]]:
+                codex_archive: Path | None = None,
+                antigravity_dirs: Iterable[Path] | None = None,
+                outbox: Path | None = None) -> list[tuple[str, Path]]:
     """(relative path on the hub, local file) for everything uploadable.
 
     Cursor is absent by design: its history lives in a SQLite store, not in
     files, so there is nothing to ship byte-for-byte. It stays local until the
     hub speaks that format too.
+
+    Antigravity ships one canonical transcript per conversation (the same pick
+    the local indexer makes) plus, per app surface, a sidecar exported from
+    its SQLite store into `outbox` — the hub has no copy of that store.
     """
     claude_root = config.CLAUDE_PROJECTS if claude_root is None else claude_root
     codex_sessions = config.CODEX_SESSIONS if codex_sessions is None else codex_sessions
     codex_archive = (config.CODEX_ARCHIVED_SESSIONS if codex_archive is None
                      else codex_archive)
+    antigravity_dirs = (config.antigravity_dirs() if antigravity_dirs is None
+                        else tuple(antigravity_dirs))
+    outbox = config.DATA_DIR / "hub-outbox" if outbox is None else Path(outbox)
 
     found: list[tuple[str, Path]] = []
     if Path(claude_root).is_dir():
@@ -168,6 +180,38 @@ def local_files(claude_root: Path | None = None,
         for jsonl in sorted(Path(root).rglob("*.jsonl")):
             rel = jsonl.relative_to(root).as_posix()
             found.append((f"{prefix}/{rel}", jsonl))
+    found.extend(_antigravity_files(antigravity_dirs, outbox))
+    return found
+
+
+def _antigravity_files(roots: tuple[Path, ...],
+                       outbox: Path) -> list[tuple[str, Path]]:
+    found: list[tuple[str, Path]] = []
+    surfaces: dict[Path, str] = {}
+    for transcript in antigravity_transcript_files(roots):
+        # .../<surface>/brain/<id>/.system_generated/logs/<file>
+        app_dir, conv_id = transcript.parents[4], transcript.parents[2].name
+        summary = (antigravity_summaries(app_dir) or {}).get(conv_id)
+        if summary is not None and summary[1]:
+            continue        # a subagent: the hub would not index it either
+        surfaces[app_dir] = app_dir.name
+        found.append((f"antigravity/{app_dir.name}/brain/{conv_id}/logs/"
+                       f"{transcript.name}", transcript))
+    for app_dir, surface in sorted(surfaces.items()):
+        text = antigravity_sidecar_text(app_dir)
+        if not text:
+            continue
+        sidecar = outbox / "antigravity" / surface / ANTIGRAVITY_SUMMARY_SIDECAR
+        # Rewrite only on change: an untouched file keeps its size, so the
+        # manifest comparison sees nothing to send.
+        try:
+            unchanged = sidecar.read_text(encoding="utf-8") == text
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            sidecar.write_text(text, encoding="utf-8")
+        found.append((f"antigravity/{surface}/{ANTIGRAVITY_SUMMARY_SIDECAR}", sidecar))
     return found
 
 
@@ -209,6 +253,10 @@ def _push_one(client: HubClient, rel: str, path: Path, offset: int,
     if size < offset:
         # Locally shorter than what the hub consumed: the transcript was
         # rewritten, not appended to. Resend from the top.
+        offset = 0
+    elif size != offset and rel.split("/", 1)[0] in storage.WHOLE_FILE_SOURCES:
+        # Not append-only: the old prefix may have changed too, so a tail
+        # would graft new bytes onto stale ones.
         offset = 0
     if size == offset:
         return 0

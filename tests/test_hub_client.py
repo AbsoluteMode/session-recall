@@ -46,7 +46,11 @@ def roots(tmp_path):
     (archive / "old.jsonl").write_text('{"type":"message","text":"old"}\n')
     return {"claude_root": tmp_path / "claude-projects",
             "codex_sessions": tmp_path / "codex-sessions",
-            "codex_archive": archive}
+            "codex_archive": archive,
+            # Antigravity has its own suite (test_hub_antigravity.py); empty
+            # here so the machine's real ~/.gemini never leaks into a test.
+            "antigravity_dirs": (),
+            "outbox": tmp_path / "outbox"}
 
 
 @pytest.fixture

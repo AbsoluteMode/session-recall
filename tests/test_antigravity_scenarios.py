@@ -11,7 +11,6 @@ import pytest
 
 from session_recall import config
 from session_recall.embed import FakeEmbedder
-from session_recall.hub.client import local_files
 from session_recall.index import index_corpus
 from session_recall.retrieve import Recall
 from session_recall.store import Store
@@ -129,8 +128,7 @@ def test_large_session_keeps_only_dialogue_and_splits_long_answers(tmp_path):
     store.close()
 
 
-def test_secrets_in_tool_traffic_never_reach_chunks_and_hub_ignores_antigravity(
-        tmp_path, monkeypatch):
+def test_secrets_in_tool_traffic_never_reach_chunks(tmp_path):
     home = tmp_path / ".gemini"
     app = home / "antigravity"
     _db(app, [(CONV, json.dumps(["file:///work/alpha"]), "", "", 0)])
@@ -147,14 +145,8 @@ def test_secrets_in_tool_traffic_never_reach_chunks_and_hub_ignores_antigravity(
     dump = "\n".join(texts)
     assert FAKE_KEY not in dump and "hunter2xyzzy" not in dump
     store.close()
-
-    # The team hub uploads Claude and Codex files only; Antigravity transcripts
-    # (and their raw tool output) stay on this machine.
-    monkeypatch.setattr(config, "ANTIGRAVITY_HOME", home)
-    pushed = local_files(claude_root=tmp_path / "none-c",
-                         codex_sessions=tmp_path / "none-x",
-                         codex_archive=tmp_path / "none-a")
-    assert pushed == []
+    # What the hub does with the same raw transcript (client redaction before
+    # upload): tests/test_hub_antigravity.py.
 
 
 def test_moving_canonical_file_leaves_one_copy_of_the_session(tmp_path):
