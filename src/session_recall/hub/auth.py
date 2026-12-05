@@ -14,6 +14,12 @@ Ingest writes into the tree of the owner resolved this way, never a name the
 client sends in the request body — otherwise anyone could write into anyone's
 history.
 
+A key has a scope. `member` (the default, and every key issued before scopes
+existed) reads and writes like before. `guest` is for a service that lets
+people who are NOT members ask about a member's work — Folio, for one: it may
+only call the explorer, never read raw turns or upload anything.
+WHY: docs/decisions/2026-12-05-folio-guest-explorer.md
+
 Deliberately absent in v1: expiry and per-key rate limits. The hub is reachable
 only over TLS by people the operator issued keys to, and revocation is
 immediate; adding clocks and counters before there is a second failure mode to
@@ -30,6 +36,9 @@ from pathlib import Path
 
 _KEY_RE = re.compile(r"^sr_([a-z0-9][a-z0-9-]{0,31})_([0-9a-f]{32})$")
 _BEARER_RE = re.compile(r"^Bearer\s+(\S+)$", re.IGNORECASE)
+
+
+SCOPES = ("member", "guest")
 
 
 def key_hash(key: str) -> str:
@@ -73,28 +82,31 @@ class KeyStore:
         os.chmod(tmp, 0o600)
         tmp.replace(self.path)   # atomic: a crash mid-write never truncates the store
 
-    def issue(self, owner: str, note: str = "") -> str:
+    def issue(self, owner: str, note: str = "", scope: str = "member") -> str:
         """Mint a key for `owner` and return it — the only time it exists in
         readable form. Nothing recoverable is kept, so a lost key is reissued,
         never recovered."""
         if not re.match(r"^[a-z0-9][a-z0-9-]{0,31}$", owner or ""):
             raise ValueError(
                 f"bad owner name {owner!r}: lowercase letters, digits and dashes")
+        if scope not in SCOPES:
+            raise ValueError(f"bad scope {scope!r}: one of {', '.join(SCOPES)}")
         key = f"sr_{owner}_{secrets.token_hex(16)}"
         data = self._load()
         data[key_hash(key)] = {
             "owner": owner, "note": note,
-            "issued": int(self.clock()), "revoked": None,
+            "issued": int(self.clock()), "revoked": None, "scope": scope,
         }
         self._save(data)
         return key
 
-    def verify(self, header: str | None) -> str | None:
-        """Owner for a valid Authorization header, else None.
+    def principal(self, header: str | None) -> tuple[str, str] | None:
+        """(owner, scope) for a valid Authorization header, else None.
 
         Lookup is by hash of the presented key, so no comparison walks the
         secret byte by byte and a wrong key cannot be distinguished from an
-        unknown one by timing.
+        unknown one by timing. A record without a scope predates scopes and
+        is a member.
         """
         key = bearer(header)
         if not key or not parse_owner(key):
@@ -102,7 +114,12 @@ class KeyStore:
         record = self._load().get(key_hash(key))
         if not record or record.get("revoked"):
             return None
-        return record["owner"]
+        return record["owner"], record.get("scope") or "member"
+
+    def verify(self, header: str | None) -> str | None:
+        """Owner for a valid Authorization header, else None."""
+        found = self.principal(header)
+        return found[0] if found else None
 
     def revoke(self, selector: str) -> int:
         """Revoke by key id (the short hash shown in `list`) or by owner name.

@@ -60,6 +60,10 @@ class RemoteRecall:
             raise HubError(f"hub error {failure.code}") from failure
         except urllib.error.URLError as failure:
             raise HubError(f"hub unreachable: {failure.reason}") from failure
+        except (TimeoutError, ConnectionError) as failure:
+            # A read that outlives `timeout` (a slow explore) surfaces as a
+            # bare socket error, not URLError — it was a traceback on a Mac.
+            raise HubError(f"hub did not answer in time ({type(failure).__name__})") from failure
 
     @staticmethod
     def _anchors(rows: list) -> list[Anchor]:

@@ -10,6 +10,7 @@ Routes:
     POST /v1/ingest            append (or replace) one transcript's bytes
     POST /v1/search            semantic recall over the pooled index
     POST /v1/explore           the explorer agent: research a question, cite turns
+                               (the only route a `guest` key may call)
 
 Everything except /healthz requires `Authorization: Bearer <key>`, and the
 owner comes from the key — never from the request body. A client cannot write
@@ -43,6 +44,10 @@ from .auth import KeyStore
 from .masking import SecretMap
 
 MAX_BODY = 16 * 1024 * 1024      # one ingest chunk plus base64 overhead
+# What a guest key (a team app asking on behalf of non-members) may call. Raw
+# turns, grep and uploads stay member-only: the explorer's work-only rule is
+# the guest's whole view of the history.
+GUEST_ROUTES = ("/v1/explore",)
 _BUSY_TIMEOUT_MS = 10_000
 _UNSET = object()                # "not built yet", distinct from "no composer"
 
@@ -200,7 +205,8 @@ def make_handler(hub: Hub):
             return parsed if isinstance(parsed, dict) else None
 
         def _auth(self) -> str | None:
-            owner = hub.keys.verify(self.headers.get("Authorization"))
+            found = hub.keys.principal(self.headers.get("Authorization"))
+            owner, self._scope = found if found else (None, None)
             self._owner = owner or "-"
             return owner
 
@@ -230,6 +236,8 @@ def make_handler(hub: Hub):
                 # No hint about which half was wrong: unknown, malformed and
                 # revoked keys are one answer.
                 return self._send(401, {"error": "unauthorized"})
+            if self._scope == "guest" and self.path not in GUEST_ROUTES:
+                return self._send(403, {"error": "a guest key may only call /v1/explore"})
             body = self._body()
             if body is None:
                 return self._send(400, {"error": "bad request body"})
@@ -354,16 +362,19 @@ def make_handler(hub: Hub):
                 return self._send(503, {"error": "explorer not configured on this "
                                                  "hub (SESSION_RECALL_EXPLORE_URL)"})
             from ..explore import ExploreError, explore
+            guest = self._scope == "guest"
+            rules = hub_ask.PRIVACY_RULE + (hub_ask.guest_rule() if guest else "")
             try:
                 result = explore(
                     hub.recall, question, hub.explorer,
                     owners=lambda ids: owners_for(hub, ids),
-                    scope_cwd=body.get("scope_cwd"), project=body.get("project"),
-                    source=body.get("source"),
+                    scope_cwd=None if guest else body.get("scope_cwd"),
+                    project=body.get("project"),
+                    source=None if guest else body.get("source"),
                     max_steps=body.get("max_steps") or 6,
-                    system_extra=hub_ask.PRIVACY_RULE)
+                    system_extra=rules)
             except ExploreError as failure:
                 return self._send(502, {"error": str(failure)})
-            self._send(200, result)
+            self._send(200, hub_ask.for_guest(result) if guest else result)
 
     return Handler

@@ -44,6 +44,9 @@ def add_parser(sub) -> None:
     ki = ksub.add_parser("issue", help="mint a key for a member")
     ki.add_argument("owner", help="short name: lowercase letters, digits, dashes")
     ki.add_argument("--note", default="", help="free text, e.g. which laptop")
+    ki.add_argument("--guest", action="store_true",
+                    help="a key for a team app that may only call the explorer "
+                         "(work-only answers, no raw turns, no uploads)")
     ksub.add_parser("list", help="issued keys (never shows a usable key)")
     kr = ksub.add_parser("revoke", help="revoke by key id or by member name")
     kr.add_argument("selector")
@@ -231,7 +234,8 @@ def run(args) -> int:
     if args.hub_cmd == "key":
         keys = KeyStore(root / "keys.json")
         if args.key_cmd == "issue":
-            key = keys.issue(args.owner, args.note)
+            key = keys.issue(args.owner, args.note,
+                             scope="guest" if args.guest else "member")
             print(key)
             print("\nHand this to the member ONCE, over a channel you trust. "
                   "It is not stored and cannot be shown again.")
@@ -240,7 +244,8 @@ def run(args) -> int:
             for row in keys.listing():
                 state = f"revoked" if row.get("revoked") else "active"
                 note = f"  {row['note']}" if row.get("note") else ""
-                print(f"{row['id']}  {row['owner']:<16} {state}{note}")
+                scope = row.get("scope") or "member"
+                print(f"{row['id']}  {row['owner']:<16} {scope:<7} {state}{note}")
             return 0
         if args.key_cmd == "revoke":
             count = keys.revoke(args.selector)
