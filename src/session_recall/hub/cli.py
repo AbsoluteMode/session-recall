@@ -106,10 +106,15 @@ def _print_exploration(result: dict, as_json: bool = False) -> None:
     print(result["answer"])
     if result.get("degraded"):
         print(f"\n⚠ поиск деградировал: {result['degraded']}")
+    for item in result.get("sources", []) if "evidence" not in result else []:
+        print(f"{item['ref']} {item.get('project') or '?'} · {item.get('when_human') or '?'}")
     for item in result.get("evidence", []):
         print(f"\n{item['ref']} {item.get('owner') or '?'} · {item.get('project') or '?'}"
               f" · {item.get('when_human') or '?'} · {item['session_id']} {item['uuid']}"
               f"\n   {item['quote']}")
+    if "steps" not in result:          # a guest sees no trace
+        print(f"\n({result.get('elapsed_s')} с)")
+        return
     print(f"\n({result.get('steps')} шагов, {len(result.get('tool_calls', []))} вызовов, "
           f"{result.get('elapsed_s')} с"
           + (f", выкинуто выдуманных ссылок: {result['dropped_citations']}"
@@ -135,8 +140,12 @@ def _member(args) -> int | None:
         except HubError as failure:
             print(f"не подключились: {failure}")
             return 1
-        print(f"подключено к {cfg.url}\n"
-              f"дальше: session-recall hub push (первая заливка — вся история)")
+        if cfg.scope == "guest":
+            print(f"подключено к {cfg.url} с гостевым ключом: эта машина только "
+                  f"спрашивает агента (инструмент explore), свои сессии не отправляет")
+        else:
+            print(f"подключено к {cfg.url}\n"
+                  f"дальше: session-recall hub push (первая заливка — вся история)")
         return 0
 
     if args.hub_cmd == "push":
@@ -190,7 +199,7 @@ def _member(args) -> int | None:
             print("не подключено к хабу (solo-режим: индекс остаётся локальным)")
             return 0
         print(json.dumps({"url": cfg.url, "config": str(CONFIG_PATH),
-                          "consented": cfg.consented}, indent=2))
+                          "consented": cfg.consented, "scope": cfg.scope}, indent=2))
         return 0
 
     if args.hub_cmd == "leave":

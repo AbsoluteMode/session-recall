@@ -69,11 +69,17 @@ class HubError(RuntimeError):
     pass
 
 
+class _NotFound(HubError):
+    """The hub has no such route: an older hub than this client."""
+
+
 @dataclass
 class HubConfig:
     url: str
     key: str
     consented: int = 0
+    # "guest": the key may only ask the explorer. Such a machine sends nothing.
+    scope: str = "member"
 
     @classmethod
     def load(cls, path: Path | None = None) -> "HubConfig | None":
@@ -84,7 +90,7 @@ class HubConfig:
         if not data.get("url") or not data.get("key"):
             return None
         return cls(data["url"].rstrip("/"), data["key"],
-                   int(data.get("consented", 0)))
+                   int(data.get("consented", 0)), data.get("scope") or "member")
 
     def save(self, path: Path | None = None) -> None:
         path = Path(path or CONFIG_PATH)
@@ -94,7 +100,7 @@ class HubConfig:
         fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
             json.dump({"url": self.url, "key": self.key,
-                       "consented": self.consented}, fh, indent=2)
+                       "consented": self.consented, "scope": self.scope}, fh, indent=2)
 
 
 class HubClient:
@@ -124,9 +130,14 @@ class HubClient:
                     "ask the operator for a new one") from failure
             if failure.code == 409:
                 raise _Conflict() from failure
+            if failure.code == 404:
+                raise _NotFound(f"hub error 404: {detail}") from failure
             raise HubError(f"hub error {failure.code}: {detail}") from failure
         except urllib.error.URLError as failure:
             raise HubError(f"hub unreachable: {failure.reason}") from failure
+
+    def whoami(self) -> dict:
+        return self._post("/v1/whoami", {})
 
     def manifest(self) -> dict[str, int]:
         return self._post("/v1/ingest/manifest", {}).get("files", {})
@@ -223,6 +234,11 @@ def push(cfg: HubConfig, progress=None, roots: dict | None = None) -> dict:
     mean the whole push never completes.
     """
     progress = progress or (lambda _msg: None)
+    if cfg.scope == "guest":
+        # A guest machine only asks; its own sessions stay here. The Stop hook
+        # still calls sync, so this must be a quiet no-op, not an error.
+        return {"files": 0, "uploaded_bytes": 0, "redacted": 0, "skipped": 0,
+                "failed": 0, "guest": True}
     client = HubClient(cfg)
     have = client.manifest()
     files = local_files(**(roots or {}))
@@ -309,6 +325,10 @@ def _resend_whole(client: HubClient, rel: str, path: Path, stats: dict,
 def join(url: str, key: str, path: Path | None = None) -> HubConfig:
     """Store the enrollment and prove it works before claiming success."""
     cfg = HubConfig(url.rstrip("/"), key, consented=int(time.time()))
-    HubClient(cfg).manifest()        # raises HubError on a bad key or URL
+    client = HubClient(cfg)
+    try:                             # raises HubError on a bad key or URL
+        cfg.scope = client.whoami().get("scope") or "member"
+    except _NotFound:                # a hub older than /v1/whoami: members only
+        client.manifest()
     cfg.save(path)
     return cfg

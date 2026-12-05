@@ -74,6 +74,7 @@ def served(tmp_path, monkeypatch):
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
 
+    post.url = url
     yield hub, index, model, post
     httpd.shutdown()
     httpd.server_close()
@@ -198,3 +199,104 @@ def test_a_slow_hub_is_one_sentence_not_a_traceback():
             remote.recall_search("q")
     finally:
         silent.close()
+
+
+# -- a guest key on a regular machine (Ilya's Mac, 2026-12-05) -------------------
+
+def test_whoami_tells_a_key_its_scope(served):
+    hub, _, _, post = served
+    assert post("/v1/whoami", {}, hub.keys.issue("ilya", scope="guest")) == \
+        (200, {"owner": "ilya", "scope": "guest"})
+    assert post("/v1/whoami", {}, hub.keys.issue("laptop1")) == \
+        (200, {"owner": "laptop1", "scope": "member"})
+
+
+def test_join_with_a_guest_key_remembers_it_and_sends_nothing(served, tmp_path, monkeypatch):
+    from session_recall.hub import client
+
+    hub, index, _, post = served
+    path = tmp_path / "hub.json"
+    cfg = client.join(post.url, hub.keys.issue("ilya", scope="guest"), path=path)
+    assert cfg.scope == "guest"
+    assert client.HubConfig.load(path).scope == "guest"
+
+    def no_upload(*a, **kw):
+        raise AssertionError("a guest machine must not upload")
+
+    monkeypatch.setattr(client.HubClient, "manifest", no_upload)
+    monkeypatch.setattr(client.HubClient, "send", no_upload)
+    assert client.push(cfg)["guest"] is True
+
+
+def test_join_against_a_hub_without_whoami_falls_back_to_member(tmp_path, monkeypatch):
+    from session_recall.hub import client
+
+    def old_hub(self):
+        raise client._NotFound("hub error 404: not found")
+
+    monkeypatch.setattr(client.HubClient, "whoami", old_hub)
+    monkeypatch.setattr(client.HubClient, "manifest", lambda self: {})
+    cfg = client.join("http://old.hub", "sr_x_" + "0" * 32, path=tmp_path / "hub.json")
+    assert cfg.scope == "member"
+
+
+def test_an_old_config_without_scope_is_a_member(tmp_path):
+    from session_recall.hub.client import HubConfig
+
+    path = tmp_path / "hub.json"
+    path.write_text(json.dumps({"url": "http://h", "key": "k", "consented": 1}))
+    assert HubConfig.load(path).scope == "member"
+
+
+def test_sync_on_a_guest_machine_indexes_locally_instead_of_pushing(tmp_path, monkeypatch):
+    from session_recall import cli
+    from session_recall.hub import client
+
+    client.HubConfig("http://h", "k", 1, "guest").save(tmp_path / "hub.json")
+    monkeypatch.setattr(client, "CONFIG_PATH", tmp_path / "hub.json")
+    monkeypatch.setattr(client, "push", lambda *a, **kw: pytest.fail("pushed"))
+    ran = []
+    real_main = cli.main
+    monkeypatch.setattr(cli, "main", lambda argv: ran.append(argv) or 0)
+    assert real_main(["sync"]) == 0
+    assert ran == [["index"]]
+
+
+def test_mcp_explore_with_a_guest_key_asks_the_hub_and_the_rest_stays_local(served, tmp_path, monkeypatch):
+    from session_recall import server
+    from session_recall.hub import client
+
+    hub, _, _, post = served
+    path = tmp_path / "hub.json"
+    client.join(post.url, hub.keys.issue("ilya", scope="guest"), path=path)
+    monkeypatch.setattr(client, "CONFIG_PATH", path)
+    monkeypatch.setattr(server, "_recall", None)
+    local = object()
+    monkeypatch.setattr(server, "Recall", lambda *a, **kw: local)
+    monkeypatch.setattr(server, "Store", lambda *a, **kw: None)
+    monkeypatch.setattr(server, "make_embedder", lambda: None)
+    monkeypatch.setattr(server, "make_reranker", lambda: None)
+
+    assert server.build_recall() is local          # own history stays solo
+    out = server.explore("как выкатывается Folio?")
+    assert out["answer"] == "Мёрж в main сразу выкатывает Folio [#1]."
+    assert out["sources"][0]["project"] == "team-folio" and "evidence" not in out
+
+
+def test_the_cli_prints_a_guest_answer_without_a_trace(capsys):
+    from session_recall.hub.cli import _print_exploration
+
+    _print_exploration({"answer": "ok [#1]", "elapsed_s": 3,
+                        "sources": [{"ref": "#1", "project": "whytap", "when_human": "вчера"}]})
+    out = capsys.readouterr().out
+    assert "ok [#1]" in out and "#1 whytap · вчера" in out and "(3 с)" in out
+
+
+def test_a_guest_key_on_member_tools_is_one_clear_sentence(served):
+    from session_recall.hub.client import HubConfig, HubError
+    from session_recall.hub.remote import RemoteRecall
+
+    hub, _, _, post = served
+    remote = RemoteRecall(HubConfig(post.url, hub.keys.issue("ilya", scope="guest")))
+    with pytest.raises(HubError, match="guest key: only the explore tool"):
+        remote.recall_search("q")
