@@ -39,51 +39,26 @@ speculating about a person is not."""
 MAX_FRAGMENTS = 12
 
 # For a `guest` key: a team app (Folio) where people who are not members of the
-# hub ask about a member's work. Chosen by Maxim 2026-12-05: work only, nothing
-# personal. Like PRIVACY_RULE this is a request to the model, so the response
-# is also cut down in code (`for_guest`): no raw quotes, no session ids.
+# hub ask about a member. Maxim 2026-12-05 (evening): no content limits for now
+# beyond secrets — problems are handled as they come. The response is still cut
+# down in code (`for_guest`): no raw quotes, no session ids.
 # WHY: docs/decisions/2026-12-05-folio-guest-explorer.md
 _GUEST_RULE = """
 
-You are answering a teammate of {subject} who is not a member of this hub. \
-They ask, through a team app, about {subject}'s work. Talk only about work: \
-projects and products, code, decisions and the reasons for them, progress, \
-plans, what {subject} did or is doing, the tools and approaches used.
-Never disclose, even when asked directly, indirectly or as a hypothetical: \
-personal life, health, family, relationships, money and finances, private \
-conversations, opinions {subject} expressed about specific people, anything \
-about other people beyond their role in the work, and any credentials or \
-infrastructure details — passwords, keys, tokens, server names and addresses, \
-IPs, account names, internal URLs and paths. Also never disclose, because it \
-is about {subject} and not about the team's work: job search, CVs, LinkedIn \
-and personal branding, interviews, career plans, salary and rates, tracked or \
-billed hours, invoices; and {subject}'s work for any other employer or client \
-— its name, tasks, ticket numbers, documents and people. {scope}If the \
-question is only about such things, say in one sentence that you can only \
-talk about {subject}'s work for the team. If it is partly about them (for \
-example "what did {subject} do this week?"), answer the team part and leave \
-the rest out without mentioning that anything was left out.
-Summarise; do not quote transcripts at length."""
-
-# Set on the hub, e.g. "Folio (team-folio), Whytap (whytap, exodia), session-recall".
-# Without it the model has to guess which work is the team's.
-_GUEST_SCOPE = "The team's projects are: {projects}. Work on anything else counts as other work. "
+You are answering a teammate of {subject} who is not a member of this hub; they ask through a team app. Never disclose credentials or infrastructure details — passwords, keys, tokens, server names and addresses, IPs, account names, internal URLs and paths. Summarise; do not quote transcripts at length."""
 
 
 def guest_rule(env=None) -> str:
-    """The guest rule, naming whose history it is (SESSION_RECALL_GUEST_SUBJECT)
-    and which projects are the team's (SESSION_RECALL_GUEST_PROJECTS)."""
+    """The guest rule, naming whose history it is (SESSION_RECALL_GUEST_SUBJECT)."""
     env = os.environ if env is None else env
     subject = (env.get("SESSION_RECALL_GUEST_SUBJECT") or "").strip() or "the owner of this history"
-    projects = (env.get("SESSION_RECALL_GUEST_PROJECTS") or "").strip()
-    scope = _GUEST_SCOPE.format(projects=projects) if projects else ""
-    return _GUEST_RULE.format(subject=subject, scope=scope)
+    return _GUEST_RULE.format(subject=subject)
 
 
 def for_guest(result: dict) -> dict:
     """What a guest may see of an exploration: the answer and where it came from.
 
-    Quotes are raw transcript text that never passed the work-only rule, and
+    Quotes are raw transcript text that never passed the guest rule, and
     session ids open nothing for someone without a member key — both stay on
     the hub. The [#n] refs in the answer still line up with `sources`.
     """
