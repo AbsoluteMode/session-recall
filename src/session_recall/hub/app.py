@@ -26,8 +26,10 @@ writer.
 import base64
 import gzip
 import json
+import queue
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -68,6 +70,12 @@ class Hub:
         self.secrets_path = self.root / "secrets.json"
         self._recall_factory = recall_factory or self._build_recall
         self._local = threading.local()
+        # Idle Recalls between requests. ThreadingHTTPServer starts a thread
+        # per request, so a thread-local Recall died with its request: every
+        # call reopened the index, lost SQLite's page cache and the anchor ->
+        # file hints that `search` leaves for `expand`, and rebuilt the Voyage
+        # clients. Measured on the home hub: expand 0.4 s warm, up to 23 s cold.
+        self._idle: queue.LifoQueue = queue.LifoQueue()
         self._secret_map: SecretMap | None = None
         self._secret_mtime = -1.0
         self._secret_lock = threading.Lock()
@@ -123,16 +131,51 @@ class Hub:
             # A hub with nothing indexed yet has no file to open read-only.
             # Create the schema once, then drop the writable handle.
             Store(self.db_path).close()
-        store = Store(self.db_path, read_only=True)
+        # Pooled across request threads (`lease`): one thread at a time.
+        store = Store(self.db_path, read_only=True, shared=True)
         store.db.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
         return Recall(store, make_embedder(), make_reranker())
 
+    @contextmanager
+    def lease(self):
+        """Serve one request from the pool of idle Recalls.
+
+        The server runs every request on a new thread, so a per-thread Recall
+        died with its request: a fresh sqlite connection with cold caches and
+        new Voyage clients each time — the bulk of a 3-47 s search measured
+        over HTTP against 2-4 s in process. Inside a lease `recall` takes an
+        idle one (or builds one) on first use and returns it to the pool at
+        the end; a request that never touches the index, like an ingest,
+        builds nothing. A Recall whose request raised is dropped rather than
+        reused: a broken connection must not reach the next request."""
+        self._local.leasing = True
+        self._local.recall = None
+        failed = False
+        try:
+            yield
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            found = self._local.recall
+            self._local.recall = None
+            self._local.leasing = False
+            if found is not None and not failed:
+                self._idle.put(found)
+
     @property
     def recall(self) -> Recall:
-        """One Recall per thread — sqlite connections are not shareable."""
+        """This request's Recall inside a `lease`, else this thread's own."""
         found = getattr(self._local, "recall", None)
         if found is None:
-            found = self._local.recall = self._recall_factory()
+            if getattr(self._local, "leasing", False):
+                try:
+                    found = self._idle.get_nowait()
+                except queue.Empty:
+                    found = self._recall_factory()
+            else:
+                found = self._recall_factory()
+            self._local.recall = found
         return found
 
 
@@ -177,6 +220,24 @@ def make_handler(hub: Hub):
             print(f"{self.command} {self.path.split('?')[0][:40]} "
                   f"owner={owner} {args[1] if len(args) > 1 else ''}".strip(),
                   flush=True)
+
+        def _discard_body(self) -> None:
+            """Read and drop a body that will not be used.
+
+            The connection is keep-alive (HTTP/1.1): a request refused before
+            its body was read left those bytes in the socket, and the next
+            request on it was parsed from the middle of a JSON body — "Bad
+            request syntax" in the log and a failed call for the client. A
+            body too large to be worth reading closes the connection instead."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if 0 <= length <= MAX_BODY:
+                if length:
+                    self.rfile.read(length)
+            else:
+                self.close_connection = True
 
         def _send(self, code: int, payload: dict) -> None:
             body = json.dumps(payload).encode()
@@ -232,19 +293,26 @@ def make_handler(hub: Hub):
                 "/v1/whoami": self._whoami,
             }.get(self.path)
             if route is None:
+                self._discard_body()
                 return self._send(404, {"error": "not found"})
             owner = self._auth()
             if owner is None:
                 # No hint about which half was wrong: unknown, malformed and
                 # revoked keys are one answer.
+                self._discard_body()
                 return self._send(401, {"error": "unauthorized"})
             if self._scope == "guest" and self.path not in GUEST_ROUTES:
+                self._discard_body()
                 return self._send(403, {"error": "a guest key may only call /v1/explore (the explore tool)"})
             body = self._body()
             if body is None:
+                # An oversized body was never read; whatever is left of it
+                # must not become the next request on this connection.
+                self.close_connection = True
                 return self._send(400, {"error": "bad request body"})
             try:
-                route(owner, body)
+                with hub.lease():
+                    route(owner, body)
             except storage.OffsetMismatch as mismatch:
                 # 409, with our size, so the client can resume without a full
                 # re-upload of a months-long transcript.
