@@ -168,3 +168,23 @@ def test_members_keep_the_full_exploration(served):
 def test_guest_rule_has_a_neutral_default_subject():
     assert "the owner of this history" in hub_ask.guest_rule({})
     assert "Валентин" in hub_ask.guest_rule({"SESSION_RECALL_GUEST_SUBJECT": "Валентин"})
+
+
+def test_a_slow_hub_is_one_sentence_not_a_traceback():
+    """Measured on a Mac: a 300 s explore read timeout escaped as a bare
+    TimeoutError traceback instead of the client's HubError."""
+    import socket
+
+    from session_recall.hub.client import HubConfig, HubError
+    from session_recall.hub.remote import RemoteRecall
+
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(1)                       # accepts, never answers
+    try:
+        remote = RemoteRecall(HubConfig(f"http://127.0.0.1:{silent.getsockname()[1]}",
+                                        "sr_x_" + "0" * 32), timeout=1)
+        with pytest.raises(HubError, match="did not answer in time|unreachable"):
+            remote.recall_search("q")
+    finally:
+        silent.close()
