@@ -74,7 +74,9 @@ class Hub:
         # per request, so a thread-local Recall died with its request: every
         # call reopened the index, lost SQLite's page cache and the anchor ->
         # file hints that `search` leaves for `expand`, and rebuilt the Voyage
-        # clients. Measured on the home hub: expand 0.4 s warm, up to 23 s cold.
+        # clients. Not where slow HTTP searches came from (that was the
+        # Windows task's priority, see docs/decisions/2026-12-05-hub-read-pool.md),
+        # but work no request needs to repeat.
         self._idle: queue.LifoQueue = queue.LifoQueue()
         self._secret_map: SecretMap | None = None
         self._secret_mtime = -1.0
@@ -142,8 +144,7 @@ class Hub:
 
         The server runs every request on a new thread, so a per-thread Recall
         died with its request: a fresh sqlite connection with cold caches and
-        new Voyage clients each time — the bulk of a 3-47 s search measured
-        over HTTP against 2-4 s in process. Inside a lease `recall` takes an
+        new Voyage clients each time. Inside a lease `recall` takes an
         idle one (or builds one) on first use and returns it to the pool at
         the end; a request that never touches the index, like an ingest,
         builds nothing. A Recall whose request raised is dropped rather than
