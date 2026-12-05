@@ -125,6 +125,33 @@ def test_offset_mismatch_tells_the_client_where_to_resume(server, hub):
     assert json.loads(raised.value.read())["size"] == 6
 
 
+def test_two_pushes_from_one_member_at_once_never_get_a_500(server, hub):
+    """One machine can run a long first upload and a hook-started push at the
+    same time. Seen live on a Windows hub: concurrent /v1/ingest for one owner
+    answered 500 PermissionError. Every file must land, every answer must be
+    a 200 (or a 409 the client resyncs from), never a server error."""
+    key = hub.keys.issue("egor")
+    paths = [f"claude/-Users-egor-proj/s{i:02d}.jsonl" for i in range(12)]
+    gate = threading.Barrier(len(paths))
+    codes: list[int] = []
+
+    def push(rel):
+        gate.wait()
+        try:
+            codes.append(upload(server, key, b"line\n", path=rel)[0])
+        except urllib.error.HTTPError as failure:
+            codes.append(failure.code)
+
+    threads = [threading.Thread(target=push, args=(rel,)) for rel in paths]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(set(codes)) == [200]
+    assert post(server, "/v1/ingest/manifest", {}, key=key)[1] == {
+        "files": {rel: 5 for rel in paths}}
+
+
 def test_gzipped_bodies_are_accepted(server, hub):
     key = hub.keys.issue("egor")
     status, body = post(server, "/v1/ingest",
