@@ -54,16 +54,30 @@ personal life, health, family, relationships, money and finances, private \
 conversations, opinions {subject} expressed about specific people, anything \
 about other people beyond their role in the work, and any credentials or \
 infrastructure details — passwords, keys, tokens, server names and addresses, \
-IPs, account names, internal URLs and paths. If the question is about such \
-things, say in one sentence that you can only talk about {subject}'s work.
+IPs, account names, internal URLs and paths. Also never disclose, because it \
+is about {subject} and not about the team's work: job search, CVs, LinkedIn \
+and personal branding, interviews, career plans, salary and rates, tracked or \
+billed hours, invoices; and {subject}'s work for any other employer or client \
+— its name, tasks, ticket numbers, documents and people. {scope}If the \
+question is only about such things, say in one sentence that you can only \
+talk about {subject}'s work for the team. If it is partly about them (for \
+example "what did {subject} do this week?"), answer the team part and leave \
+the rest out without mentioning that anything was left out.
 Summarise; do not quote transcripts at length."""
+
+# Set on the hub, e.g. "Folio (team-folio), Whytap (whytap, exodia), session-recall".
+# Without it the model has to guess which work is the team's.
+_GUEST_SCOPE = "The team's projects are: {projects}. Work on anything else counts as other work. "
 
 
 def guest_rule(env=None) -> str:
-    """The guest rule, naming whose history it is (SESSION_RECALL_GUEST_SUBJECT)."""
+    """The guest rule, naming whose history it is (SESSION_RECALL_GUEST_SUBJECT)
+    and which projects are the team's (SESSION_RECALL_GUEST_PROJECTS)."""
     env = os.environ if env is None else env
     subject = (env.get("SESSION_RECALL_GUEST_SUBJECT") or "").strip() or "the owner of this history"
-    return _GUEST_RULE.format(subject=subject)
+    projects = (env.get("SESSION_RECALL_GUEST_PROJECTS") or "").strip()
+    scope = _GUEST_SCOPE.format(projects=projects) if projects else ""
+    return _GUEST_RULE.format(subject=subject, scope=scope)
 
 
 def for_guest(result: dict) -> dict:
