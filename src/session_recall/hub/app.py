@@ -47,7 +47,8 @@ MAX_BODY = 16 * 1024 * 1024      # one ingest chunk plus base64 overhead
 # What a guest key (a team app asking on behalf of non-members) may call. Raw
 # turns, grep and uploads stay member-only: the explorer's guest rule is
 # the guest's whole view of the history.
-GUEST_ROUTES = ("/v1/explore",)
+# /v1/whoami lets `hub join` check a key without touching uploads.
+GUEST_ROUTES = ("/v1/explore", "/v1/whoami")
 _BUSY_TIMEOUT_MS = 10_000
 _UNSET = object()                # "not built yet", distinct from "no composer"
 
@@ -228,6 +229,7 @@ def make_handler(hub: Hub):
                 "/v1/recent": self._recent,
                 "/v1/ask": self._ask,
                 "/v1/explore": self._explore,
+                "/v1/whoami": self._whoami,
             }.get(self.path)
             if route is None:
                 return self._send(404, {"error": "not found"})
@@ -237,7 +239,7 @@ def make_handler(hub: Hub):
                 # revoked keys are one answer.
                 return self._send(401, {"error": "unauthorized"})
             if self._scope == "guest" and self.path not in GUEST_ROUTES:
-                return self._send(403, {"error": "a guest key may only call /v1/explore"})
+                return self._send(403, {"error": "a guest key may only call /v1/explore (the explore tool)"})
             body = self._body()
             if body is None:
                 return self._send(400, {"error": "bad request body"})
@@ -251,6 +253,9 @@ def make_handler(hub: Hub):
                 self._send(400, {"error": str(bad)})
             except Exception as unexpected:                # noqa: BLE001
                 self._send(500, {"error": type(unexpected).__name__})
+
+        def _whoami(self, owner: str, body: dict) -> None:
+            self._send(200, {"owner": owner, "scope": self._scope})
 
         def _manifest(self, owner: str, body: dict) -> None:
             self._send(200, {"files": storage.manifest(

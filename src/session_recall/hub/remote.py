@@ -48,6 +48,9 @@ class RemoteRecall:
             if failure.code == 401:
                 raise HubError("hub rejected this machine's key — ask the "
                                "operator to issue a new one") from failure
+            if failure.code == 403:
+                raise HubError("this machine has a guest key: only the explore "
+                               "tool works — ask the agent a question") from failure
             if failure.code in (502, 503):
                 # These carry an operator-written reason ("explorer not
                 # configured"), which is the useful sentence for the agent.

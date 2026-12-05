@@ -146,9 +146,11 @@ def main(argv=None):
     if args.cmd == "sync":
         from .hub.client import HubConfig, HubError, push
         cfg = HubConfig.load()
-        if cfg is None:
+        if cfg is None or cfg.scope == "guest":
             # Solo install: sync IS the old index run, unchanged. Re-entering
             # main() keeps that one behaviour defined in exactly one place.
+            # A guest key sends nothing, so that machine is solo for its own
+            # history too.
             return main(["index"])
         try:
             stats = push(cfg)

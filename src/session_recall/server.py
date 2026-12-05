@@ -42,10 +42,22 @@ def build_recall():
     """
     from .hub.client import HubConfig
     cfg = HubConfig.load()
-    if cfg is not None:
+    # A guest key only asks the hub's explorer; the rest of this machine's
+    # recall stays solo, over its own sessions (see `explore` below).
+    if cfg is not None and cfg.scope != "guest":
         from .hub.remote import RemoteRecall
         return RemoteRecall(cfg)
     return Recall(Store(DB_PATH), make_embedder(), make_reranker())
+
+
+def _guest_hub():
+    """The hub a guest key may ask, or None (solo or member install)."""
+    from .hub.client import HubConfig
+    cfg = HubConfig.load()
+    if cfg is None or cfg.scope != "guest":
+        return None
+    from .hub.remote import RemoteRecall
+    return RemoteRecall(cfg)
 
 
 def _r() -> Recall:
@@ -211,11 +223,13 @@ def explore(question: str, scope_cwd: str | None = None,
     was decided" questions; use recall_search when you only need a pointer.
 
     Runs on a local model (the team hub's, or SESSION_RECALL_EXPLORE_URL on a
-    solo install); returns {"error": ...} when no model is configured.
+    solo install); returns {"error": ...} when no model is configured. With a
+    guest key it asks the hub and returns {"answer", "sources"} only: there
+    are no session ids to expand.
     scope_cwd / project / source narrow the search exactly as in recall_search.
     """
     from . import explore as explorer
-    recall = _r()
+    recall = _guest_hub() or _r()
     if hasattr(recall, "explore"):
         from .hub.client import HubError
         try:
