@@ -198,6 +198,42 @@ def recent_sessions(scope_cwd: str | None = None, limit: int = 10,
         start_ts=start_ts, end_ts=end_ts, project=project)
 
 
+@mcp.tool()
+def explore(question: str, scope_cwd: str | None = None,
+            project: str | None = None, source: str | None = None) -> dict:
+    """Ask a research agent to dig through past sessions and answer with citations.
+
+    Slower than recall_search (roughly 10-60 s) but does the reading for you:
+    it searches with several phrasings, greps exact identifiers, reads the
+    turns around promising hits, and returns {"answer", "evidence", ...}.
+    Each evidence item carries session_id + uuid — pass them to expand_around
+    to verify a claim before acting on it. Use it for "why / how did we / what
+    was decided" questions; use recall_search when you only need a pointer.
+
+    Runs on a local model (the team hub's, or SESSION_RECALL_EXPLORE_URL on a
+    solo install); returns {"error": ...} when no model is configured.
+    scope_cwd / project / source narrow the search exactly as in recall_search.
+    """
+    from . import explore as explorer
+    recall = _r()
+    if hasattr(recall, "explore"):
+        from .hub.client import HubError
+        try:
+            return recall.explore(question, scope_cwd=scope_cwd, project=project,
+                                  source=source)
+        except HubError as failure:
+            return {"error": str(failure)}
+    llm = explorer.ChatLLM.from_env()
+    if llm is None:
+        return {"error": "explorer not configured: set SESSION_RECALL_EXPLORE_URL "
+                         "to an OpenAI-compatible /v1 endpoint (e.g. llama-server)"}
+    try:
+        return explorer.explore(recall, question, llm, scope_cwd=scope_cwd,
+                                project=project, source=source)
+    except explorer.ExploreError as failure:
+        return {"error": str(failure)}
+
+
 def main():
     mcp.run()
 

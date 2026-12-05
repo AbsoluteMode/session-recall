@@ -9,6 +9,7 @@ Routes:
     POST /v1/ingest/manifest   what we already hold for the caller
     POST /v1/ingest            append (or replace) one transcript's bytes
     POST /v1/search            semantic recall over the pooled index
+    POST /v1/explore           the explorer agent: research a question, cite turns
 
 Everything except /healthz requires `Authorization: Bearer <key>`, and the
 owner comes from the key — never from the request body. A client cannot write
@@ -50,8 +51,9 @@ class Hub:
     """Server-side state: where the data lives and how to search it."""
 
     def __init__(self, root: Path, keys: KeyStore | None = None,
-                 recall_factory=None, composer=_UNSET):
+                 recall_factory=None, composer=_UNSET, explorer=_UNSET):
         self._composer = composer
+        self._explorer = explorer
         self.root = Path(root)
         self.transcripts = self.root / "transcripts"
         self.db_path = self.root / "index.db"
@@ -76,6 +78,18 @@ class Hub:
             from ..share.compose import make_composer
             self._composer = make_composer(system_extra=hub_ask.PRIVACY_RULE)
         return self._composer
+
+    @property
+    def explorer(self):
+        """The model the explorer agent runs on, or None when not configured.
+
+        Read from SESSION_RECALL_EXPLORE_URL once. None is a normal state — a
+        hub without a local model still serves search and ask.
+        """
+        if self._explorer is _UNSET:
+            from ..explore import ChatLLM
+            self._explorer = ChatLLM.from_env()
+        return self._explorer
 
     @property
     def secret_map(self) -> SecretMap:
@@ -207,6 +221,7 @@ def make_handler(hub: Hub):
                 "/v1/grep": self._grep,
                 "/v1/recent": self._recent,
                 "/v1/ask": self._ask,
+                "/v1/explore": self._explore,
             }.get(self.path)
             if route is None:
                 return self._send(404, {"error": "not found"})
@@ -330,5 +345,25 @@ def make_handler(hub: Hub):
                 hub, question, k=int(body.get("k") or hub_ask.MAX_FRAGMENTS),
                 scope_cwd=body.get("scope_cwd"), source=body.get("source"),
                 composer=hub.composer))
+
+        def _explore(self, owner: str, body: dict) -> None:
+            question = body.get("question")
+            if not isinstance(question, str) or not question.strip():
+                return self._send(400, {"error": "question required"})
+            if hub.explorer is None:
+                return self._send(503, {"error": "explorer not configured on this "
+                                                 "hub (SESSION_RECALL_EXPLORE_URL)"})
+            from ..explore import ExploreError, explore
+            try:
+                result = explore(
+                    hub.recall, question, hub.explorer,
+                    owners=lambda ids: owners_for(hub, ids),
+                    scope_cwd=body.get("scope_cwd"), project=body.get("project"),
+                    source=body.get("source"),
+                    max_steps=body.get("max_steps") or 6,
+                    system_extra=hub_ask.PRIVACY_RULE)
+            except ExploreError as failure:
+                return self._send(502, {"error": str(failure)})
+            self._send(200, result)
 
     return Handler
