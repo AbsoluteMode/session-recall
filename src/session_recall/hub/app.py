@@ -45,7 +45,7 @@ from .masking import SecretMap
 
 MAX_BODY = 16 * 1024 * 1024      # one ingest chunk plus base64 overhead
 # What a guest key (a team app asking on behalf of non-members) may call. Raw
-# turns, grep and uploads stay member-only: the explorer's work-only rule is
+# turns, grep and uploads stay member-only: the explorer's guest rule is
 # the guest's whole view of the history.
 GUEST_ROUTES = ("/v1/explore",)
 _BUSY_TIMEOUT_MS = 10_000

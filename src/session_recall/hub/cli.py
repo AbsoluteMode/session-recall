@@ -46,7 +46,7 @@ def add_parser(sub) -> None:
     ki.add_argument("--note", default="", help="free text, e.g. which laptop")
     ki.add_argument("--guest", action="store_true",
                     help="a key for a team app that may only call the explorer "
-                         "(work-only answers, no raw turns, no uploads)")
+                         "(answers only: no raw turns, no uploads)")
     ksub.add_parser("list", help="issued keys (never shows a usable key)")
     kr = ksub.add_parser("revoke", help="revoke by key id or by member name")
     kr.add_argument("selector")
