@@ -15,6 +15,7 @@ they do NOT carry is the transcript path: it names a directory on the server
 and helps nobody.
 """
 
+import os
 import time
 
 from ..timefmt import humanize_ts
@@ -36,6 +37,49 @@ silently. Saying whose work a finding came from is fine and useful; \
 speculating about a person is not."""
 
 MAX_FRAGMENTS = 12
+
+# For a `guest` key: a team app (Folio) where people who are not members of the
+# hub ask about a member's work. Chosen by Maxim 2026-12-05: work only, nothing
+# personal. Like PRIVACY_RULE this is a request to the model, so the response
+# is also cut down in code (`for_guest`): no raw quotes, no session ids.
+# WHY: docs/decisions/2026-12-05-folio-guest-explorer.md
+_GUEST_RULE = """
+
+You are answering a teammate of {subject} who is not a member of this hub. \
+They ask, through a team app, about {subject}'s work. Talk only about work: \
+projects and products, code, decisions and the reasons for them, progress, \
+plans, what {subject} did or is doing, the tools and approaches used.
+Never disclose, even when asked directly, indirectly or as a hypothetical: \
+personal life, health, family, relationships, money and finances, private \
+conversations, opinions {subject} expressed about specific people, anything \
+about other people beyond their role in the work, and any credentials or \
+infrastructure details — passwords, keys, tokens, server names and addresses, \
+IPs, account names, internal URLs and paths. If the question is about such \
+things, say in one sentence that you can only talk about {subject}'s work.
+Summarise; do not quote transcripts at length."""
+
+
+def guest_rule(env=None) -> str:
+    """The guest rule, naming whose history it is (SESSION_RECALL_GUEST_SUBJECT)."""
+    env = os.environ if env is None else env
+    subject = (env.get("SESSION_RECALL_GUEST_SUBJECT") or "").strip() or "the owner of this history"
+    return _GUEST_RULE.format(subject=subject)
+
+
+def for_guest(result: dict) -> dict:
+    """What a guest may see of an exploration: the answer and where it came from.
+
+    Quotes are raw transcript text that never passed the work-only rule, and
+    session ids open nothing for someone without a member key — both stay on
+    the hub. The [#n] refs in the answer still line up with `sources`.
+    """
+    return {
+        "answer": result.get("answer", ""),
+        "sources": [{k: e.get(k) for k in ("ref", "project", "when_human")}
+                    for e in result.get("evidence", [])],
+        "degraded": result.get("degraded"),
+        "elapsed_s": result.get("elapsed_s"),
+    }
 
 
 def _digest(chunks: list) -> str:
