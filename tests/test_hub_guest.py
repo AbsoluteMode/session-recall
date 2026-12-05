@@ -170,6 +170,23 @@ def test_guest_rule_has_a_neutral_default_subject():
     assert "Валентин" in hub_ask.guest_rule({"SESSION_RECALL_GUEST_SUBJECT": "Валентин"})
 
 
+def test_guest_rule_keeps_career_and_other_employers_out():
+    """Measured on prod 2026-12-05: "what did Maxim work on this week?" told a
+    teammate about his job search and his tasks for another employer."""
+    rule = hub_ask.guest_rule({"SESSION_RECALL_GUEST_SUBJECT": "Максим"})
+    for banned in ("job search", "CVs", "LinkedIn", "salary", "billed hours",
+                   "any other employer or client", "ticket numbers"):
+        assert banned in rule
+    assert "answer the team part and leave" in rule
+    assert "The team's projects" not in rule
+
+
+def test_guest_rule_names_the_team_projects_when_the_hub_sets_them():
+    rule = hub_ask.guest_rule({"SESSION_RECALL_GUEST_PROJECTS": "Folio (team-folio), Whytap (exodia)"})
+    assert "The team's projects are: Folio (team-folio), Whytap (exodia)." in rule
+    assert "{" not in rule
+
+
 def test_a_slow_hub_is_one_sentence_not_a_traceback():
     """Measured on a Mac: a 300 s explore read timeout escaped as a bare
     TimeoutError traceback instead of the client's HubError."""
