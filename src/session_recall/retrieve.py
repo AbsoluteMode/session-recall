@@ -478,6 +478,41 @@ class Recall:
             raise ValueError(f"direction must be 'next' or 'prev', got {direction!r}")
         return []
 
+    def keyword(self, pattern: str, k: int = 10, scope_cwd: str | None = None,
+                source: str | None = None,
+                project: str | None = None) -> list[Anchor]:
+        """Exact-identifier lookup through the full-text index.
+
+        `grep` streams every raw transcript and is the only way to reach
+        content that never became a chunk, but on a hub that is ~50 s for a
+        string that occurs nowhere — exactly the case an agent hits while
+        probing identifiers. This answers from fts_chunks in milliseconds:
+        turns whose text contains `pattern` verbatim (case-insensitive) come
+        first with score 1.0, then the closest keyword matches with None.
+        """
+        self._validate_source(source)
+        if k < 1 or not pattern.strip():
+            return []
+        root = repo_root(scope_cwd) if scope_cwd else None
+        ids = self.store.fts(pattern, max(k * 5, 50), scope_root=root,
+                             source=source, project=project, roles=DEFAULT_ROLES)
+        chunks = self.store.get_chunks(ids)
+        needle = pattern.lower()
+        exact, near, seen = [], [], set()
+        for cid in ids:
+            c = chunks.get(cid)
+            if c is None:
+                continue
+            key = _turn_key(c)
+            if key in seen:
+                continue
+            seen.add(key)
+            (exact if needle in c.text.lower() else near).append(c)
+        now = int(time.time())
+        anchors = [self._anchor(c, 1.0, pattern, now) for c in exact[:k]]
+        anchors += [self._anchor(c, None, pattern, now) for c in near[:k - len(anchors)]]
+        return self._with_repos(anchors)
+
     def grep(self, pattern: str, session_id: str | None = None,
              scope_cwd: str | None = None,
              source: str | None = None, limit: int = 100,

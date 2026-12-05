@@ -64,6 +64,14 @@ def add_parser(sub) -> None:
     ap.add_argument("question")
     ap.add_argument("-k", type=int, default=12, help="fragments to retrieve")
     ap.add_argument("--scope", default=None, help="limit to one repo (cwd)")
+    ep = hsub.add_parser("explore",
+                         help="let the explorer agent research a question (local model)")
+    ep.add_argument("question")
+    ep.add_argument("--scope", default=None, help="limit to one repo (cwd)")
+    ep.add_argument("--project", default=None, help="limit to one project name")
+    ep.add_argument("--source", default=None,
+                    help="claude | codex | cursor | antigravity")
+    ep.add_argument("--json", action="store_true", help="print the raw result")
     hsub.add_parser("status", help="what this machine sends, and where")
     hsub.add_parser("leave", help="stop sending (uploaded history stays on the hub)")
 
@@ -86,6 +94,23 @@ def _print_answer(result: dict) -> None:
             seen.append(label)
     if seen:
         print("\nисточники: " + ", ".join(seen))
+
+
+def _print_exploration(result: dict, as_json: bool = False) -> None:
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    print(result["answer"])
+    if result.get("degraded"):
+        print(f"\n⚠ поиск деградировал: {result['degraded']}")
+    for item in result.get("evidence", []):
+        print(f"\n{item['ref']} {item.get('owner') or '?'} · {item.get('project') or '?'}"
+              f" · {item.get('when_human') or '?'} · {item['session_id']} {item['uuid']}"
+              f"\n   {item['quote']}")
+    print(f"\n({result.get('steps')} шагов, {len(result.get('tool_calls', []))} вызовов, "
+          f"{result.get('elapsed_s')} с"
+          + (f", выкинуто выдуманных ссылок: {result['dropped_citations']}"
+             if result.get("dropped_citations") else "") + ")")
 
 
 def _member(args) -> int | None:
@@ -139,6 +164,21 @@ def _member(args) -> int | None:
             print(f"не удалось спросить: {failure}")
             return 1
         _print_answer(result)
+        return 0
+
+    if args.hub_cmd == "explore":
+        cfg = HubConfig.load()
+        if cfg is None:
+            return None      # operator asking their own hub directly
+        from .remote import RemoteRecall
+        try:
+            result = RemoteRecall(cfg).explore(
+                args.question, scope_cwd=args.scope, project=args.project,
+                source=args.source)
+        except HubError as failure:
+            print(f"не удалось исследовать: {failure}")
+            return 1
+        _print_exploration(result, args.json)
         return 0
 
     if args.hub_cmd == "status":
@@ -224,6 +264,25 @@ def run(args) -> int:
         _print_answer(hub_ask.answer(hub, args.question, k=args.k,
                                      scope_cwd=args.scope,
                                      composer=hub.composer))
+        return 0
+
+    if args.hub_cmd == "explore":
+        from ..explore import ExploreError, explore
+        from . import ask as hub_ask
+        from .indexer import owners_for
+        if hub.explorer is None:
+            print("explorer не настроен: задай SESSION_RECALL_EXPLORE_URL "
+                  "(например http://127.0.0.1:8090/v1)")
+            return 1
+        try:
+            result = explore(hub.recall, args.question, hub.explorer,
+                             owners=lambda ids: owners_for(hub, ids),
+                             scope_cwd=args.scope, project=args.project,
+                             source=args.source, system_extra=hub_ask.PRIVACY_RULE)
+        except ExploreError as failure:
+            print(f"не удалось исследовать: {failure}")
+            return 1
+        _print_exploration(result, args.json)
         return 0
 
     if args.hub_cmd == "secrets":

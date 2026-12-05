@@ -25,6 +25,8 @@ from ..retrieve import SearchResult
 from .client import HubConfig, HubError
 
 _TIMEOUT_S = 60
+# The explorer runs several model rounds and searches on the hub.
+_EXPLORE_TIMEOUT_S = 300
 
 
 class RemoteRecall:
@@ -32,7 +34,7 @@ class RemoteRecall:
         self.cfg = cfg
         self.timeout = timeout
 
-    def _post(self, path: str, body: dict) -> dict:
+    def _post(self, path: str, body: dict, timeout: int | None = None) -> dict:
         payload = gzip.compress(json.dumps(body).encode())
         request = urllib.request.Request(
             self.cfg.url + path, data=payload,
@@ -40,12 +42,21 @@ class RemoteRecall:
                      "Content-Encoding": "gzip",
                      "Authorization": f"Bearer {self.cfg.key}"})
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
                 return json.loads(response.read())
         except urllib.error.HTTPError as failure:
             if failure.code == 401:
                 raise HubError("hub rejected this machine's key — ask the "
                                "operator to issue a new one") from failure
+            if failure.code in (502, 503):
+                # These carry an operator-written reason ("explorer not
+                # configured"), which is the useful sentence for the agent.
+                try:
+                    reason = json.loads(failure.read()).get("error")
+                except (ValueError, AttributeError, OSError):
+                    reason = None
+                if reason:
+                    raise HubError(f"hub error {failure.code}: {reason}") from failure
             raise HubError(f"hub error {failure.code}") from failure
         except urllib.error.URLError as failure:
             raise HubError(f"hub unreachable: {failure.reason}") from failure
@@ -111,3 +122,10 @@ class RemoteRecall:
             scope_cwd: str | None = None) -> dict:
         return self._post("/v1/ask", {
             "question": question, "k": k, "scope_cwd": scope_cwd})
+
+    def explore(self, question: str, scope_cwd: str | None = None,
+                project: str | None = None, source: str | None = None,
+                max_steps: int | None = None) -> dict:
+        return self._post("/v1/explore", {
+            "question": question, "scope_cwd": scope_cwd, "project": project,
+            "source": source, "max_steps": max_steps}, timeout=_EXPLORE_TIMEOUT_S)
