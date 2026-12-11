@@ -22,6 +22,7 @@ import urllib.request
 
 from ..models import Anchor, Turn
 from ..retrieve import SearchResult
+from . import transport
 from .client import HubConfig, HubError
 
 _TIMEOUT_S = 60
@@ -42,7 +43,7 @@ class RemoteRecall:
                      "Content-Encoding": "gzip",
                      "Authorization": f"Bearer {self.cfg.key}"})
         try:
-            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
+            with transport.urlopen(request, timeout=timeout or self.timeout) as response:
                 return json.loads(response.read())
         except urllib.error.HTTPError as failure:
             if failure.code == 401:
