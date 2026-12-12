@@ -23,6 +23,7 @@ import base64
 import gzip
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -31,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import config
-from ..share.scanner import redact
+from ..share.scanner import has_secret_crossing, redact
 from ..transcripts import (ANTIGRAVITY_SUMMARY_SIDECAR, antigravity_sidecar_text,
                            antigravity_summaries, antigravity_transcript_files)
 from . import storage
@@ -45,7 +46,13 @@ CONFIG_PATH = config.DATA_DIR / "hub.json"
 # expands it by a third (the body is gzipped on top, so the wire figure is
 # lower again).
 CHUNK_BYTES = 4 * 1024 * 1024
+# How far a chunk may stretch past CHUNK_BYTES to keep a single unbroken token
+# (e.g. a secret longer than CHUNK_BYTES) intact without approaching MAX_BODY.
+MAX_TOKEN_EXTEND = 64 * 1024
 _TIMEOUT_S = 300          # a 4 MB chunk on a slow uplink outlasts 60s
+_PEM_OPEN_RE = re.compile(rb"-----BEGIN[A-Z ]*$")
+_SOFT_DELIMS = frozenset(b" \t\r")
+_HARD_DELIMS = frozenset(b'"{}[]')
 
 # WHY: docs/decisions/2026-12-12-hub-consent-and-chunk-masking.md
 # Bump whenever CONSENT changes what leaves the machine. Machines whose
@@ -295,6 +302,89 @@ def push(cfg: HubConfig, progress=None, roots: dict | None = None) -> dict:
     return stats
 
 
+def _read_chunk(fh, chunk_bytes: int,
+                max_extend: int | None = None) -> bytes:
+    """Read one chunk without cutting a secret across the boundary.
+
+    Prefers a newline (complete JSONL lines), then safe whitespace (never
+    inside `-----BEGIN ... PRIVATE KEY-----`), then JSON structural delimiters.
+    When a single token is longer than `chunk_bytes`, stretches forward up to
+    `max_extend` bytes to keep it whole.
+    """
+    # WHY: docs/decisions/2026-12-12-hub-consent-and-chunk-masking.md
+    if max_extend is None:
+        max_extend = MAX_TOKEN_EXTEND
+    cursor = fh.tell()
+    buf = fh.read(chunk_bytes + 1)
+    if not buf or len(buf) <= chunk_bytes:
+        return buf
+
+    window = buf[:chunk_bytes]
+    nl = window.rfind(b"\n")
+    if nl != -1:
+        cut = nl + 1
+        fh.seek(cursor + cut)
+        return window[:cut]
+
+    for i in range(len(window) - 1, -1, -1):
+        if window[i] in _SOFT_DELIMS and not _PEM_OPEN_RE.search(window[:i + 1]):
+            cut = i + 1
+            fh.seek(cursor + cut)
+            return window[:cut]
+
+    for i in range(len(window) - 1, -1, -1):
+        if window[i] in _HARD_DELIMS:
+            cut = i + 1
+            fh.seek(cursor + cut)
+            return window[:cut]
+
+    # Single unbroken token longer than chunk_bytes: extend until a delimiter
+    # or the safety cap.
+    limit = chunk_bytes + max_extend
+    scan_from = chunk_bytes
+    while True:
+        for pos in range(scan_from, len(buf)):
+            b = buf[pos]
+            if b == ord("\n"):
+                cut = pos + 1
+                fh.seek(cursor + cut)
+                return buf[:cut]
+            if b in _SOFT_DELIMS and not _PEM_OPEN_RE.search(buf[:pos + 1]):
+                cut = pos + 1
+                fh.seek(cursor + cut)
+                return buf[:cut]
+            if b in _HARD_DELIMS:
+                fh.seek(cursor + pos)
+                return buf[:pos]
+        if len(buf) >= limit:
+            fh.seek(cursor + limit)
+            return buf[:limit]
+        scan_from = len(buf)
+        more = fh.read(min(4096, limit - len(buf)))
+        if not more:
+            return buf
+        buf += more
+
+
+def _secret_crosses_offset(fh, offset: int,
+                           max_extend: int | None = None) -> bool:
+    """True if resuming at `offset` starts mid-way through a client-redacted secret."""
+    if max_extend is None:
+        max_extend = MAX_TOKEN_EXTEND
+    if offset <= 0:
+        return False
+    fh.seek(offset - 1)
+    if fh.read(1) == b"\n":
+        return False
+    win_start = max(0, offset - max_extend)
+    fh.seek(win_start)
+    rel = offset - win_start
+    buf = fh.read(rel + max_extend)
+    left = buf[:rel].decode("utf-8", errors="surrogateescape")
+    right = buf[rel:].decode("utf-8", errors="surrogateescape")
+    return has_secret_crossing(left + right, len(left))
+
+
 def _push_one(client: HubClient, rel: str, path: Path, offset: int,
               stats: dict, progress) -> int:
     size = path.stat().st_size
@@ -310,10 +400,15 @@ def _push_one(client: HubClient, rel: str, path: Path, offset: int,
         return 0
     sent_total = 0
     with open(path, "rb") as fh:
+        if offset > 0 and _secret_crosses_offset(fh, offset):
+            # A previous interrupted upload stopped inside a format secret;
+            # resending from zero overwrites the partial prefix on the hub and
+            # redacts the whole secret locally before it leaves the machine.
+            offset = 0
         fh.seek(offset)
         cursor = offset
         while True:
-            piece = fh.read(CHUNK_BYTES)
+            piece = _read_chunk(fh, CHUNK_BYTES)
             if not piece:
                 break
             text = piece.decode("utf-8", errors="surrogateescape")
@@ -340,7 +435,7 @@ def _resend_whole(client: HubClient, rel: str, path: Path, stats: dict,
     with open(path, "rb") as fh:
         cursor = 0
         while True:
-            piece = fh.read(CHUNK_BYTES)
+            piece = _read_chunk(fh, CHUNK_BYTES)
             if not piece:
                 break
             clean, hits = redact(piece.decode("utf-8", errors="surrogateescape"))

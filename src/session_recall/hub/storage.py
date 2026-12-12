@@ -48,6 +48,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..config import ANTIGRAVITY_SURFACE_NAMES
+from . import masking
 
 # One segment of a relative path. Deliberately narrow: transcript names are
 # session ids, project directories and date parts. Up to 255 characters, the
@@ -239,6 +240,20 @@ def append(root: Path, owner: str, rel: str, offset: int, data: bytes,
     transcript — and replacing is the only way to converge. Anything else is a
     real disagreement and raises.
     """
+    total, _ = append_masked(root, owner, rel, offset, data, ledger,
+                             secret_map=None, received_len=received_len)
+    return total
+
+
+def append_masked(root: Path, owner: str, rel: str, offset: int, data: bytes,
+                  ledger: Ledger, secret_map,
+                  received_len: int | None = None) -> tuple[int, int]:
+    """Mask `data` with `secret_map` (including any token split across the
+    previous chunk's tail) and store it atomically under the owner's lock.
+
+    Returns `(new_received_total, mask_hits)`.
+    """
+    # WHY: docs/decisions/2026-12-12-hub-consent-and-chunk-masking.md
     if offset < 0:
         raise UnsafePath(f"negative offset: {offset}")
     target = resolve(root, owner, rel)
@@ -249,16 +264,55 @@ def append(root: Path, owner: str, rel: str, offset: int, data: bytes,
         if offset not in (0, current):
             raise OffsetMismatch(current)
         target.parent.mkdir(parents=True, exist_ok=True)
-        # "wb" for a replacement, "ab" to extend. Not "r+b": appending through
-        # the append flag is atomic against a concurrent writer, where a
-        # seek+write pair is not.
-        with open(target, "wb" if offset == 0 else "ab") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
+        hits = 0
+        if not secret_map:
+            with open(target, "wb" if offset == 0 else "ab") as fh:
+                if data:
+                    fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        elif offset == 0 or not data:
+            stored = data
+            if data:
+                text = data.decode("utf-8", errors="surrogateescape")
+                masked, hits = secret_map.mask(text)
+                stored = masked.encode("utf-8", errors="surrogateescape")
+            if offset == 0:
+                with open(target, "wb") as fh:
+                    if stored:
+                        fh.write(stored)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+        else:
+            # Appending to an existing file with an active secret map: pull back
+            # any unfinished trailing token (e.g. a secret cut mid-value by a
+            # chunk boundary or interrupted upload) and mask it together with
+            # `data` in memory before `data` touches the disk.
+            with open(target, "r+b") as fh:
+                file_size = fh.seek(0, os.SEEK_END)
+                read_start = max(0, file_size - masking.MAX_TAIL_LOOKBACK)
+                fh.seek(read_start)
+                tail = fh.read(file_size - read_start)
+                rel_start = masking.trailing_token_offset(tail)
+                prefix = tail[rel_start:]
+                tail_start = read_start + rel_start
+
+                combined = (prefix + data).decode("utf-8", errors="surrogateescape")
+                masked, hits = secret_map.mask(combined)
+                stored = masked.encode("utf-8", errors="surrogateescape")
+
+                if prefix and not stored.startswith(prefix):
+                    fh.seek(tail_start)
+                    fh.write(stored)
+                    fh.truncate()
+                else:
+                    fh.seek(0, os.SEEK_END)
+                    fh.write(stored[len(prefix):])
+                fh.flush()
+                os.fsync(fh.fileno())
         total = offset + (len(data) if received_len is None else received_len)
         ledger.write(owner, rel, total)
-    return total
+    return total, hits
 
 
 def owners(root: Path) -> list[str]:
