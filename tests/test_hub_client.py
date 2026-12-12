@@ -10,8 +10,9 @@ import pytest
 
 from session_recall.hub import storage
 from session_recall.hub.app import Hub, make_handler
-from session_recall.hub.client import (CONSENT, HubConfig, HubError, join,
-                                       local_files, push)
+from session_recall.hub.client import (CONSENT, CONSENT_VERSION,
+                                       ConsentRequired, HubConfig, HubError,
+                                       join, local_files, push)
 from session_recall.hub.masking import SecretMap
 
 ANTHROPIC = "sk-ant-api03-" + "B" * 40
@@ -83,8 +84,97 @@ def test_join_stores_the_key_readable_only_by_its_owner(url, hub, tmp_path):
 
 
 def test_consent_text_states_what_actually_happens():
+    assert "Claude Code" in CONSENT
+    assert "Codex" in CONSENT
+    assert "Antigravity" in CONSENT
+    assert "Cursor" in CONSENT
+    assert "НЕ загружается" in CONSENT
     assert "ВСЕМ участникам" in CONSENT
     assert "hub leave" in CONSENT
+
+
+def test_join_records_current_consent_version(url, hub, tmp_path):
+    path = tmp_path / "hub.json"
+    cfg = join(url, hub.keys.issue("egor"), path=path)
+    assert cfg.consent_version == CONSENT_VERSION
+    loaded = HubConfig.load(path)
+    assert loaded.consent_version == CONSENT_VERSION
+
+
+def test_old_config_without_consent_version_cannot_silently_push(url, hub, roots, tmp_path):
+    """A member who accepted v1 (Claude Code + Codex only) must not silently
+    begin uploading Antigravity after upgrading."""
+    key = hub.keys.issue("egor")
+    path = tmp_path / "hub.json"
+    path.write_text(json.dumps({"url": url, "key": key, "consented": 1785000000,
+                                "scope": "member"}))
+    old = HubConfig.load(path)
+    assert old.consent_version == 1
+
+    with pytest.raises(ConsentRequired, match="hub push"):
+        push(old, roots=roots)
+    assert storage.manifest(hub.transcripts, "egor", hub.ledger) == {}
+
+    # A config with consented=0 and no version is treated as v0 (never consented).
+    path.write_text(json.dumps({"url": url, "key": key, "consented": 0}))
+    assert HubConfig.load(path).consent_version == 0
+
+
+def test_sync_with_stale_consent_refuses_to_upload(url, hub, roots, tmp_path,
+                                                   monkeypatch, capsys):
+    from session_recall import cli
+    from session_recall.hub import client
+
+    key = hub.keys.issue("egor")
+    path = tmp_path / "hub.json"
+    path.write_text(json.dumps({"url": url, "key": key, "consented": 1785000000}))
+    monkeypatch.setattr(client, "CONFIG_PATH", path)
+    monkeypatch.setattr(client, "local_files", lambda **kw: local_files(**roots))
+
+    assert cli.main(["sync"]) == 1
+    assert "hub push" in capsys.readouterr().err
+    assert storage.manifest(hub.transcripts, "egor", hub.ledger) == {}
+
+
+def test_hub_push_reprompts_on_stale_consent_and_respects_answer(
+        url, hub, roots, tmp_path, monkeypatch, capsys):
+    from session_recall import cli
+    from session_recall.hub import client
+
+    key = hub.keys.issue("egor")
+    path = tmp_path / "hub.json"
+    path.write_text(json.dumps({"url": url, "key": key, "consented": 1785000000}))
+    monkeypatch.setattr(client, "CONFIG_PATH", path)
+    monkeypatch.setattr(client, "local_files", lambda **kw: local_files(**roots))
+
+    # Declining leaves consent_version at 1 and sends nothing.
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+    assert cli.main(["hub", "push"]) == 1
+    out = capsys.readouterr().out
+    assert "Antigravity" in out and "отменено" in out
+    assert HubConfig.load(path).consent_version == 1
+    assert storage.manifest(hub.transcripts, "egor", hub.ledger) == {}
+
+    # Accepting records the new version and uploads cleanly.
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    assert cli.main(["hub", "push"]) == 0
+    assert HubConfig.load(path).consent_version == CONSENT_VERSION
+    assert len(storage.manifest(hub.transcripts, "egor", hub.ledger)) == 3
+
+    # Subsequent push needs no prompt at all.
+    monkeypatch.setattr("builtins.input",
+                        lambda _prompt: pytest.fail("should not prompt again"))
+    assert cli.main(["hub", "push", "--quiet"]) == 0
+
+
+def test_guest_with_stale_consent_is_never_blocked(url, hub, tmp_path):
+    key = hub.keys.issue("ilya", scope="guest")
+    path = tmp_path / "hub.json"
+    path.write_text(json.dumps({"url": url, "key": key, "consented": 1785000000,
+                                "scope": "guest"}))
+    old_guest = HubConfig.load(path)
+    assert old_guest.consent_version == 1
+    assert push(old_guest)["guest"] is True
 
 
 def test_push_uploads_everything_then_nothing(cfg, hub, roots):

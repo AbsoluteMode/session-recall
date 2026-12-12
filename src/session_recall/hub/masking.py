@@ -42,6 +42,10 @@ from pathlib import Path
 
 MIN_LENGTH = 12
 _DOPPLER_TIMEOUT_S = 30
+# Cap how far back into an already-stored file the hub peeks to catch a secret
+# split across consecutive /v1/ingest chunks. Bigger than any Doppler secret,
+# small enough that a multi-megabyte base64 blob never turns append O(N^2).
+MAX_TAIL_LOOKBACK = 64 * 1024
 
 # Doppler injects these into every config; they are labels, not credentials.
 _NEVER_MASK = {
@@ -79,6 +83,27 @@ _TRIM = "-._=+/~"
 # production — one real API key survived masking this way, in a message that
 # read "вот замени в doppler…\n\n<key>". Same for \t, \r, \b, \f.
 _JSON_ESCAPE_LETTERS = "ntrbf"
+
+# Every byte that can belong to a candidate token in `_ALPHABETS` (ASCII only,
+# so scanning backwards over it never splits a multi-byte UTF-8 sequence).
+_TOKEN_BYTES = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-+/=~."
+)
+
+
+def trailing_token_offset(buf: bytes) -> int:
+    """Index in `buf` where a trailing candidate token (plus optional `\\`) begins.
+
+    Returns `len(buf)` when `buf` ends cleanly at a delimiter such as `\\n`,
+    space or `"` — the normal case, where no secret can straddle the boundary
+    with the next chunk.
+    """
+    i = len(buf)
+    while i > 0 and buf[i - 1] in _TOKEN_BYTES:
+        i -= 1
+    if i > 0 and buf[i - 1] == ord("\\"):
+        i -= 1
+    return i
 
 
 def _candidates(token: str, text: str, start: int) -> list[str]:
