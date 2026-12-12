@@ -579,6 +579,7 @@ the failure that is otherwise invisible.
 | Symptom | Cause / next step |
 |---|---|
 | `recall_search` answers with `degraded` set | The embedding provider is unreachable — only literal matching ran. Results are real, but a miss proves nothing. |
+| `degraded` starts with `no-rerank` (and the answer carries a `notice`) | The reranker did not respond — hits are real but in a cruder order. The `notice` line tells the agent to say so to you; check the reranker endpoint or key. |
 | `degraded` says "embedder changed" | The index was built in a different embedding space. Run `session-recall index` to re-embed; semantic ranking stays off until then, on purpose. |
 | Indexer logs `HTTP code 403` with an HTML body | Not your key: a WAF is blocking your IP (common on VPN and datacenter exits). The same 403 appears with no key at all. Route egress elsewhere or switch provider. |
 | `Missing dependencies for SOCKS support` | A SOCKS proxy is set in the environment but `PySocks` is not installed in that venv. |

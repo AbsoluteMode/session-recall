@@ -548,6 +548,7 @@ Freshness 比较的是磁盘上最新的会话记录与索引中最新的轮次�
 | 症状 | 原因 / 下一步 |
 |---|---|
 | `recall_search` 的应答中 `degraded` 被置位 | 嵌入提供方不可达——只运行了字面匹配。结果是真实的，但未命中不能说明任何问题。 |
+| `degraded` 以 `no-rerank` 开头（应答中带有 `notice`） | 重排序器没有响应——结果是真实的，但排序较粗糙。`notice` 一行要求智能体把这一点告诉你；请检查重排序器的地址或密钥。 |
 | `degraded` 提示 “embedder changed” | 索引构建于另一个嵌入空间。运行 `session-recall index` 重新嵌入；在那之前语义排序保持关闭——这是有意为之。 |
 | 索引器日志出现带 HTML 响应体的 `HTTP code 403` | 不是你的密钥的问题：是 WAF 在拦截你的 IP（VPN 和数据中心出口很常见）。完全不带密钥时也会出现同样的 403。把出口流量改道别处，或更换提供方。 |
 | `Missing dependencies for SOCKS support` | 环境中设置了 SOCKS 代理，但该 venv 里没有安装 `PySocks`。 |

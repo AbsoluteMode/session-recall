@@ -37,7 +37,7 @@ from pathlib import Path
 from ..store import Store
 from ..embed import make_embedder
 from ..rerank import make_reranker
-from ..retrieve import Recall
+from ..retrieve import Recall, metadocs_configured
 from ..timefmt import date_range_to_epoch, humanize_ts
 from . import ask as hub_ask
 from . import storage
@@ -134,7 +134,8 @@ class Hub:
         # Pooled across request threads (`lease`): one thread at a time.
         store = Store(self.db_path, read_only=True, shared=True)
         store.db.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-        return Recall(store, make_embedder(), make_reranker())
+        return Recall(store, make_embedder(), make_reranker(),
+                        metadocs=metadocs_configured())
 
     @contextmanager
     def lease(self):
@@ -401,7 +402,7 @@ def make_handler(hub: Hub):
             start_ts, end_ts = _range(body)
             hits = hub.recall.grep(
                 pattern, body.get("session_id"), scope_cwd=body.get("scope_cwd"),
-                source=body.get("source"), limit=int(body.get("limit") or 100),
+                source=body.get("source"), limit=int(body.get("limit") or 20),
                 start_ts=start_ts, end_ts=end_ts, project=body.get("project"))
             owners = owners_for(hub, (a.session_id for a in hits))
             self._send(200, {

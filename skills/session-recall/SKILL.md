@@ -24,9 +24,11 @@ Treat each result's `source` (`claude`, `codex`, or `cursor`) as provenance, not
 5. For deeper grounding, inspect the best anchors with `expand_around`, walk with `step`, and use
    `grep` for exact identifiers that semantic search misses.
 6. `recall_search` answers with `{"anchors": [...], "degraded": null | str}`. When `degraded` is
-   set, the embedding provider was unreachable and only literal word matching ran: say so to the
-   user, retry with the exact identifiers you expect, and treat a thin result as inconclusive
-   rather than as "nothing in the history".
+   set, a part of the search did not work and the answer carries a `notice` line — always pass
+   it on to the user. `fts-only`: the embedding provider was unreachable and only literal word
+   matching ran — retry with the exact identifiers you expect and treat a thin result as
+   inconclusive rather than as "nothing in the history". `no-rerank`: the reranker did not
+   respond — hits are real but crudely ordered.
 
 ## Deep-recall execution
 
