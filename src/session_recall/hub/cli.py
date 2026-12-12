@@ -14,7 +14,6 @@ compromised member key can make.
 import argparse
 import json
 import os
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 DEFAULT_DIR = "/var/lib/claude-recall"
@@ -237,14 +236,14 @@ def run(args) -> int:
     if member is not None:
         return member
 
-    from .app import Hub, make_handler
+    from .app import Hub, make_server
     from .auth import KeyStore
 
     root = hub_dir(args)
     hub = Hub(root)
 
     if args.hub_cmd == "serve":
-        httpd = ThreadingHTTPServer((args.host, args.port), make_handler(hub))
+        httpd = make_server(hub, args.host, args.port)
         masked = len(hub.secret_map.labels)
         print(f"claude-recall on {args.host}:{args.port}, data in {root}")
         print(f"masking {masked} known secret(s)"

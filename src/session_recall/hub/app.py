@@ -31,7 +31,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from ..store import Store
@@ -449,3 +449,21 @@ def make_handler(hub: Hub):
             self._send(200, hub_ask.for_guest(result) if guest else result)
 
     return Handler
+
+
+class HubServer(ThreadingHTTPServer):
+    """HTTP server for the team hub with a non-toy listen backlog.
+
+    Python's TCPServer defaults to `request_queue_size = 5`. Any burst above
+    five simultaneous connects (e.g. a member pushing from two machines plus
+    hook syncs or concurrent reads) overflows `listen(5)`: on macOS XNU resets
+    the excess sockets (client sees ECONNRESET / EPIPE / EINVAL in
+    `setsockopt(TCP_NODELAY)`), and Windows Winsock drops them as well.
+    """
+
+    request_queue_size = 128
+
+
+def make_server(hub: Hub, host: str = "127.0.0.1", port: int = 0) -> HubServer:
+    """Build the hub's HTTP server — shared by `hub serve` and tests."""
+    return HubServer((host, port), make_handler(hub))

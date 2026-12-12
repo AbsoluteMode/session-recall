@@ -31,7 +31,7 @@
 你的编码智能体只记得当前这场对话，而你的工作散落在数月的对话之中——
 被恢复的会话、并行的订阅、多个 worktree、不同的智能体。
 
-Session Recall 把这些历史汇成一个本地优先的索引，再通过五个专注的 MCP 工具提供出来。
+Session Recall 把这些历史汇成一个本地优先的索引，再通过六个专注的 MCP 工具提供出来。
 新会话可以找回 Codex 昨天想通的方案、Claude Code 三个月前否掉的思路——并附上指回
 真实对话轮次、工具输出与推理过程的链接。它不是谁手工维护的摘要文件：
 原始对话始终是事实来源。
@@ -65,23 +65,26 @@ Session Recall 把这些历史汇成一个本地优先的索引，再通过五�
 - **因果关系。** 当你说“我们改掉这个决定吧”，智能体会找出当初拍板的那一刻：
   *“选 X 是为了兼容 Y——动手之前，先确认 Y 不受影响。”*
 
-## 五个工具，一条工作流
+## 六个工具，一条工作流
 
 接口刻意保持精简：
 
 | MCP 工具 | 何时使用 |
 |---|---|
 | `recall_search(query)` | 你记得大意，却记不清原话 |
+| `explore(question)` | 你想让研究智能体翻阅会话，回答“为什么 / 当初怎么定的” |
 | `expand_around(session_id, uuid)` | 你已找到锚点，需要它周围的证据 |
-| `step(session_id, uuid, direction)` | 你想看相邻的原始轮次，而不想再搜一遍 |
+| `step(session_id, uuid, direction)` | 你想看单个相邻的原始轮次（该方向第 `count` 条），而不想再搜一遍 |
 | `grep(pattern)` | 你手里有精确的报错、符号、路径或标识符 |
 | `recent_sessions()` | 你想要最新的工作——以及索引的新鲜度 |
 
 ```mermaid
 flowchart LR
     Q["describe the old problem"] --> S["recall_search"]
+    W["why / how did we decide?"] --> EX["explore"]
     X["exact error / symbol / path"] --> G["grep"]
     S --> A["anchor: session + turn"]
+    EX --> A
     G --> A
     A --> E["expand_around"]
     E <--> T["step next / prev"]
@@ -89,11 +92,16 @@ flowchart LR
     R["what is current?"] --> RS["recent_sessions"]
 ```
 
-每个检索工具都接受可选的 `source`（`claude` | `codex` | `cursor` | `antigravity`）、把结果收窄到当前仓库的
-`scope_cwd`（worktree 会折叠到仓库根目录），以及本地日历日期（`on_date`，或
-`start_date` / `end_date`，外加 IANA `timezone`）。排好序的锚点自带出处与人类可读的时间戳。
-`grep` 按需扫描**所有**已索引的会话记录——包括那些从未成为搜索分块的幕后轮次
-（工具输出、思考过程）。一切只按需进行：不会向每条提示词主动注入上下文。
+每个检索工具都接受可选的 `source`（`claude` | `codex` | `cursor` | `antigravity`）、`project`
+以及把结果收窄到当前仓库的 `scope_cwd`（worktree 会折叠到仓库根目录）；`recall_search`、
+`grep` 和 `recent_sessions` 还接受本地日历日期（`on_date`，或 `start_date` / `end_date`，外加
+IANA `timezone`）。排好序的锚点自带出处与人类可读的时间戳。`expand_around` 和 `step` 默认把
+每条轮次截断到 2000 个字符（传 `full=true` 返回完整内容）；`step` 返回单条轮次（该方向第
+`count` 条），而 `expand_around` 返回一个窗口。`grep` 按需扫描**所有**已索引的会话记录——包括
+那些从未成为搜索分块的幕后轮次（工具输出、思考过程）——在 MCP 中默认返回 20 条匹配（CLI 中为
+100 条）。`explore` 运行在本地 OpenAI 兼容模型（`SESSION_RECALL_EXPLORE_URL`）或团队 hub 上，
+返回带引用的证据（`session_id` + `uuid`），默认省略 `tool_calls` 轨迹，传 `debug=true` 时才返回。
+一切只按需进行：不会向每条提示词主动注入上下文。
 
 **会话属于哪个项目。** 锚点上的 `project` 是会话启动时所在的文件夹；`repos` 才是该会话真正
 动过的仓库。工具调用里出现的每个路径（一次编辑、一次 `cd`、Codex 的 `workdir`）都会解析到
@@ -109,7 +117,7 @@ flowchart LR
 参与排名。压缩会话的摘要（"This session is being continued…"）默认不进入 `recall_search`，
 除非传 `include_summaries=true`：其中的每个事实都同样存在于被摘要的轮次里，而它的关键词密度
 曾让摘要排在源头之上。长轮次按重叠的子块索引，并只返回一次——以最匹配的那一段呈现，所以一条
-20 KB 回答的结尾和开头一样可被找到。当查询问的是当前状态（"latest"、"now"、"最新"、"现在"…）
+20 KB 回答的结尾和开头一样可被找到。当查询包含英文或俄文的时间词（"latest"、"now"、"последний"、"сейчас"…；中文等其他语言请显式传 `recent_first=true`）
 或传了 `recent_first=true`，较新的轮次会在相关性之上获得一点时效加分；`score` 仍是纯相关性。
 超过 30 天的 meta docs 结果带有 `"stale": true`。
 
@@ -127,9 +135,10 @@ flowchart LR
 }
 ```
 
-`recall_search` 的应答形如 `{"anchors": [...], "degraded": null | "reason"}`。当 `degraded`
-被置位时，说明嵌入提供方不可达、只运行了字面匹配——智能体可以如实说明这一点，
-而不是把一次词面未命中误当作历史为空。
+`recall_search` 的应答形如 `{"anchors": [...], "degraded": null | "reason"}`，并在 `degraded`
+非空时附带 `"notice"` 字段，要求智能体把降级原因告知你（`explore` 在降级时同样带有 `"notice"`）。
+`fts-only` 表示嵌入提供方不可达、只运行了字面匹配；`no-rerank` 表示重排序器未响应（结果来自排序融合，
+真实有效，但顺序较粗糙）。
 
 </details>
 
@@ -258,7 +267,7 @@ flowchart TB
     I --> R["raw trace, kept local"]
     V --> DB["SQLite · sqlite-vec KNN · FTS5"]
     R --> DB
-    DB --> MCP["five on-demand MCP tools"]
+    DB --> MCP["six on-demand MCP tools"]
     MCP --> A["Claude Code · Codex · Cursor · Antigravity · any MCP client"]
 ```
 
@@ -279,7 +288,9 @@ Antigravity 每个对话保存一份会话记录，有时会有两份副本（�
 索引是增量式的，对活跃会话记录开销很小：它们只会追加，未变化的分块按内容哈希匹配
 并复用已有向量——只有新轮次才会触达嵌入提供方。把 Codex rollout 移入归档同样复用
 其向量。每个文件在自己的事务中完成索引；失败的文件会被记录并在下次运行时重试，
-绝不拖垮其余文件。
+绝不拖垮其余文件。所有读取方——本地 MCP 服务器、`share serve`/`notify` 以及只读 CLI 命令
+（`search`、`recent`、`grep`、`health`）——均以只读方式打开 SQLite 索引，不会创建空数据库；
+只有 `index` 和 `prune` 会写入，且 MCP 服务器无需重启即可自动发现重建后的索引文件。
 
 ## CLI 速查表
 
@@ -464,16 +475,19 @@ relay.example.com {
 配对是一次性的仪式，附带一个简短的 SAS 校验，之后提问只需一条命令：
 
 ```bash
-session-recall share init            # once per device, both sides
-session-recall share invite          # you: prints a one-time code
-session-recall share join <code>     # colleague: accepts it
-session-recall share complete        # you: finish the handshake
-session-recall share trust <name>    # both: confirm the SAS matched, name the peer
-session-recall share allow <name> <project>
-session-recall share notify          # owner side: worker + approval loop
+session-recall share init <your-name>  # once per device, both sides
+session-recall share invite            # you: prints a one-time code
+session-recall share join <code>       # colleague: accepts it
+session-recall share complete          # you: finish the handshake
+session-recall share trust <petname>   # both: confirm the SAS matched, name the peer
+session-recall share allow <project> --to <petname>
+session-recall share notify            # owner side: worker + Telegram approval loop (after share tg-setup)
 
-session-recall share ask <name> "how did you fix the local X launch?"
-session-recall share fetch           # collect the answers
+session-recall share ask <petname> \
+  --doing "setting up local X service from main" \
+  --problem "startup fails on auth token refresh loop" \
+  --want "how did you fix the local X launch?"
+session-recall share fetch             # collect the answers
 ```
 
 </details>
