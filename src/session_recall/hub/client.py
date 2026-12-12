@@ -47,13 +47,23 @@ CONFIG_PATH = config.DATA_DIR / "hub.json"
 CHUNK_BYTES = 4 * 1024 * 1024
 _TIMEOUT_S = 300          # a 4 MB chunk on a slow uplink outlasts 60s
 
+# WHY: docs/decisions/2026-12-12-hub-consent-and-chunk-masking.md
+# Bump whenever CONSENT changes what leaves the machine. Machines whose
+# hub.json carries an older version (or none — treated as v1 when
+# consented > 0) must confirm the new text before pushing again.
+CONSENT_VERSION = 2
+
 CONSENT = """\
 Подключение к общему индексу команды
 
-Что произойдёт: транскрипты твоих сессий Claude Code и Codex — включая
-промпты, ответы, вызовы инструментов и их вывод — будут загружаться на
-сервер команды и станут доступны для поиска ВСЕМ участникам, а не только
-тебе.
+Что произойдёт: транскрипты твоих сессий Claude Code, Codex (включая архив)
+и Antigravity (по одному логу на беседу без субагентов, плюс сводка рабочих
+папок) — включая промпты, ответы, вызовы инструментов и их вывод — будут
+загружаться на сервер команды и станут доступны для поиска ВСЕМ участникам,
+а не только тебе.
+
+Что НЕ загружается: история Cursor остаётся только на твоей машине (она
+хранится в локальной базе SQLite, а не в файлах).
 
 Что защищено: перед отправкой вырезаются ключи и токены известных форматов,
 а на сервере дополнительно маскируются все значения, которые команда хранит
@@ -69,6 +79,10 @@ class HubError(RuntimeError):
     pass
 
 
+class ConsentRequired(HubError):
+    """The saved hub config predates the current CONSENT text."""
+
+
 class _NotFound(HubError):
     """The hub has no such route: an older hub than this client."""
 
@@ -80,6 +94,7 @@ class HubConfig:
     consented: int = 0
     # "guest": the key may only ask the explorer. Such a machine sends nothing.
     scope: str = "member"
+    consent_version: int = 0
 
     @classmethod
     def load(cls, path: Path | None = None) -> "HubConfig | None":
@@ -89,8 +104,14 @@ class HubConfig:
             return None
         if not data.get("url") or not data.get("key"):
             return None
+        consented = int(data.get("consented", 0))
+        raw_ver = data.get("consent_version")
+        # Configs written before consent_version existed agreed to v1
+        # (Claude Code and Codex only), never to Antigravity.
+        consent_version = (int(raw_ver) if raw_ver is not None
+                           else (1 if consented else 0))
         return cls(data["url"].rstrip("/"), data["key"],
-                   int(data.get("consented", 0)), data.get("scope") or "member")
+                   consented, data.get("scope") or "member", consent_version)
 
     def save(self, path: Path | None = None) -> None:
         path = Path(path or CONFIG_PATH)
@@ -100,7 +121,13 @@ class HubConfig:
         fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
             json.dump({"url": self.url, "key": self.key,
-                       "consented": self.consented, "scope": self.scope}, fh, indent=2)
+                       "consented": self.consented, "scope": self.scope,
+                       "consent_version": self.consent_version}, fh, indent=2)
+
+    def accept_consent(self, path: Path | None = None) -> None:
+        self.consented = int(time.time())
+        self.consent_version = CONSENT_VERSION
+        self.save(path)
 
 
 class HubClient:
@@ -239,6 +266,11 @@ def push(cfg: HubConfig, progress=None, roots: dict | None = None) -> dict:
         # still calls sync, so this must be a quiet no-op, not an error.
         return {"files": 0, "uploaded_bytes": 0, "redacted": 0, "skipped": 0,
                 "failed": 0, "guest": True}
+    if cfg.consent_version < CONSENT_VERSION:
+        raise ConsentRequired(
+            f"consent v{CONSENT_VERSION} required (saved v{cfg.consent_version}): "
+            "run `session-recall hub push` to review the updated disclosure and "
+            "confirm, or `session-recall hub leave` to disconnect")
     client = HubClient(cfg)
     have = client.manifest()
     files = local_files(**(roots or {}))
@@ -324,7 +356,8 @@ def _resend_whole(client: HubClient, rel: str, path: Path, stats: dict,
 
 def join(url: str, key: str, path: Path | None = None) -> HubConfig:
     """Store the enrollment and prove it works before claiming success."""
-    cfg = HubConfig(url.rstrip("/"), key, consented=int(time.time()))
+    cfg = HubConfig(url.rstrip("/"), key, consented=int(time.time()),
+                    consent_version=CONSENT_VERSION)
     client = HubClient(cfg)
     try:                             # raises HubError on a bad key or URL
         cfg.scope = client.whoami().get("scope") or "member"
