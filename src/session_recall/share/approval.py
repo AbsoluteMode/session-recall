@@ -70,7 +70,11 @@ def preview(cand: Candidate, redact: bool | None = None,
         out.append(f"[{cand.id} v{cand.version}] request from {cand.peer_name}")
         out.append(f"question: {cand.question}")
     else:
-        out.append(f"📥 *request from* {span(cand.peer_name)}")
+        # Put [id vversion] before any untrusted text so Telegram's rendered
+        # reply_to_message.text matches _cand_ref() and cannot be forged.
+        # WHY: docs/decisions/2026-12-12-share-approval-and-live-revoke.md
+        out.append(f"{span(f'[{cand.id} v{cand.version}]')} "
+                   f"📥 *request from* {span(cand.peer_name)}")
         out.append(f"*question*\n{block(cand.question)}")
 
     # Both are the sender's own words — shown so the owner can judge the ask,

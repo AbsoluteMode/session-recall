@@ -24,15 +24,21 @@ from .telegram import TgConfig, save_config
 from .trust import TrustStore
 from .worker import Searcher, poll_once
 
-_REF_RE = re.compile(r"^\[([0-9a-f]{8}) v([0-9a-f]{8})\]")
+# Matches both Telegram-rendered `[id vver]` and raw MarkdownV2 `` `[id vver]` ``.
+# WHY: docs/decisions/2026-12-12-share-approval-and-live-revoke.md
+_REF_RE = re.compile(r"^(`?)\[([0-9a-f]{8}) v([0-9a-f]{8})\]\1")
 _USAGE = ("usage: reply to a preview with `/ok <version>`, `/no <reason>`, "
           "or just write your own answer and it goes as-is")
 
 
 def _cand_ref(message: dict) -> tuple[str, str] | None:
-    quoted = (message.get("reply_to_message") or {}).get("text", "")
+    reply = message.get("reply_to_message") or {}
+    sender = reply.get("from")
+    if isinstance(sender, dict) and sender.get("is_bot") is False:
+        return None
+    quoted = reply.get("text", "")
     m = _REF_RE.match(quoted)
-    return (m.group(1), m.group(2)) if m else None
+    return (m.group(2), m.group(3)) if m else None
 
 
 class NotifyLoop:
@@ -67,7 +73,7 @@ class NotifyLoop:
         if ref is None:
             # a command needs a preview to point at; anything else is noise
             return self._say(_USAGE, reply_to=mid) if text.startswith("/") else None
-        cand_id, _preview_version = ref  # the reply names the candidate…
+        cand_id, preview_version = ref  # the reply names the candidate…
 
         if not text.startswith("/"):
             # plain text replied into a thread is the owner answering in their
@@ -81,25 +87,33 @@ class NotifyLoop:
             return self._say(f"sent to {cand.peer_name}" if ok else
                              "not sent: thread closed or peer revoked", reply_to=mid)
 
-        if text.startswith("/ok"):
-            parts = text.split()
+        parts = text.split()
+        cmd = parts[0]
+        if cmd == "/ok":
             if len(parts) != 2:
                 return self._say(_USAGE, reply_to=mid)
-            # …while the TYPED hash is what gets compared to the stored one:
-            # retyping it from the preview is the deliberate human step, and a
-            # stale preview after an edit simply cannot supply the right hash.
-            cand = approval.approve(self.share_dir, cand_id, parts[1])
+            # …while the TYPED hash is compared against BOTH the quoted preview
+            # and the stored candidate so replying to a stale preview can never
+            # approve a newer version.
+            # WHY: docs/decisions/2026-12-12-share-approval-and-live-revoke.md
+            cand = (approval.approve(self.share_dir, cand_id, parts[1])
+                    if parts[1] == preview_version else None)
             if cand is None:
                 return self._say(
                     f"not approved: version mismatch or not pending "
                     f"(review: session-recall share show {cand_id})", reply_to=mid)
             self._say(f"approved {cand_id} v{cand.version} — sending", reply_to=mid)
-        else:
+        elif cmd == "/no":
             reason = text[3:].strip()
             cand = approval.reject(self.share_dir, cand_id, reason)
             if cand is None:
                 return self._say(f"nothing pending under {cand_id}", reply_to=mid)
             self._say(f"declined {cand_id}", reply_to=mid)
+        else:
+            # Unknown slash command or typo (e.g. /ko, /help, /OK) must never
+            # trigger an irreversible decline.
+            # WHY: docs/decisions/2026-12-12-share-approval-and-live-revoke.md
+            return self._say(_USAGE, reply_to=mid)
 
     def tick(self, now: float | None = None) -> dict:
         stats = {"previews": 0, "handled": 0, "sent": 0, "expired": 0}

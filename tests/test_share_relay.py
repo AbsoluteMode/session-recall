@@ -148,3 +148,79 @@ def test_full_ceremony_and_request_over_http(server, users, tmp_path):
     assert len(inbox) == 1
     got = open_incoming(maxim, maxim_trust, ShareState(mdir / "state.json"), inbox[0])
     assert got is not None and got.body["question"] == "how did you fix CI?"
+
+
+def test_concurrent_consume_mail_never_loses_or_duplicates_messages(tmp_path):
+    """Two consumers draining the same RelayStore mailbox concurrently must not
+    crash with FileNotFoundError, duplicate blobs, or lose messages unlinked
+    before a crash."""
+    store = relay.RelayStore(tmp_path / "relay-data")
+    addr = "pair-inbox-01"
+
+    for round_idx in range(10):
+        expected = [f"r{round_idx}-msg-{i}".encode() for i in range(25)]
+        for blob in expected:
+            store.post_mail(addr, blob)
+
+        barrier = threading.Barrier(2)
+        results: list[list[bytes]] = [[], []]
+        errors: list[Exception] = []
+
+        def _worker(slot: int):
+            try:
+                barrier.wait(timeout=5)
+                results[slot] = store.consume_mail(addr)
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_worker, args=(0,))
+        t2 = threading.Thread(target=_worker, args=(1,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        assert errors == [], f"concurrent consume failed: {errors!r}"
+        delivered = results[0] + results[1] + store.consume_mail(addr)
+        assert len(delivered) == len(expected), (
+            f"round {round_idx}: expected {len(expected)}, got {len(delivered)}")
+        assert sorted(delivered) == sorted(expected)
+
+
+def test_two_http_consumers_on_same_mailbox_lose_zero_messages(server, users):
+    """End-to-end over ThreadingHTTPServer: two clients of the same identity
+    (e.g. two `share serve` instances) polling one inbox simultaneously."""
+    url, _ = server
+    maxim, _ = users
+    sender = HttpRelayTransport(url)
+    c1 = HttpRelayTransport(url, identity=maxim)
+    c2 = HttpRelayTransport(url, identity=maxim)
+    # Bind address -> key first
+    assert c1.fetch_mail(maxim.address) == []
+
+    expected = [f"envelope-{i}".encode() for i in range(30)]
+    for blob in expected:
+        sender.post_mail(maxim.address, blob)
+
+    barrier = threading.Barrier(2)
+    got: list[list[bytes]] = [[], []]
+    errors: list[Exception] = []
+
+    def _fetch(idx: int, client: HttpRelayTransport):
+        try:
+            barrier.wait(timeout=5)
+            got[idx] = client.fetch_mail(maxim.address)
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_fetch, args=(0, c1))
+    t2 = threading.Thread(target=_fetch, args=(1, c2))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert errors == [], f"HTTP consumer failed: {errors!r}"
+    delivered = got[0] + got[1] + c1.fetch_mail(maxim.address)
+    assert len(delivered) == len(expected)
+    assert sorted(delivered) == sorted(expected)

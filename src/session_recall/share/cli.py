@@ -15,7 +15,7 @@ from . import identity as identity_mod
 from . import pairing
 from .pairing import PairingError
 from .transport import from_env
-from .trust import Peer, TrustStore
+from .trust import Peer, TrustStore, TrustStoreError
 
 _TRANSPORT_HINT = (
     "no transport configured — set SESSION_RECALL_RELAY_URL to your relay "
@@ -398,6 +398,9 @@ def run(args: argparse.Namespace) -> int:
                            sign_pk=b["sign_pk"], box_pk=b["box_pk"],
                            petname=petname,
                            local_address=cand.get("local_address", "")))
+        except TrustStoreError as exc:
+            print(f"session-recall: {exc} (file left untouched)", file=sys.stderr)
+            return 1
         except ValueError as exc:
             print(exc)
             return 1
@@ -421,7 +424,11 @@ def run(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "revoke":
-        peer = trust.revoke(args.peer)
+        try:
+            peer = trust.revoke(args.peer)
+        except TrustStoreError as exc:
+            print(f"session-recall: {exc} (file left untouched)", file=sys.stderr)
+            return 1
         if peer is None:
             print(f"no active peer matching {args.peer!r}")
             return 1
@@ -430,7 +437,11 @@ def run(args: argparse.Namespace) -> int:
         return 0
 
     if cmd in ("pause", "resume"):
-        trust.set_paused(cmd == "pause")
+        try:
+            trust.set_paused(cmd == "pause")
+        except TrustStoreError as exc:
+            print(f"session-recall: {exc} (file left untouched)", file=sys.stderr)
+            return 1
         print("paused — nothing is read or answered; questions wait at the relay"
               if cmd == "pause" else "resumed — answering again")
         return 0
@@ -457,14 +468,18 @@ def run(args: argparse.Namespace) -> int:
             if peer is None:
                 print(f"no trusted peer {args.to!r} — see: session-recall share devices")
                 return 1
-        if args.remove:
-            trust.disallow_project(args.project, peer)
-            print(f"removed: {args.project} from "
-                  f"{'all contacts' if peer is None else peer.label}")
-        else:
-            trust.allow_project(args.project, peer)
-            print(f"{peer.label if peer else 'every contact'} may now see: "
-                  f"{args.project}")
+        try:
+            if args.remove:
+                trust.disallow_project(args.project, peer)
+                print(f"removed: {args.project} from "
+                      f"{'all contacts' if peer is None else peer.label}")
+            else:
+                trust.allow_project(args.project, peer)
+                print(f"{peer.label if peer else 'every contact'} may now see: "
+                      f"{args.project}")
+        except TrustStoreError as exc:
+            print(f"session-recall: {exc} (file left untouched)", file=sys.stderr)
+            return 1
         return 0
 
     return 1

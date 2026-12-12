@@ -20,8 +20,10 @@ stdlib http.server on purpose: four routes do not justify a framework.
 """
 
 import json
+import os
 import re
 import secrets
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -48,6 +50,7 @@ class RelayStore:
     def __init__(self, root: Path, clock=time.time):
         self.root = Path(root)
         self.clock = clock
+        self._lock = threading.Lock()
         self._addrs_path = self.root / "addrs.json"
         self.addrs: dict[str, str] = (
             json.loads(self._addrs_path.read_text()) if self._addrs_path.exists() else {})
@@ -57,58 +60,91 @@ class RelayStore:
             return
         now = self.clock()
         for p in directory.iterdir():
-            if now - p.stat().st_mtime > ttl:
+            if p.name.startswith("."):
+                continue
+            try:
+                mtime = p.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if now - mtime > ttl:
                 p.unlink(missing_ok=True)
 
     # -- slots ----------------------------------------------------------------
     def put_slot(self, slot: str, blob: bytes) -> None:
-        d = self.root / "slots"
-        d.mkdir(parents=True, exist_ok=True)
-        self._prune(d, SLOT_TTL_S)
-        (d / slot).write_bytes(blob)
+        with self._lock:
+            d = self.root / "slots"
+            d.mkdir(parents=True, exist_ok=True)
+            self._prune(d, SLOT_TTL_S)
+            tmp = d / f".{slot}.{secrets.token_hex(4)}.tmp"
+            try:
+                tmp.write_bytes(blob)
+                os.replace(tmp, d / slot)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
 
     def get_slot(self, slot: str) -> bytes | None:
-        p = self.root / "slots" / slot
-        self._prune(self.root / "slots", SLOT_TTL_S)
-        return p.read_bytes() if p.exists() else None
+        with self._lock:
+            p = self.root / "slots" / slot
+            self._prune(self.root / "slots", SLOT_TTL_S)
+            return p.read_bytes() if p.exists() else None
 
     # -- mail -----------------------------------------------------------------
     def post_mail(self, address: str, blob: bytes) -> None:
-        d = self.root / "mail" / address
-        d.mkdir(parents=True, exist_ok=True)
-        self._prune(d, MAIL_TTL_S)
-        if len(list(d.iterdir())) >= MAX_MAILBOX:
-            return  # full mailbox drops silently; the cap is anti-flood
-        (d / f"{int(self.clock() * 1000):015d}-{secrets.token_hex(4)}").write_bytes(blob)
+        with self._lock:
+            d = self.root / "mail" / address
+            d.mkdir(parents=True, exist_ok=True)
+            self._prune(d, MAIL_TTL_S)
+            if sum(1 for p in d.iterdir() if not p.name.startswith(".")) >= MAX_MAILBOX:
+                return  # full mailbox drops silently; the cap is anti-flood
+            name = f"{int(self.clock() * 1000):015d}-{secrets.token_hex(4)}"
+            tmp = d / f".{name}.tmp"
+            try:
+                tmp.write_bytes(blob)
+                os.replace(tmp, d / name)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
 
     def consume_mail(self, address: str) -> list[bytes]:
-        d = self.root / "mail" / address
-        if not d.is_dir():
-            return []
-        self._prune(d, MAIL_TTL_S)
-        out = []
-        for p in sorted(d.iterdir()):
-            out.append(p.read_bytes())
-            p.unlink()
-        return out
+        # Serialize concurrent ThreadingHTTPServer fetches on the same mailbox
+        # so two readers never race on iterdir/read/unlink and drop messages.
+        # WHY: docs/decisions/2026-12-12-share-approval-and-live-revoke.md
+        with self._lock:
+            d = self.root / "mail" / address
+            if not d.is_dir():
+                return []
+            self._prune(d, MAIL_TTL_S)
+            out = []
+            for p in sorted(p for p in d.iterdir() if not p.name.startswith(".")):
+                out.append(p.read_bytes())
+                p.unlink()
+            return out
 
     # -- fetch auth -----------------------------------------------------------
     def check_fetch(self, address: str, pk_b64: str, ts: float, sig_b64: str) -> bool:
         if abs(self.clock() - ts) > FETCH_SIG_WINDOW_S:
             return False
-        known = self.addrs.get(address)
-        pk = known or pk_b64          # first fetch enrolls, later ones must match
-        try:
-            VerifyKey(unb64(pk)).verify(
-                canonical({"action": "fetch", "address": address, "ts": ts}),
-                unb64(sig_b64))
-        except (CryptoError, ValueError, TypeError):
-            return False
-        if known is None:
-            self.addrs[address] = pk_b64
-            self.root.mkdir(parents=True, exist_ok=True)
-            self._addrs_path.write_text(json.dumps(self.addrs))
-        return True
+        with self._lock:
+            known = self.addrs.get(address)
+            pk = known or pk_b64          # first fetch enrolls, later ones must match
+            try:
+                VerifyKey(unb64(pk)).verify(
+                    canonical({"action": "fetch", "address": address, "ts": ts}),
+                    unb64(sig_b64))
+            except (CryptoError, ValueError, TypeError):
+                return False
+            if known is None:
+                self.addrs[address] = pk_b64
+                self.root.mkdir(parents=True, exist_ok=True)
+                tmp = self.root / f".addrs.{secrets.token_hex(4)}.tmp"
+                try:
+                    tmp.write_text(json.dumps(self.addrs))
+                    os.replace(tmp, self._addrs_path)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
+            return True
 
 
 def fetch_auth_headers(identity, address: str) -> dict[str, str]:
