@@ -9,15 +9,20 @@ unrelated islands instead of a social graph, and revoking closes the channel
 itself. Pause: a brake the owner can pull without unpairing anyone."""
 
 from dataclasses import dataclass
+import os
+import subprocess
+import sys
+import threading
 
 import pytest
 
+from session_recall.share import approval
 from session_recall.share import identity as identity_mod
 from session_recall.share import pairing
 from session_recall.share.envelope import ShareState, make_request, open_incoming
 from session_recall.share.transport import InMemoryTransport
 from session_recall.share.trust import Peer, TrustStore
-from session_recall.share.worker import poll_once
+from session_recall.share.worker import load_candidate, poll_once
 
 
 @dataclass
@@ -217,3 +222,186 @@ def test_legacy_peer_without_pair_inbox_still_works(world):
     cands = poll_once(world["maxim"], world["trust"], world["state"],
                       world["transport"], lambda q, k: [], world["mdir"])
     assert len(cands) == 1
+
+
+# -- live reload, fail-closed, concurrent writes ------------------------------
+def test_live_revoke_from_another_process_blocks_running_loop(tmp_path):
+    """A running serve/notify loop holding one TrustStore must reject the very
+    next request (and drop already-approved dispatches) after another process
+    revokes the peer."""
+    a, b, at, bt, t = _pair(tmp_path)
+    at.allow_project("alpha", at.peers()[0])
+    state = ShareState(tmp_path / "a" / "state.json")
+    peer_a = bt.peers()[0]
+
+    # First request goes through on the running TrustStore `at`
+    t.post_mail(peer_a.address, make_request(b, peer_a, "first?"))
+    cands = poll_once(a, at, state, t, lambda q, k: [FakeAnchor()], tmp_path / "a")
+    assert len(cands) == 1
+    approval.approve(tmp_path / "a", cands[0].id, cands[0].version)
+
+    # Separate "process" (separate TrustStore writing trust.json) revokes egor
+    TrustStore(at.path).revoke("egor")
+
+    # Already-approved candidate must NOT be dispatched to the revoked peer
+    sent = approval.dispatch(a, at, tmp_path / "a", t)
+    assert sent == []
+    assert load_candidate(tmp_path / "a", cands[0].id).status == "dropped-revoked"
+
+    # Next request from egor is ignored: pair inbox is no longer polled, and
+    # even a direct envelope check fails closed
+    raw2 = make_request(b, peer_a, "second?")
+    t.post_mail(peer_a.address, raw2)
+    assert poll_once(a, at, state, t, lambda q, k: [FakeAnchor()], tmp_path / "a") == []
+    assert open_incoming(a, at, state, raw2) is None
+
+
+def test_live_pause_and_resume_from_another_process(world):
+    """Pause/resume written by another TrustStore takes effect on the very next
+    poll_once without restarting the daemon, and leaves mail parked while paused."""
+    _enroll(world["trust"], world["egor"], "egor")
+    world["trust"].allow_project("alpha")
+
+    # Request 1 handled normally
+    world["transport"].post_mail(world["maxim"].address, make_request(
+        world["egor"], world["maxim"].public_bundle(), "q1?"))
+    c1 = poll_once(world["maxim"], world["trust"], world["state"],
+                   world["transport"], lambda q, k: [FakeAnchor()], world["mdir"])
+    assert len(c1) == 1
+
+    # Another process pauses sharing
+    TrustStore(world["trust"].path).set_paused(True)
+    world["transport"].post_mail(world["maxim"].address, make_request(
+        world["egor"], world["maxim"].public_bundle(), "q2?"))
+    assert poll_once(world["maxim"], world["trust"], world["state"],
+                     world["transport"], lambda q, k: [FakeAnchor()],
+                     world["mdir"]) == []
+    assert world["transport"].mail  # parked, not consumed
+
+    # Another process resumes sharing → parked mail is now processed
+    TrustStore(world["trust"].path).set_paused(False)
+    c2 = poll_once(world["maxim"], world["trust"], world["state"],
+                   world["transport"], lambda q, k: [FakeAnchor()], world["mdir"])
+    assert len(c2) == 1 and c2[0].question == "q2?"
+
+
+def test_deleted_trust_file_fails_closed(world):
+    egor = _enroll(world["trust"], world["egor"], "egor")
+    world["trust"].allow_project("alpha", egor)
+    world["transport"].post_mail(world["maxim"].address, make_request(
+        world["egor"], world["maxim"].public_bundle(), "q1?"))
+    c1 = poll_once(world["maxim"], world["trust"], world["state"],
+                   world["transport"], lambda q, k: [FakeAnchor()], world["mdir"])
+    assert len(c1) == 1
+    approval.approve(world["mdir"], c1[0].id, c1[0].version)
+
+    # Trust file disappears while process is running
+    world["trust"].path.unlink()
+
+    assert world["trust"].peers() == []
+    assert world["trust"].get_by_address(egor.address) is None
+    assert world["trust"].projects_for(egor) == []
+    assert approval.dispatch(world["maxim"], world["trust"], world["mdir"],
+                             world["transport"]) == []
+    raw = make_request(world["egor"], world["maxim"].public_bundle(), "q2?")
+    assert open_incoming(world["maxim"], world["trust"], world["state"], raw) is None
+
+
+@pytest.mark.parametrize("payload", [
+    b"",
+    b'{"peers": [{"name": "egor"',
+    b"\xff\xfe\xfd",
+    b"[]",
+    b'{"peers": "oops"}',
+    b'{"peers": [{"name": "egor"}]}',
+    b'{"peers": [], "allowed_projects": "all"}',
+    b'{"peers": [], "paused": "false"}',
+])
+def test_corrupt_or_half_written_trust_file_fails_closed_without_crash(world, payload):
+    egor = _enroll(world["trust"], world["egor"], "egor")
+    world["trust"].allow_project("alpha", egor)
+    good_bytes = world["trust"].path.read_bytes()
+
+    world["trust"].path.write_bytes(payload)
+
+    # Must not crash, must not fall back to stale peers, must pause polling
+    assert world["trust"].paused is True
+    assert world["trust"].peers() == []
+    assert world["trust"].get_by_address(egor.address) is None
+    assert world["trust"].projects_for(egor) == []
+    raw = make_request(world["egor"], world["maxim"].public_bundle(), "q?")
+    world["transport"].post_mail(world["maxim"].address, raw)
+    assert poll_once(world["maxim"], world["trust"], world["state"],
+                     world["transport"], lambda q, k: [FakeAnchor()],
+                     world["mdir"]) == []
+    assert world["transport"].mail  # paused on corruption → mail not lost
+    assert open_incoming(world["maxim"], world["trust"], world["state"], raw) is None
+
+    # Recovers cleanly once a valid trust file is back
+    world["trust"].path.write_bytes(good_bytes)
+    assert world["trust"].paused is False
+    assert world["trust"].get_by_address(egor.address) is not None
+
+
+def test_concurrent_writers_in_two_processes_never_corrupt_or_lose_updates(tmp_path):
+    """Two OS processes mutating trust.json at once must neither collide on a
+    shared .tmp file nor clobber each other's updates, while a concurrent reader
+    never crashes."""
+    trust_path = tmp_path / "trust.json"
+    t = TrustStore(trust_path)
+    t.add(Peer(name="egor", address="addr-egor", sign_pk="sp1", box_pk="bp1", petname="egor"))
+    t.add(Peer(name="lena", address="addr-lena", sign_pk="sp2", box_pk="bp2", petname="lena"))
+
+    worker_code = (
+        "import sys; from pathlib import Path; "
+        "from session_recall.share.trust import TrustStore; "
+        "p = Path(sys.argv[1]); pet = sys.argv[2]; prefix = sys.argv[3]; "
+        "ts = TrustStore(p); peer = ts.get(pet); "
+        "\nfor i in range(25):\n"
+        "    ts.allow_project(f'{prefix}-{i}', peer)\n"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(trust_path), "egor", "eproj"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p2 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(trust_path), "lena", "lproj"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    # Concurrent reader hammering trust.json while both processes write
+    read_errors: list[Exception] = []
+    stop = threading.Event()
+    reader = TrustStore(trust_path)
+
+    def _read_loop():
+        while not stop.is_set():
+            try:
+                peers = reader.peers()
+                assert len(peers) == 2
+            except Exception as exc:
+                read_errors.append(exc)
+                break
+
+    rt = threading.Thread(target=_read_loop)
+    rt.start()
+    out1, err1 = p1.communicate(timeout=30)
+    out2, err2 = p2.communicate(timeout=30)
+    stop.set()
+    rt.join(timeout=5)
+
+    assert p1.returncode == 0, err1 or out1
+    assert p2.returncode == 0, err2 or out2
+    assert read_errors == []
+
+    final = TrustStore(trust_path)
+    assert set(final.projects_for(final.get("egor"))) == {f"eproj-{i}" for i in range(25)}
+    assert set(final.projects_for(final.get("lena"))) == {f"lproj-{i}" for i in range(25)}
+
+
+def test_corrupt_trust_file_is_not_clobbered_by_write(world):
+    _enroll(world["trust"], world["egor"], "egor")
+    broken = b'{"peers": [{"name": "egor"'
+    world["trust"].path.write_bytes(broken)
+    with pytest.raises((ValueError, TypeError)):
+        world["trust"].set_paused(True)
+    assert world["trust"].path.read_bytes() == broken

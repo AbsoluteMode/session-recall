@@ -28,8 +28,11 @@ mode is stored per peer but v1 enforces `accept` everywhere: the bypass ramp
 — see the decision doc's "Отвергли".
 """
 
+import contextlib
+import fcntl
 import json
 import os
+import secrets
 import stat
 import time
 from dataclasses import dataclass, field, asdict
@@ -63,50 +66,134 @@ class _State:
     paused: bool = False
 
 
+def _parse_state(data: bytes) -> _State:
+    raw = json.loads(data.decode("utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("trust store root must be an object")
+    peers_raw = raw.get("peers", [])
+    allowed_raw = raw.get("allowed_projects", [])
+    paused_raw = raw.get("paused", False)
+    if (not isinstance(peers_raw, list)
+            or not isinstance(allowed_raw, list)
+            or not isinstance(paused_raw, bool)
+            or not all(isinstance(p, str) for p in allowed_raw)):
+        raise ValueError("invalid trust store schema")
+    peers = []
+    for item in peers_raw:
+        if not isinstance(item, dict):
+            raise ValueError("peer entry must be an object")
+        peer = Peer(**item)
+        if (not isinstance(peer.name, str)
+                or not isinstance(peer.address, str)
+                or not isinstance(peer.sign_pk, str)
+                or not isinstance(peer.box_pk, str)
+                or not isinstance(peer.revoked, bool)
+                or not isinstance(peer.projects, list)
+                or not all(isinstance(p, str) for p in peer.projects)):
+            raise ValueError("invalid peer entry")
+        peers.append(peer)
+    return _State(peers=peers, allowed_projects=list(allowed_raw),
+                  paused=paused_raw)
+
+
 class TrustStore:
     def __init__(self, path: Path):
         self.path = path
-        if path.exists():
-            raw = json.loads(path.read_text())
-            self._state = _State(
-                peers=[Peer(**p) for p in raw.get("peers", [])],
-                allowed_projects=list(raw.get("allowed_projects", [])),
-                paused=bool(raw.get("paused", False)))
-        else:
-            self._state = _State()
+        self._state = _State()
+        self._reload()
+
+    def _load_strict(self) -> _State:
+        try:
+            data = self.path.read_bytes()
+        except FileNotFoundError:
+            return _State()
+        return _parse_state(data)
+
+    def _reload(self) -> _State:
+        """Re-read trust.json on every access so revoke/pause from another
+        process takes effect immediately without restarting serve/notify.
+        On any corruption or unreadable state, fail closed (no peers, paused).
+        # WHY: docs/decisions/2026-12-12-share-approval-and-live-revoke.md
+        """
+        try:
+            self._state = self._load_strict()
+        except (ValueError, TypeError, KeyError, OSError, UnicodeDecodeError):
+            self._state = _State(paused=True)
+        return self._state
+
+    @contextlib.contextmanager
+    def _locked(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.parent / f".{self.path.name}.lock"
+        fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT,
+                     stat.S_IRUSR | stat.S_IWUSR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     def _save(self) -> None:
-        """Atomic + 0600: a half-written trust store must never exist, and the
-        peer list is nobody's business but the owner's."""
+        """Atomic + 0600 + unique temp file: a half-written trust store must
+        never exist, concurrent writers cannot collide on a shared .tmp path,
+        and the peer list is nobody's business but the owner's.
+        # WHY: docs/decisions/2026-12-12-share-approval-and-live-revoke.md
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+        tmp = (self.path.parent /
+               f".{self.path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                      stat.S_IRUSR | stat.S_IWUSR)
-        with os.fdopen(fd, "w") as f:
-            json.dump({"peers": [asdict(p) for p in self._state.peers],
-                       "allowed_projects": self._state.allowed_projects,
-                       "paused": self._state.paused}, f, indent=2)
-        os.replace(tmp, self.path)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump({"peers": [asdict(p) for p in self._state.peers],
+                           "allowed_projects": self._state.allowed_projects,
+                           "paused": self._state.paused}, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _find(state: _State, ref: str, include_revoked: bool = False) -> Peer | None:
+        active = [p for p in state.peers if include_revoked or not p.revoked]
+        for p in active:
+            if p.petname and p.petname == ref:
+                return p
+        for p in active:
+            if ref in (p.address, p.name):
+                return p
+        return None
 
     # -- peers ---------------------------------------------------------------
     def add(self, peer: Peer) -> None:
-        if self.get_by_address(peer.address, include_revoked=True):
-            raise ValueError(f"peer with address {peer.address} already present")
-        if peer.petname and self.get(peer.petname, include_revoked=True):
-            raise ValueError(
-                f"{peer.petname!r} is already taken — petnames are how you tell "
-                "contacts apart, so each one must be unique")
-        peer.added_at = peer.added_at or time.time()
-        self._state.peers.append(peer)
-        self._save()
+        with self._locked():
+            state = self._load_strict()
+            if any(p.address == peer.address for p in state.peers):
+                raise ValueError(f"peer with address {peer.address} already present")
+            if peer.petname and self._find(state, peer.petname, include_revoked=True):
+                raise ValueError(
+                    f"{peer.petname!r} is already taken — petnames are how you tell "
+                    "contacts apart, so each one must be unique")
+            peer.added_at = peer.added_at or time.time()
+            state.peers.append(peer)
+            self._state = state
+            self._save()
 
     def peers(self, include_revoked: bool = False) -> list[Peer]:
-        return [p for p in self._state.peers if include_revoked or not p.revoked]
+        state = self._reload()
+        return [p for p in state.peers if include_revoked or not p.revoked]
 
     def get_by_address(self, address: str, include_revoked: bool = False) -> Peer | None:
         if not address:
             return None
-        for p in self._state.peers:
+        state = self._reload()
+        for p in state.peers:
             if p.address == address and (include_revoked or not p.revoked):
                 return p
         return None
@@ -115,25 +202,22 @@ class TrustStore:
         """By petname first — it is the name the owner chose and the only one
         that cannot collide. The peer's self-chosen name is a last resort so
         pre-petname stores keep working."""
-        for p in self.peers(include_revoked):
-            if p.petname and p.petname == ref:
-                return p
-        for p in self.peers(include_revoked):
-            if ref in (p.address, p.name):
-                return p
-        return None
+        return self._find(self._reload(), ref, include_revoked)
 
     def revoke(self, ref: str) -> Peer | None:
         """Flag, don't delete: a revoked key must stay known so its envelopes
         keep failing closed instead of looking like a stranger's. The inbox we
         minted for them drops out of `inbox_addresses` in the same move, so we
         stop even collecting their mail."""
-        peer = self.get(ref)
-        if peer is None:
-            return None
-        peer.revoked = True
-        self._save()
-        return peer
+        with self._locked():
+            state = self._load_strict()
+            peer = self._find(state, ref, include_revoked=False)
+            if peer is None:
+                return None
+            peer.revoked = True
+            self._state = state
+            self._save()
+            return peer
 
     def inbox_addresses(self, identity) -> list[str]:
         """Every address we listen on: the per-peer inboxes plus the identity's
@@ -148,27 +232,43 @@ class TrustStore:
     # -- shareable scope -----------------------------------------------------
     def allowed_projects(self) -> list[str]:
         """The `--to all` bucket: open to every contact, present and future."""
-        return list(self._state.allowed_projects)
+        return list(self._reload().allowed_projects)
 
     def allow_project(self, project: str, peer: Peer | None = None) -> None:
-        if peer is None:
-            if project not in self._state.allowed_projects:
-                self._state.allowed_projects.append(project)
+        with self._locked():
+            state = self._load_strict()
+            self._state = state
+            if peer is None:
+                if project not in state.allowed_projects:
+                    state.allowed_projects.append(project)
+                    self._save()
+                return
+            target = next((p for p in state.peers if p.address == peer.address), None)
+            if target is None:
+                return
+            if project not in target.projects:
+                target.projects.append(project)
                 self._save()
-            return
-        if project not in peer.projects:
-            peer.projects.append(project)
-            self._save()
+            if target is not peer:
+                peer.projects = list(target.projects)
 
     def disallow_project(self, project: str, peer: Peer | None = None) -> None:
-        if peer is None:
-            if project in self._state.allowed_projects:
-                self._state.allowed_projects.remove(project)
+        with self._locked():
+            state = self._load_strict()
+            self._state = state
+            if peer is None:
+                if project in state.allowed_projects:
+                    state.allowed_projects.remove(project)
+                    self._save()
+                return
+            target = next((p for p in state.peers if p.address == peer.address), None)
+            if target is None:
+                return
+            if project in target.projects:
+                target.projects.remove(project)
                 self._save()
-            return
-        if project in peer.projects:
-            peer.projects.remove(project)
-            self._save()
+            if target is not peer:
+                peer.projects = list(target.projects)
 
     def projects_for(self, peer: Peer | None) -> list[str]:
         """What this peer may actually see: their own grants plus the everyone
@@ -176,8 +276,13 @@ class TrustStore:
         empty bucket sees nothing at all."""
         if peer is None:
             return []
-        out = list(self._state.allowed_projects)
-        for project in peer.projects:
+        state = self._reload()
+        live = next((p for p in state.peers
+                     if p.address == peer.address and not p.revoked), None)
+        if live is None:
+            return []
+        out = list(state.allowed_projects)
+        for project in live.projects:
             if project not in out:
                 out.append(project)
         return out
@@ -185,11 +290,14 @@ class TrustStore:
     # -- kill switch ---------------------------------------------------------
     @property
     def paused(self) -> bool:
-        return self._state.paused
+        return self._reload().paused
 
     def set_paused(self, paused: bool) -> None:
         """Stop answering without unpairing anyone. Paused means we do not even
         collect mail, so questions wait in the relay's mailbox (7 days) instead
         of being consumed and dropped."""
-        self._state.paused = bool(paused)
-        self._save()
+        with self._locked():
+            state = self._load_strict()
+            state.paused = bool(paused)
+            self._state = state
+            self._save()
