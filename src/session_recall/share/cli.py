@@ -8,6 +8,7 @@ be skipped by automation.
 
 import argparse
 import os
+import sys
 
 from .. import config
 from . import identity as identity_mod
@@ -154,7 +155,13 @@ def run(args: argparse.Namespace) -> int:
         from .compose import make_composer
         from .envelope import ShareState
         from .worker import poll_once
-        store = Store(_config.DB_PATH)
+        try:
+            # Long-running loop alongside the indexer: read-only only.
+            # WHY: docs/decisions/2026-12-12-local-mcp-read-only.md
+            store = Store(_config.DB_PATH, read_only=True)
+        except (FileNotFoundError, RuntimeError) as exc:
+            print(f"session-recall: {exc}", file=sys.stderr)
+            return 1
         recall = Recall(store, make_embedder(), make_reranker(),
                         metadocs=metadocs_configured())
         searcher = lambda q, k: recall.recall_search(q, k=k)
@@ -347,7 +354,13 @@ def run(args: argparse.Namespace) -> int:
         from ..retrieve import Recall, metadocs_configured
         from ..store import Store
         from .compose import make_composer
-        store = Store(_config.DB_PATH)
+        try:
+            # Long-running loop alongside the indexer: read-only only.
+            # WHY: docs/decisions/2026-12-12-local-mcp-read-only.md
+            store = Store(_config.DB_PATH, read_only=True)
+        except (FileNotFoundError, RuntimeError) as exc:
+            print(f"session-recall: {exc}", file=sys.stderr)
+            return 1
         recall = Recall(store, make_embedder(), make_reranker(),
                         metadocs=metadocs_configured())
         loop = NotifyLoop(TgApi(cfg.token), ident, trust,

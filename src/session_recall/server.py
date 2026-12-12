@@ -1,16 +1,28 @@
 # src/session_recall/server.py
+import os
+import sqlite3
 import time
 from dataclasses import asdict
+from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from .config import DB_PATH
-from .store import Store
+from .store import (
+    DBOperationalError,
+    DEFAULT_READ_BUSY_TIMEOUT_MS,
+    IndexBusyError,
+    SchemaOutdatedError,
+    Store,
+)
 from .embed import make_embedder
 from .rerank import make_reranker
-from .retrieve import Recall, metadocs_configured
+from .retrieve import Recall, SearchResult, metadocs_configured
 from .timefmt import date_range_to_epoch, humanize_ts
 
 mcp = FastMCP("session-recall")
+# WHY: docs/decisions/2026-12-12-local-mcp-read-only.md
+BUSY_TIMEOUT_MS = DEFAULT_READ_BUSY_TIMEOUT_MS
 _recall: Recall | None = None
+_recall_handle: tuple[object, Path, tuple[int, int]] | None = None
 
 
 def _adict(a) -> dict:
@@ -40,13 +52,12 @@ TURN_CHARS = 2000
 
 def _notice(degraded: str | None) -> str | None:
     """The line the calling model is told to pass on. `degraded` alone was easy
-    to read past: the user learned that the embedder or reranker was down only
-    when results got worse."""
+    to read past: the user learned that recall was degraded only when results
+    got worse."""
     if not degraded:
         return None
     return ("TELL THE USER in your reply: session-recall is running degraded — "
-            "name which part did not work (embedder or reranker) from this note: "
-            + degraded)
+            "state the reason from this note: " + degraded)
 
 
 def _turns(turns, full: bool) -> list[dict]:
@@ -61,15 +72,91 @@ def _turns(turns, full: bool) -> list[dict]:
     return out
 
 
+class _EmptyRecall:
+    """Placeholder returned while the local index does not exist yet (first
+    launch before `session-recall index`, or after the DB file was deleted).
+    Keeps the MCP server alive without creating or writing to index.db, so it
+    never races with a concurrent indexer."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self._reason = (
+            f"index not built yet ({self.db_path} does not exist) — "
+            "run `session-recall index` to populate it")
+
+    def recall_search(self, query: str, **kwargs):
+        return SearchResult([], degraded=self._reason)
+
+    def recent_sessions(self, **kwargs) -> list[dict]:
+        return []
+
+    def grep(self, pattern: str, session_id: str | None = None, **kwargs) -> list:
+        return []
+
+    def keyword(self, pattern: str, **kwargs) -> list:
+        return []
+
+    def expand_around(self, session_id: str, uuid: str, before: int = 2,
+                      after: int = 2, source: str | None = None) -> list:
+        return []
+
+    def step(self, session_id: str, uuid: str, direction: str, count: int = 1,
+             source: str | None = None) -> list:
+        if count < 0:
+            raise ValueError(f"count must be non-negative, got {count!r}")
+        if direction not in ("next", "prev"):
+            raise ValueError(f"direction must be 'next' or 'prev', got {direction!r}")
+        return []
+
+
+def _db_stat(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _close_recall(recall) -> None:
+    store = getattr(recall, "store", None)
+    if store is not None:
+        try:
+            store.close()
+        except Exception:
+            pass
+
+
+_SQLITE_OP_ERRORS = (sqlite3.OperationalError, DBOperationalError)
+
+
+def _translate_db_error(exc: Exception) -> Exception:
+    msg = str(exc).lower()
+    if "locked" in msg or "busy" in msg:
+        return IndexBusyError(
+            f"index at {DB_PATH} is locked by another writer "
+            f"(waited {BUSY_TIMEOUT_MS} ms); retry shortly")
+    return exc
+
+
+def _call(method: str, *args, **kwargs):
+    """Run one read method on the active recall handle, translating SQLite lock
+    timeouts into IndexBusyError in one place."""
+    try:
+        return getattr(_r(), method)(*args, **kwargs)
+    except _SQLITE_OP_ERRORS as exc:
+        raise _translate_db_error(exc) from exc
+
+
 def build_recall():
-    """The local index, or the team hub when this machine has joined one.
+    """The local index (read-only), or the team hub when this machine has joined one.
 
     The five tools below do not change shape either way — that is the point.
     A member's agent asks the same questions and gets the same answers; only
     the corpus is bigger and the embedding happens on the server.
 
-    Deciding here (rather than per tool) keeps the solo install untouched: no
-    hub config, no import, no behaviour change.
+    The local MCP server lives for days alongside `session-recall index`, so it
+    opens the local SQLite database read-only and never creates it on startup.
+    WHY: docs/decisions/2026-12-12-local-mcp-read-only.md
     """
     from .hub.client import HubConfig
     cfg = HubConfig.load()
@@ -78,7 +165,15 @@ def build_recall():
     if cfg is not None and cfg.scope != "guest":
         from .hub.remote import RemoteRecall
         return RemoteRecall(cfg)
-    return Recall(Store(DB_PATH), make_embedder(), make_reranker(),
+    try:
+        store = Store(DB_PATH, read_only=True, busy_timeout_ms=BUSY_TIMEOUT_MS)
+    except FileNotFoundError:
+        return _EmptyRecall(DB_PATH)
+    except _SQLITE_OP_ERRORS as exc:
+        if not Path(DB_PATH).exists():
+            return _EmptyRecall(DB_PATH)
+        raise _translate_db_error(exc) from exc
+    return Recall(store, make_embedder(), make_reranker(),
                   metadocs=metadocs_configured())
 
 
@@ -93,12 +188,35 @@ def _guest_hub():
 
 
 def _r() -> Recall:
-    # Lazy single-instance init. Assumes single-threaded asyncio use (the FastMCP
-    # event loop); the None-check race is benign under CPython's GIL for a local
-    # single-user server.
-    global _recall
-    if _recall is None:
-        _recall = build_recall()
+    # Lazy single-instance init with inode tracking for the local read-only
+    # handle. Assumes single-threaded asyncio use (the FastMCP event loop).
+    global _recall, _recall_handle
+    if _recall is not None:
+        if _recall_handle is None or _recall_handle[0] is not _recall:
+            return _recall
+        _, path, key = _recall_handle
+        current = _db_stat(DB_PATH)
+        if path == Path(DB_PATH) and current == key:
+            return _recall
+        # DB file was deleted, replaced (new inode), or DB_PATH changed: close
+        # the stale fd so we never serve phantom rows from an unlinked inode or
+        # miss a rebuilt index.
+        _close_recall(_recall)
+        _recall = None
+        _recall_handle = None
+
+    before = _db_stat(DB_PATH)
+    built = build_recall()
+    if isinstance(built, _EmptyRecall):
+        # Never cache absence: once `session-recall index` creates the DB, the
+        # next call opens it without restarting the MCP server.
+        return built
+    _recall = built
+    key = before or _db_stat(DB_PATH)
+    if getattr(built, "store", None) is not None and key is not None:
+        _recall_handle = (built, Path(DB_PATH), key)
+    else:
+        _recall_handle = None
     return _recall
 
 
@@ -158,8 +276,8 @@ def recall_search(query: str, k: int = 10, scope_cwd: str | None = None,
     """
     start_ts, end_ts = date_range_to_epoch(
         start_date, end_date, timezone, on_date=on_date)
-    hits = _r().recall_search(
-        query, k=k, scope_cwd=scope_cwd, source=source,
+    hits = _call(
+        "recall_search", query, k=k, scope_cwd=scope_cwd, source=source,
         start_ts=start_ts, end_ts=end_ts, project=project,
         per_session=per_session, include_summaries=include_summaries,
         recent_first=recent_first)
@@ -179,8 +297,8 @@ def expand_around(session_id: str, uuid: str, before: int = 2, after: int = 2,
     much was left out; pass full=true only when you need a whole long turn
     (prefer before=0, after=0 with it — a compacted-session recap can be 70 KB).
     """
-    return _turns(_r().expand_around(
-        session_id, uuid, before, after, source=source), full)
+    return _turns(_call(
+        "expand_around", session_id, uuid, before, after, source=source), full)
 
 
 @mcp.tool()
@@ -192,8 +310,8 @@ def step(session_id: str, uuid: str, direction: str, count: int = 1,
     not a run of turns — use expand_around for a window. The turn is cut to
     2000 characters unless full=true.
     """
-    return _turns(_r().step(
-        session_id, uuid, direction, count, source=source), full)
+    return _turns(_call(
+        "step", session_id, uuid, direction, count, source=source), full)
 
 
 @mcp.tool()
@@ -222,9 +340,9 @@ def grep(pattern: str, session_id: str | None = None, scope_cwd: str | None = No
     """
     start_ts, end_ts = date_range_to_epoch(
         start_date, end_date, timezone, on_date=on_date)
-    return [_adict(a) for a in _r().grep(
-        pattern, session_id, scope_cwd=scope_cwd, source=source, limit=limit,
-        start_ts=start_ts, end_ts=end_ts, project=project)]
+    return [_adict(a) for a in _call(
+        "grep", pattern, session_id, scope_cwd=scope_cwd, source=source,
+        limit=limit, start_ts=start_ts, end_ts=end_ts, project=project)]
 
 
 @mcp.tool()
@@ -259,8 +377,8 @@ def recent_sessions(scope_cwd: str | None = None, limit: int = 10,
     """
     start_ts, end_ts = date_range_to_epoch(
         start_date, end_date, timezone, on_date=on_date)
-    return _r().recent_sessions(
-        scope_cwd=scope_cwd, limit=limit, source=source,
+    return _call(
+        "recent_sessions", scope_cwd=scope_cwd, limit=limit, source=source,
         start_ts=start_ts, end_ts=end_ts, project=project)
 
 
@@ -299,7 +417,12 @@ def _lean(result: dict, debug: bool) -> dict:
 
 def _explore(question, scope_cwd, project, source) -> dict:
     from . import explore as explorer
-    recall = _guest_hub() or _r()
+    try:
+        recall = _guest_hub() or _r()
+    except (SchemaOutdatedError, IndexBusyError, RuntimeError) as failure:
+        return {"error": str(failure)}
+    except _SQLITE_OP_ERRORS as failure:
+        return {"error": str(_translate_db_error(failure))}
     if hasattr(recall, "explore"):
         from .hub.client import HubError
         try:
@@ -314,8 +437,10 @@ def _explore(question, scope_cwd, project, source) -> dict:
     try:
         return explorer.explore(recall, question, llm, scope_cwd=scope_cwd,
                                 project=project, source=source)
-    except explorer.ExploreError as failure:
+    except (explorer.ExploreError, SchemaOutdatedError, IndexBusyError) as failure:
         return {"error": str(failure)}
+    except _SQLITE_OP_ERRORS as failure:
+        return {"error": str(_translate_db_error(failure))}
 
 
 def main():

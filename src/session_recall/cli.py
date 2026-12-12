@@ -165,82 +165,99 @@ def main(argv=None):
     if args.cmd == "setup":  # indexes via a child process (fresh env resolve)
         return onboarding.run(args)
 
-    store = Store(config.DB_PATH)
+    read_only = args.cmd in {"search", "recent", "grep", "health"}
+    try:
+        # Read-only commands never take a write handle or create an empty DB.
+        # WHY: docs/decisions/2026-12-12-local-mcp-read-only.md
+        store = Store(config.DB_PATH, read_only=read_only)
+    except (FileNotFoundError, RuntimeError) as exc:
+        print(f"session-recall: {exc}", file=sys.stderr)
+        return 1
     exit_code = 0
-    if args.cmd == "health":
-        return _run_health(store)
-    if args.cmd == "index":
-        claude_root = config.CLAUDE_PROJECTS if args.source in {"all", "claude"} else None
-        codex_roots = ((config.CODEX_SESSIONS, config.CODEX_ARCHIVED_SESSIONS)
-                       if args.source in {"all", "codex"} else ())
-        antigravity_roots = (config.antigravity_dirs()
-                             if args.source in {"all", "antigravity"} else ())
-        embedder = make_embedder()
-        if claude_root is not None or codex_roots or antigravity_roots:
-            n = index_corpus(
-                store,
-                embedder,
-                claude_root,
-                codex_dirs=codex_roots,
-                antigravity_dirs=antigravity_roots,
-            )
-            print(f"indexed {n} chunks from changed transcripts")
-        if args.source in {"all", "cursor"}:
-            from .cursor import index_cursor
-            try:
-                c = index_cursor(store, embedder)
-            except Exception as exc:
-                # Cursor's private SQLite schema can change independently of
-                # us. Claude/Codex/Antigravity commits from the preceding stage
-                # remain valid, but the overall command is honestly unsuccessful
-                # and leaves the global vector-space marker mixed.
-                print(f"session-recall: Cursor indexing failed; other sources "
-                      f"were kept ({type(exc).__name__}: {exc})", file=sys.stderr)
-                exit_code = 1
-            else:
-                if c:
-                    print(f"indexed {c} cursor session(s)")
-        # meta docs entries ride the same index (source="metadocs") whenever
-        # the feature is configured; the SessionStart hook keeps them fresh
-        if args.source == "all":
-            from .metadocs import config as md_config
-            md_cfg = md_config.load()
-            if md_cfg is not None:
-                from .metadocs.indexing import index_metadocs
-                m = index_metadocs(store, embedder, Path(md_cfg.repo).expanduser())
-                if m:
-                    print(f"indexed {m} meta docs entr(y/ies)")
-        _print_corpus_summary(store)
-    elif args.cmd == "search":
-        recall = Recall(store, make_embedder(), make_reranker(),
-                        metadocs=metadocs_configured())
-        start_ts, end_ts = _date_range(args, parser)
-        for a in recall.recall_search(
-                args.query, k=args.k, scope_cwd=args.scope, source=args.source,
-                start_ts=start_ts, end_ts=end_ts):
-            score = f"{a.score:.3f}" if a.score is not None else "fts"
-            print(f"[{score}] {a.source} {a.project} {a.session_id} {a.role}: {a.snippet}")
-    elif args.cmd == "recent":
-        recall = Recall(store, make_embedder(), make_reranker(),
-                        metadocs=metadocs_configured())
-        start_ts, end_ts = _date_range(args, parser)
-        for s in recall.recent_sessions(
-                scope_cwd=args.scope, limit=args.n, source=args.source,
-                start_ts=start_ts, end_ts=end_ts):
-            print(f"{s['source']} {s['session_id']} {s['project']} {s['turns']}t "
-                  f"{s['last_activity_human']} {s['label']}")
-    elif args.cmd == "grep":
-        recall = Recall(store, make_embedder(), make_reranker(),
-                        metadocs=metadocs_configured())
-        start_ts, end_ts = _date_range(args, parser)
-        for a in recall.grep(
-                args.pattern, session_id=args.session, scope_cwd=args.scope,
-                source=args.source, limit=args.limit,
-                start_ts=start_ts, end_ts=end_ts):
-            print(f"{a.source} {a.session_id} {a.uuid} [{a.role}] {a.snippet}")
-    elif args.cmd == "prune":
-        print(f"pruned {store.prune_deleted(source=args.source)} deleted transcript(s)")
-    store.close()
+    failed = False
+    try:
+        if args.cmd == "health":
+            exit_code = _run_health(store)
+        elif args.cmd == "index":
+            claude_root = config.CLAUDE_PROJECTS if args.source in {"all", "claude"} else None
+            codex_roots = ((config.CODEX_SESSIONS, config.CODEX_ARCHIVED_SESSIONS)
+                           if args.source in {"all", "codex"} else ())
+            antigravity_roots = (config.antigravity_dirs()
+                                 if args.source in {"all", "antigravity"} else ())
+            embedder = make_embedder()
+            if claude_root is not None or codex_roots or antigravity_roots:
+                n = index_corpus(
+                    store,
+                    embedder,
+                    claude_root,
+                    codex_dirs=codex_roots,
+                    antigravity_dirs=antigravity_roots,
+                )
+                print(f"indexed {n} chunks from changed transcripts")
+            if args.source in {"all", "cursor"}:
+                from .cursor import index_cursor
+                try:
+                    c = index_cursor(store, embedder)
+                except Exception as exc:
+                    # Cursor's private SQLite schema can change independently of
+                    # us. Claude/Codex/Antigravity commits from the preceding stage
+                    # remain valid, but the overall command is honestly unsuccessful
+                    # and leaves the global vector-space marker mixed.
+                    print(f"session-recall: Cursor indexing failed; other sources "
+                          f"were kept ({type(exc).__name__}: {exc})", file=sys.stderr)
+                    exit_code = 1
+                else:
+                    if c:
+                        print(f"indexed {c} cursor session(s)")
+            # meta docs entries ride the same index (source="metadocs") whenever
+            # the feature is configured; the SessionStart hook keeps them fresh
+            if args.source == "all":
+                from .metadocs import config as md_config
+                md_cfg = md_config.load()
+                if md_cfg is not None:
+                    from .metadocs.indexing import index_metadocs
+                    m = index_metadocs(store, embedder, Path(md_cfg.repo).expanduser())
+                    if m:
+                        print(f"indexed {m} meta docs entr(y/ies)")
+            _print_corpus_summary(store)
+        elif args.cmd == "search":
+            recall = Recall(store, make_embedder(), make_reranker(),
+                            metadocs=metadocs_configured())
+            start_ts, end_ts = _date_range(args, parser)
+            for a in recall.recall_search(
+                    args.query, k=args.k, scope_cwd=args.scope, source=args.source,
+                    start_ts=start_ts, end_ts=end_ts):
+                score = f"{a.score:.3f}" if a.score is not None else "fts"
+                print(f"[{score}] {a.source} {a.project} {a.session_id} {a.role}: {a.snippet}")
+        elif args.cmd == "recent":
+            recall = Recall(store, make_embedder(), make_reranker(),
+                            metadocs=metadocs_configured())
+            start_ts, end_ts = _date_range(args, parser)
+            for s in recall.recent_sessions(
+                    scope_cwd=args.scope, limit=args.n, source=args.source,
+                    start_ts=start_ts, end_ts=end_ts):
+                print(f"{s['source']} {s['session_id']} {s['project']} {s['turns']}t "
+                      f"{s['last_activity_human']} {s['label']}")
+        elif args.cmd == "grep":
+            recall = Recall(store, make_embedder(), make_reranker(),
+                            metadocs=metadocs_configured())
+            start_ts, end_ts = _date_range(args, parser)
+            for a in recall.grep(
+                    args.pattern, session_id=args.session, scope_cwd=args.scope,
+                    source=args.source, limit=args.limit,
+                    start_ts=start_ts, end_ts=end_ts):
+                print(f"{a.source} {a.session_id} {a.uuid} [{a.role}] {a.snippet}")
+        elif args.cmd == "prune":
+            print(f"pruned {store.prune_deleted(source=args.source)} deleted transcript(s)")
+    except BaseException:
+        failed = True
+        if not store.read_only:
+            store.rollback()
+        store.db.close()
+        raise
+    finally:
+        if not failed:
+            store.close()
     return exit_code
 
 
