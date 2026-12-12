@@ -107,7 +107,7 @@ class RemoteRecall:
 
     def grep(self, pattern: str, session_id: str | None = None,
              scope_cwd: str | None = None, source: str | None = None,
-             limit: int = 100, start_ts: int | None = None,
+             limit: int = 20, start_ts: int | None = None,
              end_ts: int | None = None,
              project: str | None = None) -> list[Anchor]:
         return self._anchors(self._post("/v1/grep", {

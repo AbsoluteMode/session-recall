@@ -6,7 +6,7 @@ from .store import Store, corpus_summary
 from .embed import make_embedder
 from .rerank import make_reranker
 from .index import index_corpus
-from .retrieve import Recall
+from .retrieve import Recall, metadocs_configured
 from .timefmt import date_range_to_epoch
 from .transcripts import antigravity_transcript_files
 
@@ -212,7 +212,8 @@ def main(argv=None):
                     print(f"indexed {m} meta docs entr(y/ies)")
         _print_corpus_summary(store)
     elif args.cmd == "search":
-        recall = Recall(store, make_embedder(), make_reranker())
+        recall = Recall(store, make_embedder(), make_reranker(),
+                        metadocs=metadocs_configured())
         start_ts, end_ts = _date_range(args, parser)
         for a in recall.recall_search(
                 args.query, k=args.k, scope_cwd=args.scope, source=args.source,
@@ -220,7 +221,8 @@ def main(argv=None):
             score = f"{a.score:.3f}" if a.score is not None else "fts"
             print(f"[{score}] {a.source} {a.project} {a.session_id} {a.role}: {a.snippet}")
     elif args.cmd == "recent":
-        recall = Recall(store, make_embedder(), make_reranker())
+        recall = Recall(store, make_embedder(), make_reranker(),
+                        metadocs=metadocs_configured())
         start_ts, end_ts = _date_range(args, parser)
         for s in recall.recent_sessions(
                 scope_cwd=args.scope, limit=args.n, source=args.source,
@@ -228,7 +230,8 @@ def main(argv=None):
             print(f"{s['source']} {s['session_id']} {s['project']} {s['turns']}t "
                   f"{s['last_activity_human']} {s['label']}")
     elif args.cmd == "grep":
-        recall = Recall(store, make_embedder(), make_reranker())
+        recall = Recall(store, make_embedder(), make_reranker(),
+                        metadocs=metadocs_configured())
         start_ts, end_ts = _date_range(args, parser)
         for a in recall.grep(
                 args.pattern, session_id=args.session, scope_cwd=args.scope,

@@ -149,13 +149,14 @@ def run(args: argparse.Namespace) -> int:
         from .. import config as _config
         from ..embed import make_embedder
         from ..rerank import make_reranker
-        from ..retrieve import Recall
+        from ..retrieve import Recall, metadocs_configured
         from ..store import Store
         from .compose import make_composer
         from .envelope import ShareState
         from .worker import poll_once
         store = Store(_config.DB_PATH)
-        recall = Recall(store, make_embedder(), make_reranker())
+        recall = Recall(store, make_embedder(), make_reranker(),
+                        metadocs=metadocs_configured())
         searcher = lambda q, k: recall.recall_search(q, k=k)
         composer = make_composer()
         state = ShareState(sdir / "state.json")
@@ -343,11 +344,12 @@ def run(args: argparse.Namespace) -> int:
         from .. import config as _config
         from ..embed import make_embedder
         from ..rerank import make_reranker
-        from ..retrieve import Recall
+        from ..retrieve import Recall, metadocs_configured
         from ..store import Store
         from .compose import make_composer
         store = Store(_config.DB_PATH)
-        recall = Recall(store, make_embedder(), make_reranker())
+        recall = Recall(store, make_embedder(), make_reranker(),
+                        metadocs=metadocs_configured())
         loop = NotifyLoop(TgApi(cfg.token), ident, trust,
                           ShareState(sdir / "state.json"), transport,
                           lambda q, k: recall.recall_search(q, k=k), sdir, cfg,

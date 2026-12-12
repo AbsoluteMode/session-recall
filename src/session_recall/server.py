@@ -6,7 +6,7 @@ from .config import DB_PATH
 from .store import Store
 from .embed import make_embedder
 from .rerank import make_reranker
-from .retrieve import Recall
+from .retrieve import Recall, metadocs_configured
 from .timefmt import date_range_to_epoch, humanize_ts
 
 mcp = FastMCP("session-recall")
@@ -30,6 +30,37 @@ def _adict(a) -> dict:
     return d
 
 
+# One turn of a compacted session's recap averages ~23 KB and reaches 70 KB;
+# five such turns from one expand_around filled a client's context for a fact
+# that sits in the first lines. Turns are cut to this many characters unless
+# the caller asks for full=true.
+# WHY: docs/decisions/2026-12-12-loud-degrade-rrf-lean-answers.md
+TURN_CHARS = 2000
+
+
+def _notice(degraded: str | None) -> str | None:
+    """The line the calling model is told to pass on. `degraded` alone was easy
+    to read past: the user learned that the embedder or reranker was down only
+    when results got worse."""
+    if not degraded:
+        return None
+    return ("TELL THE USER in your reply: session-recall is running degraded — "
+            "name which part did not work (embedder or reranker) from this note: "
+            + degraded)
+
+
+def _turns(turns, full: bool) -> list[dict]:
+    out = []
+    for t in turns:
+        d = asdict(t)
+        text = d.get("content") or ""
+        if not full and len(text) > TURN_CHARS:
+            d["content"] = (text[:TURN_CHARS] + f"\n…[truncated: {len(text) - TURN_CHARS} "
+                            "more chars; pass full=true for the whole turn]")
+        out.append(d)
+    return out
+
+
 def build_recall():
     """The local index, or the team hub when this machine has joined one.
 
@@ -47,7 +78,8 @@ def build_recall():
     if cfg is not None and cfg.scope != "guest":
         from .hub.remote import RemoteRecall
         return RemoteRecall(cfg)
-    return Recall(Store(DB_PATH), make_embedder(), make_reranker())
+    return Recall(Store(DB_PATH), make_embedder(), make_reranker(),
+                  metadocs=metadocs_configured())
 
 
 def _guest_hub():
@@ -79,7 +111,8 @@ def recall_search(query: str, k: int = 10, scope_cwd: str | None = None,
                   recent_first: bool | None = None) -> dict:
     """Semantically search past Claude Code, Codex, Cursor and Antigravity sessions.
 
-    Returns {"anchors": [...ranked anchors...], "degraded": null | str}.
+    Returns {"anchors": [...ranked anchors...], "degraded": null | str}, plus
+    "notice" when degraded is set — a line you MUST pass on to the user.
 
     Ranking is relevance (score). When the query asks for what is current
     ("последний", "сейчас", "latest", "now", ...) or recent_first=true, newer
@@ -91,11 +124,14 @@ def recall_search(query: str, k: int = 10, scope_cwd: str | None = None,
     include_summaries=true, since every fact in them also lives in the turns
     they summarize. A long turn is returned once, as its best-matching part.
 
-    degraded is non-null when the embedding provider was unreachable and the search
-    fell back to literal keyword matching: semantic ranking is OFF, so a thin result
-    set means "not phrased this way in the transcript", NOT "not in the history".
-    Retry with the exact identifiers you expect (error strings, symbols, file names),
-    tell the user the search is degraded, and treat a miss as inconclusive.
+    degraded is non-null when a part of the search did not work. "fts-only": the
+    embedding provider was unreachable and the search fell back to literal keyword
+    matching — semantic ranking is OFF, so a thin result set means "not phrased
+    this way in the transcript", NOT "not in the history"; retry with the exact
+    identifiers you expect (error strings, symbols, file names) and treat a miss
+    as inconclusive. "no-rerank": the reranker did not respond — hits are real
+    but in a cruder order, so look further down the list. Either way, tell the
+    user which part failed (the "notice" field says it in one line).
 
     Each anchor: project = the folder the session was launched in; repos = the
     repos that session actually worked on (from its tool calls), most-touched
@@ -127,33 +163,50 @@ def recall_search(query: str, k: int = 10, scope_cwd: str | None = None,
         start_ts=start_ts, end_ts=end_ts, project=project,
         per_session=per_session, include_summaries=include_summaries,
         recent_first=recent_first)
-    return {"anchors": [_adict(a) for a in hits],
-            "degraded": getattr(hits, "degraded", None)}
+    degraded = getattr(hits, "degraded", None)
+    out = {"anchors": [_adict(a) for a in hits], "degraded": degraded}
+    if degraded:
+        out["notice"] = _notice(degraded)
+    return out
 
 
 @mcp.tool()
 def expand_around(session_id: str, uuid: str, before: int = 2, after: int = 2,
-                  source: str | None = None) -> list[dict]:
-    """Return the raw turns around an anchor (tool calls, outputs, thinking)."""
-    return [asdict(t) for t in _r().expand_around(
-        session_id, uuid, before, after, source=source)]
+                  source: str | None = None, full: bool = False) -> list[dict]:
+    """Return the raw turns around an anchor (tool calls, outputs, thinking).
+
+    Each turn is cut to its first 2000 characters, with a marker saying how
+    much was left out; pass full=true only when you need a whole long turn
+    (prefer before=0, after=0 with it — a compacted-session recap can be 70 KB).
+    """
+    return _turns(_r().expand_around(
+        session_id, uuid, before, after, source=source), full)
 
 
 @mcp.tool()
 def step(session_id: str, uuid: str, direction: str, count: int = 1,
-         source: str | None = None) -> list[dict]:
-    """Walk to an adjacent turn ('next' or 'prev')."""
-    return [asdict(t) for t in _r().step(
-        session_id, uuid, direction, count, source=source)]
+         source: str | None = None, full: bool = False) -> list[dict]:
+    """Walk to an adjacent turn ('next' or 'prev').
+
+    Returns ONE turn: the count-th one in that direction (count=3 skips two),
+    not a run of turns — use expand_around for a window. The turn is cut to
+    2000 characters unless full=true.
+    """
+    return _turns(_r().step(
+        session_id, uuid, direction, count, source=source), full)
 
 
 @mcp.tool()
 def grep(pattern: str, session_id: str | None = None, scope_cwd: str | None = None,
-         source: str | None = None, limit: int = 100,
+         source: str | None = None, limit: int = 20,
          start_date: str | None = None, end_date: str | None = None,
          timezone: str | None = None, on_date: str | None = None,
          project: str | None = None) -> list[dict]:
     """On-demand substring scan over raw session transcripts.
+
+    Reads every transcript, so it is slow (seconds to a minute) — for an exact
+    identifier try recall_search with it first; use grep for what the index
+    does not hold (tool outputs, filtered turns) or to confirm an absence.
 
     scope_cwd: pass your current working directory to restrict the scan to the
     current project/repo; omit for a global scan.
@@ -161,7 +214,8 @@ def grep(pattern: str, session_id: str | None = None, scope_cwd: str | None = No
     actually worked on that repo — by their tool calls, wherever they were
     launched — plus sessions launched in a folder of that name.
     source: optionally restrict to "claude", "codex", "cursor", or "antigravity".
-    limit: maximum number of matches returned (default 100).
+    limit: maximum number of matches returned (default 20; raise it only when
+    you need to count or list every occurrence).
     start_date/end_date: inclusive local calendar dates (YYYY-MM-DD).
     on_date: shorthand for one local calendar day; cannot be combined with a range.
     timezone: IANA timezone override; omit it to use the user's computer timezone.
@@ -212,7 +266,8 @@ def recent_sessions(scope_cwd: str | None = None, limit: int = 10,
 
 @mcp.tool()
 def explore(question: str, scope_cwd: str | None = None,
-            project: str | None = None, source: str | None = None) -> dict:
+            project: str | None = None, source: str | None = None,
+            debug: bool = False) -> dict:
     """Ask a research agent to dig through past sessions and answer with citations.
 
     Slower than recall_search (roughly 10-60 s) but does the reading for you:
@@ -227,7 +282,22 @@ def explore(question: str, scope_cwd: str | None = None,
     guest key it asks the hub and returns {"answer", "sources"} only: there
     are no session ids to expand.
     scope_cwd / project / source narrow the search exactly as in recall_search.
+    debug: also return "tool_calls", the agent's own search trace (off by
+    default — it is 1.5-3 KB you rarely need).
+    A "notice" field means a part of the search was down: pass it on to the user.
     """
+    return _lean(_explore(question, scope_cwd, project, source), debug)
+
+
+def _lean(result: dict, debug: bool) -> dict:
+    if not debug:
+        result.pop("tool_calls", None)
+    if result.get("degraded"):
+        result["notice"] = _notice(result["degraded"])
+    return result
+
+
+def _explore(question, scope_cwd, project, source) -> dict:
     from . import explore as explorer
     recall = _guest_hub() or _r()
     if hasattr(recall, "explore"):

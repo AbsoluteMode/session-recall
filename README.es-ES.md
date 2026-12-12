@@ -610,6 +610,7 @@ retrasado — exactamente el fallo que de otro modo resulta invisible.
 | Síntoma | Causa / siguiente paso |
 |---|---|
 | `recall_search` responde con `degraded` establecido | El proveedor de incrustaciones está inalcanzable — solo se ejecutó la coincidencia literal. Los resultados son reales, pero un fallo no demuestra nada. |
+| `degraded` empieza por `no-rerank` (y la respuesta trae un `notice`) | El reranker no respondió: los resultados son reales, pero el orden es más burdo. La línea `notice` le pide al agente que te lo diga; revisa la dirección o la clave del reranker. |
 | `degraded` dice "embedder changed" | El índice se construyó en otro espacio de incrustaciones. Ejecuta `session-recall index` para reincrustar; hasta entonces la clasificación semántica queda apagada, a propósito. |
 | El indexador registra `HTTP code 403` con un cuerpo HTML | No es tu clave: un WAF está bloqueando tu IP (habitual en salidas de VPN y de centros de datos). El mismo 403 aparece incluso sin clave. Enruta la salida por otro lado o cambia de proveedor. |
 | `Missing dependencies for SOCKS support` | Hay un proxy SOCKS configurado en el entorno, pero `PySocks` no está instalado en ese venv. |

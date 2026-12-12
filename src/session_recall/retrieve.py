@@ -49,6 +49,9 @@ PIECES_PER_TURN = 3
 # sqlite-vec 0.1.9 refuses k > 4096; fts5 has no such limit but a pool is a pool.
 KNN_MAX = 4096
 FTS_MAX = 4096
+# Reciprocal-rank fusion constant for the no-reranker order (the usual 60).
+# WHY: docs/decisions/2026-12-12-loud-degrade-rrf-lean-answers.md
+RRF_K = 60
 _TEMPORAL = re.compile(
     r"(?i)(?<!\w)(последн\w*|сейчас|текущ\w*|актуальн\w*|недавн\w*|свеж\w*|"
     r"сегодня|вчера|на этой неделе|latest|newest|current(?:ly)?|recent(?:ly)?|"
@@ -118,11 +121,30 @@ class SearchResult(list):
         self.degraded = degraded
 
 
+def metadocs_configured() -> bool:
+    """Is the meta-docs feature set up on this machine (metadocs.json present)?
+    The switch for whether its records may rank: moving the config aside turns
+    the feature off end to end, records already in the index included."""
+    from .metadocs import config as md_config
+    try:
+        return md_config.load() is not None
+    except Exception:
+        return False
+
+
+def _join_notes(*notes: "str | None") -> str | None:
+    kept = [n for n in notes if n]
+    return "; ".join(kept) if kept else None
+
+
 class Recall:
-    def __init__(self, store: Store, embedder: Embedder, reranker: "Reranker | None" = None):
+    def __init__(self, store: Store, embedder: Embedder,
+                 reranker: "Reranker | None" = None, metadocs: bool = True):
         self.store = store
         self.embedder = embedder
         self.reranker = reranker
+        # False = meta-docs records never rank (see metadocs_configured).
+        self.metadocs = metadocs
         # Raw-only grep anchors have no chunks row. Keep an in-process hint so
         # the normal grep -> expand/step flow resolves without rescanning the
         # corpus; a streaming fallback below covers process restarts.
@@ -173,6 +195,8 @@ class Recall:
                 c = chunk_by_id.get(cid)
                 if c is None:
                     continue  # deleted mid-search: costs its own slot, not the search
+                if c.source == "metadocs" and not self.metadocs:
+                    continue  # feature switched off: its old records stay out
                 turn = _turn_key(c)
                 seen = pieces.setdefault(turn, set())
                 if c.content_hash in seen:
@@ -285,15 +309,38 @@ class Recall:
                 ranked = self.reranker.rerank(
                     query, [chunk_by_id[cid].text for cid in distinct],
                     top_k=len(distinct))
-            except Exception:
+            except Exception as exc:
+                # Same rule as the embedder above: fall back, but say so. A
+                # swallowed reranker failure looked exactly like a healthy
+                # search with a worse order.
                 ranked = None
+                degraded = _join_notes(degraded, (
+                    f"no-rerank: the reranker did not respond, results are in "
+                    f"the cruder candidate order ({type(exc).__name__}: {exc})"))
 
+        # Rank value the recency bonus rides on when there is no reranker
+        # score; None = keep the plain candidate order.
+        fused_rank: dict[int, float] | None = None
         if ranked is not None:
             scored = [(distinct[idx], score) for idx, score in ranked]
         else:
-            # no reranker: KNN-similarity order; score monotonic in similarity,
-            # metric-agnostic. Keyword-only hits carry None (no distance), not a
-            # fake 0.0 that reads as "irrelevant" at the tool boundary.
+            if knn_ids and fts_ids:
+                # No reranker: fuse the two lists by rank instead of appending
+                # keyword hits after the whole semantic pool, where an exact
+                # identifier (first by words, 200th by meaning) never reached
+                # the page. Normalised so "first in both lists" is 1.0.
+                by_hash: dict[str, float] = {}
+                for ids in (knn_ids, fts_ids):
+                    for rank, cid in enumerate(ids):
+                        h = chunk_by_id[cid].content_hash
+                        by_hash[h] = by_hash.get(h, 0.0) + 1.0 / (RRF_K + rank + 1)
+                top = 2.0 / (RRF_K + 1)
+                fused_rank = {cid: by_hash[chunk_by_id[cid].content_hash] / top
+                              for cid in distinct}
+                distinct.sort(key=lambda cid: fused_rank[cid], reverse=True)  # stable
+            # score stays the KNN similarity, monotonic and metric-agnostic.
+            # Keyword-only hits carry None (no distance), not a fake 0.0 that
+            # reads as "irrelevant" at the tool boundary.
             scored = []
             for cid in distinct:
                 d = dist.get(cid)
@@ -322,10 +369,15 @@ class Recall:
                 ts = chunk_by_id[cid].ts
                 bonus = (RECENCY_WEIGHT * math.exp(-max(0, now - ts) / RECENCY_TAU_S)
                          if ts else 0.0)
-                return score + bonus
-            with_score = [item for item in scored if item[1] is not None]
-            with_score.sort(key=fused, reverse=True)  # stable: ties keep rank order
-            scored = with_score + [item for item in scored if item[1] is None]
+                base = fused_rank[cid] if fused_rank is not None else score
+                return base + bonus
+            if fused_rank is not None:
+                # Fused order: every hit has a rank value, keyword-only too.
+                scored.sort(key=fused, reverse=True)
+            else:
+                with_score = [item for item in scored if item[1] is not None]
+                with_score.sort(key=fused, reverse=True)  # stable: ties keep rank order
+                scored = with_score + [item for item in scored if item[1] is None]
         picked = diversify(scored, k, per_session,
                            key=lambda item: (chunk_by_id[item[0]].source,
                                              chunk_by_id[item[0]].session_id))
@@ -501,7 +553,7 @@ class Recall:
         exact, near, seen = [], [], set()
         for cid in ids:
             c = chunks.get(cid)
-            if c is None:
+            if c is None or (c.source == "metadocs" and not self.metadocs):
                 continue
             key = _turn_key(c)
             if key in seen:
@@ -515,7 +567,7 @@ class Recall:
 
     def grep(self, pattern: str, session_id: str | None = None,
              scope_cwd: str | None = None,
-             source: str | None = None, limit: int = 100,
+             source: str | None = None, limit: int = 20,
              start_ts: int | None = None,
              end_ts: int | None = None,
              project: str | None = None) -> list[Anchor]:

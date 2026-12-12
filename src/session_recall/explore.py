@@ -265,7 +265,7 @@ class _Session:
         head = ""
         if degraded:
             self.degraded = degraded
-            head = ("WARNING: semantic search is degraded (keyword matching only); "
+            head = (f"WARNING: search is degraded ({degraded}); "
                     "a miss is inconclusive, try exact identifiers.\n")
         return head + self._anchors(hits)
 

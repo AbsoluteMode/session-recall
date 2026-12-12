@@ -28,9 +28,12 @@ reconstruct from git logs or memory files when the recall tools can answer.
    come back thin. Preserve the requested `source` filter across search, expansion, stepping,
    recent, and grep calls.
 2. `recall_search` returns `{"anchors": [...], "degraded": null | str}`. A non-null `degraded`
-   means the embedder was unreachable and the hits are literal keyword matches only — search by
-   exact identifiers instead of paraphrases, report the degradation in your brief, and never
-   conclude "no history" from a thin degraded result.
+   means a part of the search did not work, and the answer then carries a `notice` line: put
+   it in your brief so the user learns which part failed. `fts-only` = the embedder was
+   unreachable and the hits are literal keyword matches only — search by exact identifiers
+   instead of paraphrases and never conclude "no history" from a thin degraded result.
+   `no-rerank` = the reranker did not respond — the hits are real but crudely ordered, so read
+   further down the list.
 3. Hits are ranked snippets that may span several sessions AND several *different* sub-issues.
    Work out which hits belong to the SAME task vs adjacent ones.
 4. For the best 1-3 hits, `expand_around(session_id, uuid)` to read the surrounding arc
