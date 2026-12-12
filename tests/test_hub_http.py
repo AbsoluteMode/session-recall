@@ -7,12 +7,11 @@ import json
 import threading
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
 
 import pytest
 
 from session_recall.hub import storage
-from session_recall.hub.app import Hub, make_handler
+from session_recall.hub.app import Hub, HubServer, make_server
 from session_recall.hub.masking import SecretMap
 from session_recall.models import Anchor
 
@@ -38,7 +37,7 @@ def hub(tmp_path):
 
 @pytest.fixture
 def server(hub):
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(hub))
+    httpd = make_server(hub)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}"
     httpd.shutdown()
@@ -147,9 +146,34 @@ def test_two_pushes_from_one_member_at_once_never_get_a_500(server, hub):
         t.start()
     for t in threads:
         t.join()
-    assert sorted(set(codes)) == [200]
+    assert codes == [200] * len(paths)
     assert post(server, "/v1/ingest/manifest", {}, key=key)[1] == {
         "files": {rel: 5 for rel in paths}}
+
+
+def test_hub_serve_uses_hub_server_with_large_backlog(tmp_path, monkeypatch):
+    """Production `hub serve` must use HubServer (backlog >> TCPServer's 5),
+    not bare ThreadingHTTPServer whose 5-slot listen queue resets bursts."""
+    from session_recall.hub import cli as hub_cli
+
+    created = []
+    real_make_server = make_server
+
+    def spy_make_server(hub, host="127.0.0.1", port=0):
+        srv = real_make_server(hub, host, port)
+        created.append(srv)
+        monkeypatch.setattr(srv, "serve_forever", lambda: None)
+        return srv
+
+    monkeypatch.setattr("session_recall.hub.app.make_server", spy_make_server)
+    rc = hub_cli.run(type("Args", (), {
+        "hub_cmd": "serve", "dir": str(tmp_path / "hub"),
+        "host": "127.0.0.1", "port": 0,
+    })())
+    assert rc == 0
+    assert len(created) == 1
+    assert isinstance(created[0], HubServer)
+    assert created[0].request_queue_size >= 64
 
 
 def test_gzipped_bodies_are_accepted(server, hub):
