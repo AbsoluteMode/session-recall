@@ -38,6 +38,11 @@ class IndexBusyError(RuntimeError):
     """Another writer held the database lock longer than `busy_timeout`."""
 
 
+# Active driver's OperationalError: on macOS `pysqlite3` replaces stdlib
+# `sqlite3`, and `pysqlite3.OperationalError` is not a subclass of stdlib's.
+DBOperationalError = sqlite3.OperationalError
+
+
 def fts_match(query: str) -> str:
     """FTS5 MATCH expression for a natural-language query.
 
@@ -72,8 +77,7 @@ class Store:
 
         The same applies locally: the MCP server and `share serve`/`notify`
         stay open for days alongside `session-recall index`, so they open
-        read-only too, while writers enable WAL mode so readers and the
-        indexer do not block each other.
+        read-only too, with `busy_timeout` to ride out short writes.
         WHY: docs/decisions/2026-12-12-local-mcp-read-only.md
 
         `shared` lets the connection move between threads. The hub serves
@@ -91,9 +95,21 @@ class Store:
                 raise FileNotFoundError(
                     f"index at {path} does not exist yet: "
                     "run `session-recall index` to build it.")
-            uri_path = str(path).replace("?", "%3F").replace("#", "%23")
-            self.db = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True,
-                                      check_same_thread=not shared)
+            uri_path = (
+                str(path)
+                .replace("%", "%25")
+                .replace("?", "%3F")
+                .replace("#", "%23")
+            )
+            try:
+                self.db = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True,
+                                          check_same_thread=not shared)
+            except sqlite3.OperationalError as exc:
+                if not path.exists():
+                    raise FileNotFoundError(
+                        f"index at {path} does not exist yet: "
+                        "run `session-recall index` to build it.") from exc
+                raise RuntimeError(f"cannot open index at {path}: {exc}") from exc
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             self.db = sqlite3.connect(str(path), check_same_thread=not shared)
@@ -106,9 +122,20 @@ class Store:
                 self._assert_dim_matches(path)
                 self._assert_schema_ready(path)
             else:
-                self.db.execute("PRAGMA journal_mode=WAL")
                 self._schema()
                 self._assert_dim_matches(path)
+        except sqlite3.OperationalError as exc:
+            self.db.close()
+            msg = str(exc).lower()
+            if "locked" in msg or "busy" in msg:
+                raise IndexBusyError(
+                    f"index at {path} is locked by another writer "
+                    f"(waited {int(timeout)} ms); retry shortly") from exc
+            if read_only and not path.exists():
+                raise FileNotFoundError(
+                    f"index at {path} does not exist yet: "
+                    "run `session-recall index` to build it.") from exc
+            raise
         except BaseException:
             self.db.close()
             raise

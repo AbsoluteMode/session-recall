@@ -1,16 +1,17 @@
 # src/session_recall/server.py
 import os
+import sqlite3
 import time
 from dataclasses import asdict
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from .config import DB_PATH
 from .store import (
+    DBOperationalError,
     DEFAULT_READ_BUSY_TIMEOUT_MS,
     IndexBusyError,
     SchemaOutdatedError,
     Store,
-    sqlite3,
 )
 from .embed import make_embedder
 from .rerank import make_reranker
@@ -51,13 +52,12 @@ TURN_CHARS = 2000
 
 def _notice(degraded: str | None) -> str | None:
     """The line the calling model is told to pass on. `degraded` alone was easy
-    to read past: the user learned that the embedder or reranker was down only
-    when results got worse."""
+    to read past: the user learned that recall was degraded only when results
+    got worse."""
     if not degraded:
         return None
     return ("TELL THE USER in your reply: session-recall is running degraded — "
-            "name which part did not work (embedder or reranker) from this note: "
-            + degraded)
+            "state the reason from this note: " + degraded)
 
 
 def _turns(turns, full: bool) -> list[dict]:
@@ -126,6 +126,9 @@ def _close_recall(recall) -> None:
             pass
 
 
+_SQLITE_OP_ERRORS = (sqlite3.OperationalError, DBOperationalError)
+
+
 def _translate_db_error(exc: Exception) -> Exception:
     msg = str(exc).lower()
     if "locked" in msg or "busy" in msg:
@@ -133,6 +136,15 @@ def _translate_db_error(exc: Exception) -> Exception:
             f"index at {DB_PATH} is locked by another writer "
             f"(waited {BUSY_TIMEOUT_MS} ms); retry shortly")
     return exc
+
+
+def _call(method: str, *args, **kwargs):
+    """Run one read method on the active recall handle, translating SQLite lock
+    timeouts into IndexBusyError in one place."""
+    try:
+        return getattr(_r(), method)(*args, **kwargs)
+    except _SQLITE_OP_ERRORS as exc:
+        raise _translate_db_error(exc) from exc
 
 
 def build_recall():
@@ -157,7 +169,7 @@ def build_recall():
         store = Store(DB_PATH, read_only=True, busy_timeout_ms=BUSY_TIMEOUT_MS)
     except FileNotFoundError:
         return _EmptyRecall(DB_PATH)
-    except sqlite3.OperationalError as exc:
+    except _SQLITE_OP_ERRORS as exc:
         if not Path(DB_PATH).exists():
             return _EmptyRecall(DB_PATH)
         raise _translate_db_error(exc) from exc
@@ -264,14 +276,11 @@ def recall_search(query: str, k: int = 10, scope_cwd: str | None = None,
     """
     start_ts, end_ts = date_range_to_epoch(
         start_date, end_date, timezone, on_date=on_date)
-    try:
-        hits = _r().recall_search(
-            query, k=k, scope_cwd=scope_cwd, source=source,
-            start_ts=start_ts, end_ts=end_ts, project=project,
-            per_session=per_session, include_summaries=include_summaries,
-            recent_first=recent_first)
-    except sqlite3.OperationalError as exc:
-        raise _translate_db_error(exc) from exc
+    hits = _call(
+        "recall_search", query, k=k, scope_cwd=scope_cwd, source=source,
+        start_ts=start_ts, end_ts=end_ts, project=project,
+        per_session=per_session, include_summaries=include_summaries,
+        recent_first=recent_first)
     degraded = getattr(hits, "degraded", None)
     out = {"anchors": [_adict(a) for a in hits], "degraded": degraded}
     if degraded:
@@ -288,12 +297,8 @@ def expand_around(session_id: str, uuid: str, before: int = 2, after: int = 2,
     much was left out; pass full=true only when you need a whole long turn
     (prefer before=0, after=0 with it — a compacted-session recap can be 70 KB).
     """
-    try:
-        turns = _r().expand_around(
-            session_id, uuid, before, after, source=source)
-    except sqlite3.OperationalError as exc:
-        raise _translate_db_error(exc) from exc
-    return _turns(turns, full)
+    return _turns(_call(
+        "expand_around", session_id, uuid, before, after, source=source), full)
 
 
 @mcp.tool()
@@ -305,12 +310,8 @@ def step(session_id: str, uuid: str, direction: str, count: int = 1,
     not a run of turns — use expand_around for a window. The turn is cut to
     2000 characters unless full=true.
     """
-    try:
-        turns = _r().step(
-            session_id, uuid, direction, count, source=source)
-    except sqlite3.OperationalError as exc:
-        raise _translate_db_error(exc) from exc
-    return _turns(turns, full)
+    return _turns(_call(
+        "step", session_id, uuid, direction, count, source=source), full)
 
 
 @mcp.tool()
@@ -339,13 +340,9 @@ def grep(pattern: str, session_id: str | None = None, scope_cwd: str | None = No
     """
     start_ts, end_ts = date_range_to_epoch(
         start_date, end_date, timezone, on_date=on_date)
-    try:
-        hits = _r().grep(
-            pattern, session_id, scope_cwd=scope_cwd, source=source, limit=limit,
-            start_ts=start_ts, end_ts=end_ts, project=project)
-    except sqlite3.OperationalError as exc:
-        raise _translate_db_error(exc) from exc
-    return [_adict(a) for a in hits]
+    return [_adict(a) for a in _call(
+        "grep", pattern, session_id, scope_cwd=scope_cwd, source=source,
+        limit=limit, start_ts=start_ts, end_ts=end_ts, project=project)]
 
 
 @mcp.tool()
@@ -380,12 +377,9 @@ def recent_sessions(scope_cwd: str | None = None, limit: int = 10,
     """
     start_ts, end_ts = date_range_to_epoch(
         start_date, end_date, timezone, on_date=on_date)
-    try:
-        return _r().recent_sessions(
-            scope_cwd=scope_cwd, limit=limit, source=source,
-            start_ts=start_ts, end_ts=end_ts, project=project)
-    except sqlite3.OperationalError as exc:
-        raise _translate_db_error(exc) from exc
+    return _call(
+        "recent_sessions", scope_cwd=scope_cwd, limit=limit, source=source,
+        start_ts=start_ts, end_ts=end_ts, project=project)
 
 
 @mcp.tool()
@@ -427,7 +421,7 @@ def _explore(question, scope_cwd, project, source) -> dict:
         recall = _guest_hub() or _r()
     except (SchemaOutdatedError, IndexBusyError, RuntimeError) as failure:
         return {"error": str(failure)}
-    except sqlite3.OperationalError as failure:
+    except _SQLITE_OP_ERRORS as failure:
         return {"error": str(_translate_db_error(failure))}
     if hasattr(recall, "explore"):
         from .hub.client import HubError
@@ -445,7 +439,7 @@ def _explore(question, scope_cwd, project, source) -> dict:
                                 project=project, source=source)
     except (explorer.ExploreError, SchemaOutdatedError, IndexBusyError) as failure:
         return {"error": str(failure)}
-    except sqlite3.OperationalError as failure:
+    except _SQLITE_OP_ERRORS as failure:
         return {"error": str(_translate_db_error(failure))}
 
 

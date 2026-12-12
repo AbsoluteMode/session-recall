@@ -93,6 +93,7 @@ def test_local_mcp_server_cannot_write_and_sees_indexer_updates(tmp_path, monkey
 
     db_path = tmp_path / "index.db"
     writer = Store(db_path)
+    assert writer.db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
     assert index_corpus(writer, FakeEmbedder(), projects) > 0
     writer.close()
 
@@ -246,6 +247,7 @@ def test_mcp_server_when_db_does_not_exist_yet_and_appears_later(tmp_path, monke
         assert res["anchors"] == []
         assert res["degraded"] and "session-recall index" in res["degraded"]
         assert "notice" in res
+        assert "embedder or reranker" not in res["notice"]
         assert server.recent_sessions() == []
         assert server.grep("anything") == []
         assert server.expand_around("s1", "u1") == []
@@ -346,10 +348,9 @@ def test_read_only_store_and_mcp_reject_old_or_empty_file_schema_clearly(tmp_pat
 
 
 def test_mcp_server_reports_clean_error_when_locked_past_busy_timeout(tmp_path, monkeypatch):
-    """In WAL mode a normal write transaction does not block the read-only MCP
-    server; if a writer DOES hold an exclusive lock past busy_timeout (e.g. a
-    legacy DELETE-mode DB before the next index run, or an exclusive lock), MCP
-    must fail cleanly with IndexBusyError (not hang) and recover once released."""
+    """In DELETE journal mode, if a writer holds BEGIN EXCLUSIVE longer than
+    busy_timeout, MCP must fail cleanly with IndexBusyError (not hang) and
+    recover immediately once the lock is released."""
     from session_recall.store import IndexBusyError
 
     projects = tmp_path / "projects"
@@ -361,28 +362,15 @@ def test_mcp_server_reports_clean_error_when_locked_past_busy_timeout(tmp_path, 
     )
     db_path = tmp_path / "locked.db"
     w = Store(db_path)
+    assert w.db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
     index_corpus(w, FakeEmbedder(), projects)
     w.close()
 
     _configure_local_server(monkeypatch, db_path, tmp_path / "data")
     monkeypatch.setattr(server, "BUSY_TIMEOUT_MS", 100)
 
-    # First verify WAL mode allows reads while a writer holds an active write tx.
-    wal_writer = sr_sqlite3.connect(str(db_path), isolation_level=None)
-    try:
-        wal_writer.execute("BEGIN IMMEDIATE")
-        assert server.recall_search("lock test")["anchors"]
-    finally:
-        wal_writer.execute("ROLLBACK")
-        wal_writer.close()
-        _cleanup_server_recall()
-
-    # Now switch DB to rollback-journal DELETE mode (like an existing local DB
-    # before its first WAL upgrade) and hold BEGIN EXCLUSIVE past busy_timeout.
     locker = sr_sqlite3.connect(str(db_path), isolation_level=None)
     try:
-        assert locker.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower() == "delete"
-
         # Case A: lock held during first open.
         locker.execute("BEGIN EXCLUSIVE")
         with pytest.raises(IndexBusyError, match="locked"):
@@ -616,3 +604,81 @@ def test_hub_mode_build_recall_stays_remote_and_untouched(tmp_path, monkeypatch)
     built = server.build_recall()
     assert isinstance(built, RemoteRecall)
     assert not (tmp_path / "never-touched.db").exists()
+
+
+def test_cli_index_crash_mid_file_does_not_commit_partial_chunks(tmp_path, monkeypatch):
+    """If `session-recall index` aborts mid-file (after inserting some chunks
+    but before its per-file commit), cli.py must NOT commit the half-written
+    transaction on exit; a subsequent `index` must cleanly index the file."""
+    projects = tmp_path / "projects"
+    _write_claude_session(
+        projects, "-Users-me-proj", "two_turns.jsonl",
+        session_id="s-half", uuid_prefix="h",
+        user_text="first chunk before crash",
+        assistant_text="second chunk triggers crash",
+    )
+    db_path = tmp_path / "crash.db"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "CLAUDE_PROJECTS", projects)
+    monkeypatch.setattr(config, "CODEX_SESSIONS", tmp_path / "no-codex")
+    monkeypatch.setattr(config, "CODEX_ARCHIVED_SESSIONS", tmp_path / "no-codex-arch")
+    monkeypatch.setattr(config, "CURSOR_DB", tmp_path / "no-cursor")
+    monkeypatch.setattr(cli, "make_embedder", lambda: FakeEmbedder())
+
+    real_add = Store.add
+    calls = {"n": 0}
+
+    def crash_on_second_chunk(self, chunk, embedding):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise KeyboardInterrupt("simulated abort mid-file")
+        return real_add(self, chunk, embedding)
+
+    monkeypatch.setattr(Store, "add", crash_on_second_chunk)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["index"])
+
+    # Nothing from the aborted file may be committed to disk.
+    inspect_store = Store(db_path, read_only=True)
+    try:
+        assert inspect_store.db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 0
+        assert inspect_store.db.execute("SELECT COUNT(*) FROM vec_chunks").fetchone()[0] == 0
+        assert inspect_store.db.execute("SELECT COUNT(*) FROM indexed_files").fetchone()[0] == 0
+    finally:
+        inspect_store.close()
+
+    # Re-running `index` cleanly indexes the entire file.
+    monkeypatch.setattr(Store, "add", real_add)
+    assert cli.main(["index"]) == 0
+    check = Store(db_path, read_only=True)
+    try:
+        assert check.db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 2
+        assert check.db.execute("SELECT COUNT(*) FROM vec_chunks").fetchone()[0] == 2
+        assert check.db.execute("SELECT COUNT(*) FROM indexed_files").fetchone()[0] == 1
+    finally:
+        check.close()
+
+
+def test_read_only_store_escapes_percent_question_and_hash_in_uri(tmp_path):
+    """`%` must be escaped before `?` and `#` in SQLite URIs, otherwise a path
+    containing `%20` decodes to a space and opens the wrong file."""
+    decoy = tmp_path / "dir with space" / "index.db"
+    target = tmp_path / "dir%20with?special#chars" / "index.db"
+
+    w_decoy = Store(decoy)
+    w_decoy.set_meta("which", "decoy")
+    w_decoy.commit()
+    w_decoy.close()
+
+    w_target = Store(target)
+    w_target.set_meta("which", "target")
+    w_target.commit()
+    w_target.close()
+
+    ro = Store(target, read_only=True)
+    try:
+        assert ro.get_meta("which") == "target"
+    finally:
+        ro.close()
+

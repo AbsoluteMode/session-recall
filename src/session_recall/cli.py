@@ -2,7 +2,7 @@ import argparse
 import sys
 from pathlib import Path
 from . import config
-from .store import SchemaOutdatedError, Store, corpus_summary, sqlite3 as _sqlite3
+from .store import Store, corpus_summary
 from .embed import make_embedder
 from .rerank import make_reranker
 from .index import index_corpus
@@ -170,14 +170,15 @@ def main(argv=None):
         # Read-only commands never take a write handle or create an empty DB.
         # WHY: docs/decisions/2026-12-12-local-mcp-read-only.md
         store = Store(config.DB_PATH, read_only=read_only)
-    except (FileNotFoundError, SchemaOutdatedError, RuntimeError, _sqlite3.OperationalError) as exc:
+    except (FileNotFoundError, RuntimeError) as exc:
         print(f"session-recall: {exc}", file=sys.stderr)
         return 1
     exit_code = 0
+    failed = False
     try:
         if args.cmd == "health":
-            return _run_health(store)
-        if args.cmd == "index":
+            exit_code = _run_health(store)
+        elif args.cmd == "index":
             claude_root = config.CLAUDE_PROJECTS if args.source in {"all", "claude"} else None
             codex_roots = ((config.CODEX_SESSIONS, config.CODEX_ARCHIVED_SESSIONS)
                            if args.source in {"all", "codex"} else ())
@@ -248,8 +249,15 @@ def main(argv=None):
                 print(f"{a.source} {a.session_id} {a.uuid} [{a.role}] {a.snippet}")
         elif args.cmd == "prune":
             print(f"pruned {store.prune_deleted(source=args.source)} deleted transcript(s)")
+    except BaseException:
+        failed = True
+        if not store.read_only:
+            store.rollback()
+        store.db.close()
+        raise
     finally:
-        store.close()
+        if not failed:
+            store.close()
     return exit_code
 
 
