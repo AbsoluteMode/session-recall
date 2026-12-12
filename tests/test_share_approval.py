@@ -539,3 +539,57 @@ def test_expired_candidate_cannot_be_approved_via_preview(world):
     assert load_candidate(world["sdir"], cand.id).status == "expired"
     assert world["transport"].fetch_mail(world["egor"].address) == []
     assert any("not approved" in m["text"] for m in api.sent)
+
+
+def test_unknown_slash_commands_never_decline_and_leave_pending(world):
+    """Typos or unknown slash commands (/ko, /help, /OK, /nope) reply with
+    usage and keep the candidate pending so the owner can still approve it."""
+    api = TelegramFakeApi()
+    loop = _loop(world, api)
+    world["transport"].post_mail(
+        world["maxim"].address,
+        make_request(world["egor"], world["maxim"].public_bundle(), "how?"))
+    loop.tick()
+    preview_msg = api.sent[0]
+    version = _extract_ok_version(preview_msg["text"])
+    cand = approval.list_pending(world["sdir"])[0]
+
+    for idx, bad_cmd in enumerate(
+            (f"/ko {version}", "/help", f"/OK {version}", "/nope"), start=1):
+        api.owner_replies(bad_cmd, preview_msg, update_id=idx)
+    loop.tick()
+
+    assert load_candidate(world["sdir"], cand.id).status == "pending"
+    assert world["transport"].fetch_mail(world["egor"].address) == []
+    usage_replies = [m for m in api.sent[1:] if m["text"].startswith("usage:")]
+    assert len(usage_replies) == 4
+
+    # Candidate is still pending and can be approved normally
+    api.owner_replies(f"/ok {version}", preview_msg, update_id=10)
+    loop.tick()
+    assert load_candidate(world["sdir"], cand.id).status == "sent"
+    assert len(world["transport"].fetch_mail(world["egor"].address)) == 1
+
+
+def test_no_without_reason_and_with_reason(world):
+    api = TelegramFakeApi()
+    loop = _loop(world, api)
+    world["transport"].post_mail(
+        world["maxim"].address,
+        make_request(world["egor"], world["maxim"].public_bundle(), "q1?"))
+    world["transport"].post_mail(
+        world["maxim"].address,
+        make_request(world["egor"], world["maxim"].public_bundle(), "q2?"))
+    loop.tick()
+    p1, p2 = api.sent[0], api.sent[1]
+
+    api.owner_replies("/no", p1, update_id=1)
+    api.owner_replies("/no не сейчас", p2, update_id=2)
+    loop.tick()
+
+    inbox = world["transport"].fetch_mail(world["egor"].address)
+    assert len(inbox) == 2
+    es = ShareState(world["edir"] / "state.json")
+    bodies = [open_incoming(world["egor"], world["egor_trust"], es, m).body["text"]
+              for m in inbox]
+    assert set(bodies) == {"(declined)", "(declined) не сейчас"}

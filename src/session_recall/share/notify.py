@@ -87,8 +87,9 @@ class NotifyLoop:
             return self._say(f"sent to {cand.peer_name}" if ok else
                              "not sent: thread closed or peer revoked", reply_to=mid)
 
-        if text.startswith("/ok"):
-            parts = text.split()
+        parts = text.split()
+        cmd = parts[0]
+        if cmd == "/ok":
             if len(parts) != 2:
                 return self._say(_USAGE, reply_to=mid)
             # …while the TYPED hash is compared against BOTH the quoted preview
@@ -102,12 +103,17 @@ class NotifyLoop:
                     f"not approved: version mismatch or not pending "
                     f"(review: session-recall share show {cand_id})", reply_to=mid)
             self._say(f"approved {cand_id} v{cand.version} — sending", reply_to=mid)
-        else:
+        elif cmd == "/no":
             reason = text[3:].strip()
             cand = approval.reject(self.share_dir, cand_id, reason)
             if cand is None:
                 return self._say(f"nothing pending under {cand_id}", reply_to=mid)
             self._say(f"declined {cand_id}", reply_to=mid)
+        else:
+            # Unknown slash command or typo (e.g. /ko, /help, /OK) must never
+            # trigger an irreversible decline.
+            # WHY: docs/decisions/2026-12-12-share-approval-and-live-revoke.md
+            return self._say(_USAGE, reply_to=mid)
 
     def tick(self, now: float | None = None) -> dict:
         stats = {"previews": 0, "handled": 0, "sent": 0, "expired": 0}

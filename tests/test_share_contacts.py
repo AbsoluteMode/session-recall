@@ -9,6 +9,7 @@ unrelated islands instead of a social graph, and revoking closes the channel
 itself. Pause: a brake the owner can pull without unpairing anyone."""
 
 from dataclasses import dataclass
+import json
 import os
 import subprocess
 import sys
@@ -405,3 +406,108 @@ def test_corrupt_trust_file_is_not_clobbered_by_write(world):
     with pytest.raises((ValueError, TypeError)):
         world["trust"].set_paused(True)
     assert world["trust"].path.read_bytes() == broken
+
+
+def test_unknown_peer_fields_from_newer_version_are_ignored(world):
+    """A trust.json written by a newer version with extra peer fields must not
+    wedge the daemon into permanent pause."""
+    egor = _enroll(world["trust"], world["egor"], "egor")
+    raw = json.loads(world["trust"].path.read_text())
+    raw["peers"][0]["future_field"] = {"added_in": "v2"}
+    world["trust"].path.write_text(json.dumps(raw))
+
+    assert world["trust"].paused is False
+    loaded = world["trust"].get_by_address(egor.address)
+    assert loaded is not None and loaded.petname == "egor"
+
+
+def test_corrupt_trust_file_warns_once_on_stderr_until_recovered(world, capsys):
+    egor = _enroll(world["trust"], world["egor"], "egor")
+    good = world["trust"].path.read_bytes()
+    world["trust"].path.write_bytes(b'{"peers": [broken')
+
+    # Multiple reads while corrupt emit exactly one stderr warning (no spam)
+    assert world["trust"].paused is True
+    assert world["trust"].peers() == []
+    assert world["trust"].get_by_address(egor.address) is None
+    err1 = capsys.readouterr().err
+    lines1 = [line for line in err1.splitlines() if line.strip()]
+    assert len(lines1) == 1
+    assert "trust.json" in lines1[0]
+
+    # Still corrupt: quiet on subsequent ticks
+    assert world["trust"].paused is True
+    assert world["trust"].peers() == []
+    assert capsys.readouterr().err == ""
+
+    # Recovering resets the latch so a future corruption warns once again
+    world["trust"].path.write_bytes(good)
+    assert world["trust"].paused is False
+    world["trust"].path.write_bytes(b"[]")
+    assert world["trust"].paused is True
+    err2 = capsys.readouterr().err
+    assert len([line for line in err2.splitlines() if line.strip()]) == 1
+
+
+def test_trust_module_works_without_fcntl_using_msvcrt(tmp_path):
+    """On Windows there is no `fcntl`: importing share.trust and running
+    mutations must work via `msvcrt.locking`, waiting on contention instead of
+    failing immediately, and locking byte 0 of a non-empty lock file."""
+    trust_path = tmp_path / "trust.json"
+    script = """
+import os, sys, types
+from pathlib import Path
+
+events = []
+busy = {"remaining": 1}
+fake_msvcrt = types.ModuleType("msvcrt")
+fake_msvcrt.LK_LOCK = 1
+fake_msvcrt.LK_NBLCK = 2
+fake_msvcrt.LK_UNLCK = 0
+
+def fake_locking(fd, mode, nbytes):
+    pos = os.lseek(fd, 0, os.SEEK_CUR)
+    size = os.fstat(fd).st_size
+    assert pos == 0, f"expected seek(0) before locking, got {pos}"
+    assert nbytes >= 1 and size >= nbytes, f"lock file must be non-empty (size={size}, nbytes={nbytes})"
+    if mode in (fake_msvcrt.LK_NBLCK, fake_msvcrt.LK_LOCK):
+        if busy["remaining"] > 0:
+            busy["remaining"] -= 1
+            raise OSError("simulated Windows lock contention")
+        events.append(("lock", mode, nbytes))
+    elif mode == fake_msvcrt.LK_UNLCK:
+        events.append(("unlock", mode, nbytes))
+    else:
+        raise AssertionError(f"unexpected lock mode: {mode}")
+
+fake_msvcrt.locking = fake_locking
+sys.modules["fcntl"] = None
+sys.modules["msvcrt"] = fake_msvcrt
+
+from session_recall.share.trust import Peer, TrustStore
+
+ts = TrustStore(Path(sys.argv[1]))
+peer = Peer(name="egor", address="addr-1", sign_pk="sp", box_pk="bp", petname="egor")
+ts.add(peer)
+ts.allow_project("alpha", peer)
+ts.set_paused(True)
+assert ts.paused is True
+ts.revoke("egor")
+assert ts.peers() == []
+assert ts.peers(include_revoked=True)[0].revoked is True
+assert busy["remaining"] == 0, "contention retry was not exercised"
+assert len([e for e in events if e[0] == "lock"]) == 4
+assert len([e for e in events if e[0] == "unlock"]) == 4
+"""
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(trust_path)],
+        env=env, capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+    final = TrustStore(trust_path)
+    assert final.paused is True
+    assert final.peers() == []
+    revoked = final.peers(include_revoked=True)
+    assert len(revoked) == 1 and revoked[0].revoked is True
+    assert revoked[0].projects == ["alpha"]

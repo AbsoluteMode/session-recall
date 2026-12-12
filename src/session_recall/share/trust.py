@@ -29,16 +29,31 @@ mode is stored per peer but v1 enforces `accept` everywhere: the bypass ramp
 """
 
 import contextlib
-import fcntl
 import json
 import os
 import secrets
 import stat
+import sys
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, fields, asdict
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None
+
 TRUST_FILE = "trust.json"
+_WIN_LOCK_TIMEOUT_S = 15.0
+
+
+class TrustStoreError(ValueError):
+    """Raised when trust.json exists on disk but cannot be parsed safely."""
 
 
 @dataclass
@@ -66,6 +81,9 @@ class _State:
     paused: bool = False
 
 
+_PEER_FIELDS = frozenset(f.name for f in fields(Peer))
+
+
 def _parse_state(data: bytes) -> _State:
     raw = json.loads(data.decode("utf-8"))
     if not isinstance(raw, dict):
@@ -82,7 +100,9 @@ def _parse_state(data: bytes) -> _State:
     for item in peers_raw:
         if not isinstance(item, dict):
             raise ValueError("peer entry must be an object")
-        peer = Peer(**item)
+        # Ignore unknown fields from newer versions so upgrades/rollbacks do
+        # not wedge the daemon; required fields and types are still checked.
+        peer = Peer(**{k: v for k, v in item.items() if k in _PEER_FIELDS})
         if (not isinstance(peer.name, str)
                 or not isinstance(peer.address, str)
                 or not isinstance(peer.sign_pk, str)
@@ -96,28 +116,73 @@ def _parse_state(data: bytes) -> _State:
                   paused=paused_raw)
 
 
+def _acquire_lock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    if msvcrt is not None:
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\0")
+        mode = getattr(msvcrt, "LK_NBLCK", getattr(msvcrt, "LK_LOCK", 1))
+        deadline = time.monotonic() + _WIN_LOCK_TIMEOUT_S
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, mode, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+
+def _release_lock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
 class TrustStore:
     def __init__(self, path: Path):
         self.path = path
         self._state = _State()
-        self._reload()
+        self._corrupt_reported = False
 
     def _load_strict(self) -> _State:
         try:
             data = self.path.read_bytes()
         except FileNotFoundError:
             return _State()
-        return _parse_state(data)
+        except OSError as exc:
+            raise TrustStoreError(
+                f"cannot read trust store {self.path}: {exc}") from exc
+        try:
+            return _parse_state(data)
+        except (ValueError, TypeError, KeyError, UnicodeDecodeError) as exc:
+            raise TrustStoreError(
+                f"cannot read trust store {self.path}: {exc}") from exc
 
     def _reload(self) -> _State:
         """Re-read trust.json on every access so revoke/pause from another
         process takes effect immediately without restarting serve/notify.
-        On any corruption or unreadable state, fail closed (no peers, paused).
+        On any corruption or unreadable state, fail closed (no peers, paused)
+        and warn once on stderr without spamming every poll.
         # WHY: docs/decisions/2026-12-12-share-approval-and-live-revoke.md
         """
         try:
             self._state = self._load_strict()
-        except (ValueError, TypeError, KeyError, OSError, UnicodeDecodeError):
+            self._corrupt_reported = False
+        except TrustStoreError as exc:
+            if not self._corrupt_reported:
+                print(
+                    f"session-recall: {exc} — pausing share and denying access "
+                    "until fixed",
+                    file=sys.stderr,
+                )
+                self._corrupt_reported = True
             self._state = _State(paused=True)
         return self._state
 
@@ -125,16 +190,16 @@ class TrustStore:
     def _locked(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.path.parent / f".{self.path.name}.lock"
-        fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT,
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT,
                      stat.S_IRUSR | stat.S_IWUSR)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
+            _acquire_lock(fd)
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                yield
             finally:
-                os.close(fd)
+                _release_lock(fd)
+        finally:
+            os.close(fd)
 
     def _save(self) -> None:
         """Atomic + 0600 + unique temp file: a half-written trust store must

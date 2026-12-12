@@ -114,3 +114,27 @@ def test_no_transport_hint_says_what_to_set(homes, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "no transport configured" in out
     assert "SESSION_RECALL_RELAY_URL" in out
+
+
+def test_cli_mutations_on_corrupt_trust_file_fail_cleanly(homes, tmp_path, capsys):
+    """Running share revoke/pause/resume/allow against a corrupt trust.json
+    must print a clear error, exit non-zero, and leave the file untouched."""
+    homes("maxim")
+    assert _run(["share", "init", "maxim"]) == 0
+    capsys.readouterr()
+
+    trust_path = tmp_path / "maxim" / "share" / "trust.json"
+    broken = b'{"peers": [{"name": "egor"'
+    trust_path.write_bytes(broken)
+
+    for argv in (
+        ["share", "revoke", "egor"],
+        ["share", "pause"],
+        ["share", "resume"],
+        ["share", "allow", "proj", "--to", "all"],
+    ):
+        rc = _run(argv)
+        captured = capsys.readouterr()
+        assert rc == 1, f"{argv} returned {rc}"
+        assert "trust.json" in (captured.err + captured.out)
+        assert trust_path.read_bytes() == broken
