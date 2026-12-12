@@ -20,6 +20,22 @@ _COLS = ["session_id", "uuid", "role", "text", "project", "cwd",
          "turn_index", "content_hash", "source"]
 _INT_COLS = {"ts", "byte_offset", "byte_len", "turn_index"}
 _EDGE_PUNCT = "\"'`«»“”‘’()[]{}<>.,;:!?…"
+_REQUIRED_READ_TABLES = (
+    "chunks", "vec_chunks", "fts_chunks", "indexed_files",
+    "meta", "session_repos", "session_info",
+)
+DEFAULT_READ_BUSY_TIMEOUT_MS = 10_000
+DEFAULT_WRITE_BUSY_TIMEOUT_MS = 30_000
+
+
+class SchemaOutdatedError(RuntimeError):
+    """The index exists on disk, but is empty or missing tables/columns from a
+    newer version. A read-only handle cannot migrate it — the user must run
+    `session-recall index`."""
+
+
+class IndexBusyError(RuntimeError):
+    """Another writer held the database lock longer than `busy_timeout`."""
 
 
 def fts_match(query: str) -> str:
@@ -42,7 +58,8 @@ def fts_match(query: str) -> str:
 
 
 class Store:
-    def __init__(self, db_path: Path, read_only: bool = False, shared: bool = False):
+    def __init__(self, db_path: Path, read_only: bool = False, shared: bool = False,
+                 busy_timeout_ms: int | None = None):
         """`read_only` opens the index for search only.
 
         A hub runs two processes against one database: the HTTP service reads,
@@ -53,21 +70,85 @@ class Store:
         read-only connection cannot take part in that: one writer, many
         readers, which is what SQLite is actually good at.
 
+        The same applies locally: the MCP server and `share serve`/`notify`
+        stay open for days alongside `session-recall index`, so they open
+        read-only too, while writers enable WAL mode so readers and the
+        indexer do not block each other.
+        WHY: docs/decisions/2026-12-12-local-mcp-read-only.md
+
         `shared` lets the connection move between threads. The hub serves
         each request on a new thread and keeps Stores in a pool, so one is
         used by many threads over its life — never by two at once."""
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        path = Path(db_path)
+        self.db_path = path
+        self.read_only = read_only
+        timeout = (
+            busy_timeout_ms if busy_timeout_ms is not None else
+            (DEFAULT_READ_BUSY_TIMEOUT_MS if read_only else DEFAULT_WRITE_BUSY_TIMEOUT_MS)
+        )
         if read_only:
-            self.db = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True,
+            if not path.exists():
+                raise FileNotFoundError(
+                    f"index at {path} does not exist yet: "
+                    "run `session-recall index` to build it.")
+            uri_path = str(path).replace("?", "%3F").replace("#", "%23")
+            self.db = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True,
                                       check_same_thread=not shared)
         else:
-            self.db = sqlite3.connect(str(db_path), check_same_thread=not shared)
-        self.db.enable_load_extension(True)
-        sqlite_vec.load(self.db)
-        self.db.enable_load_extension(False)
-        if not read_only:
-            self._schema()
-        self._assert_dim_matches(db_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(str(path), check_same_thread=not shared)
+        try:
+            self.db.execute(f"PRAGMA busy_timeout={int(timeout)}")
+            self.db.enable_load_extension(True)
+            sqlite_vec.load(self.db)
+            self.db.enable_load_extension(False)
+            if read_only:
+                self._assert_dim_matches(path)
+                self._assert_schema_ready(path)
+            else:
+                self.db.execute("PRAGMA journal_mode=WAL")
+                self._schema()
+                self._assert_dim_matches(path)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _assert_schema_ready(self, db_path: Path) -> None:
+        """A read-only handle cannot run CREATE/ALTER migrations. Check upfront
+        that every table and column read queries depend on exists, so an empty
+        or older-version database fails with a clear next step instead of a
+        mid-query sqlite OperationalError."""
+        tables = {
+            row[0] for row in self.db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if not tables:
+            raise SchemaOutdatedError(
+                f"index at {db_path} is empty (no tables yet): "
+                "run `session-recall index` to build it.")
+        missing_tables = [t for t in _REQUIRED_READ_TABLES if t not in tables]
+        if missing_tables:
+            raise SchemaOutdatedError(
+                f"index at {db_path} has an older or incomplete schema "
+                f"(missing table(s): {', '.join(missing_tables)}): "
+                "run `session-recall index` to migrate it.")
+        missing_cols: list[str] = []
+        chunk_cols = {row[1] for row in self.db.execute("PRAGMA table_info(chunks)")}
+        for col in _COLS:
+            if col not in chunk_cols:
+                missing_cols.append(f"chunks.{col}")
+        indexed_cols = {
+            row[1] for row in self.db.execute("PRAGMA table_info(indexed_files)")
+        }
+        for col in ("path", "sig", "source"):
+            if col not in indexed_cols:
+                missing_cols.append(f"indexed_files.{col}")
+        if missing_cols:
+            raise SchemaOutdatedError(
+                f"index at {db_path} has an older schema "
+                f"(missing column(s): {', '.join(missing_cols)}): "
+                "run `session-recall index` to migrate it.")
 
     def _assert_dim_matches(self, db_path: Path) -> None:
         """vec0 tables are fixed-width, so an index built with another embedder cannot
@@ -548,7 +629,8 @@ class Store:
         self.db.rollback()
 
     def close(self):
-        self.db.commit()  # no-op when nothing is pending; saves ad-hoc writers
+        if not self.read_only:
+            self.db.commit()  # no-op when nothing is pending; saves ad-hoc writers
         self.db.close()
 
 
