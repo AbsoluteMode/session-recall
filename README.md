@@ -30,7 +30,7 @@ Your coding agents remember the current chat. Your work lives across months of c
 resumed sessions, parallel subscriptions, worktrees, different agents.
 
 Session Recall turns that history into one local-first index and serves it back through
-five focused MCP tools. A fresh session can recover what Codex worked out yesterday and
+six focused MCP tools. A fresh session can recover what Codex worked out yesterday and
 what Claude Code rejected three months ago — with links back to the actual turns, tool
 output, and reasoning. Not a summary file someone maintains by hand: the original
 conversation stays the source of truth.
@@ -67,23 +67,26 @@ conversation stays the source of truth.
   was made: *"we picked X for compatibility with Y — before changing anything, make sure Y
   survives."*
 
-## Five tools, one workflow
+## Six tools, one workflow
 
 The interface stays deliberately small:
 
 | MCP tool | Use it when |
 |---|---|
 | `recall_search(query)` | You remember the idea, not the wording |
+| `explore(question)` | You want a research agent to dig through sessions and answer why / how something was decided |
 | `expand_around(session_id, uuid)` | You found an anchor and need the surrounding evidence |
-| `step(session_id, uuid, direction)` | You need the adjacent raw turn without another search |
+| `step(session_id, uuid, direction)` | You need one adjacent raw turn (`count`-th in that direction) without another search |
 | `grep(pattern)` | You know an exact error, symbol, path, or identifier |
 | `recent_sessions()` | You want the freshest work — and the index freshness |
 
 ```mermaid
 flowchart LR
     Q["describe the old problem"] --> S["recall_search"]
+    W["why / how did we decide?"] --> EX["explore"]
     X["exact error / symbol / path"] --> G["grep"]
     S --> A["anchor: session + turn"]
+    EX --> A
     G --> A
     A --> E["expand_around"]
     E <--> T["step next / prev"]
@@ -91,12 +94,18 @@ flowchart LR
     R["what is current?"] --> RS["recent_sessions"]
 ```
 
-Every discovery tool accepts an optional `source` (`claude` | `codex` | `cursor` | `antigravity`), a
-`scope_cwd` to narrow results to the current repo (worktrees collapse to the repo root), and
-local calendar dates (`on_date`, or `start_date` / `end_date`, plus an IANA `timezone`).
-Ranked anchors carry provenance and a human-readable timestamp. `grep` scans **all** indexed
-transcripts on demand — including under-the-hood turns (tool output, thinking) that never
-became search chunks. On-demand only: no proactive context injection into every prompt.
+Every discovery tool accepts an optional `source` (`claude` | `codex` | `cursor` | `antigravity`),
+`project`, and `scope_cwd` to narrow results to the current repo (worktrees collapse to the repo
+root); `recall_search`, `grep`, and `recent_sessions` also accept local calendar dates (`on_date`,
+or `start_date` / `end_date`, plus an IANA `timezone`). Ranked anchors carry provenance and a
+human-readable timestamp. `expand_around` and `step` truncate each turn to 2,000 characters by
+default (`full=true` returns the whole turn); `step` returns a single turn (`count`-th in that
+direction), while `expand_around` returns a window. `grep` scans **all** indexed transcripts on
+demand — including under-the-hood turns (tool output, thinking) that never became search chunks —
+and defaults to 20 matches in MCP (100 in the CLI). `explore` runs on a local OpenAI-compatible
+model (`SESSION_RECALL_EXPLORE_URL`) or a team hub, returns cited evidence (`session_id` + `uuid`),
+and omits its `tool_calls` trace unless `debug=true`. On-demand only: no proactive context
+injection into every prompt.
 
 **Which project a session belongs to.** A hit's `project` is the folder the session was
 launched in; its `repos` are what that session actually worked on. Every path its tool calls
@@ -134,9 +143,11 @@ stays pure relevance. A meta-docs hit older than 30 days carries `"stale": true`
 }
 ```
 
-`recall_search` answers `{"anchors": [...], "degraded": null | "reason"}`. When `degraded`
-is set, the embedding provider was unreachable and only literal matching ran — the agent can
-say so instead of mistaking a lexical miss for an empty history.
+`recall_search` answers `{"anchors": [...], "degraded": null | "reason"}`, plus a `"notice"`
+line whenever `degraded` is set so the agent passes the failure on to you (`explore` includes
+`"notice"` on degradation too). `fts-only` means the embedding provider was unreachable and only
+literal matching ran; `no-rerank` means the reranker did not respond (hits are real via rank
+fusion, in a cruder order).
 
 </details>
 
@@ -269,7 +280,7 @@ flowchart TB
     I --> R["raw trace, kept local"]
     V --> DB["SQLite · sqlite-vec KNN · FTS5"]
     R --> DB
-    DB --> MCP["five on-demand MCP tools"]
+    DB --> MCP["six on-demand MCP tools"]
     MCP --> A["Claude Code · Codex · Cursor · Antigravity · any MCP client"]
 ```
 
@@ -294,7 +305,10 @@ Indexing is incremental and cheap on live transcripts: they are append-only, so 
 chunks are matched by content hash and their vectors reused — only new turns hit the
 embedding provider. Moving a Codex rollout into the archive also reuses its vectors. Each
 file indexes in its own transaction; a failing file is logged and retried next run, never
-aborting the rest.
+aborting the rest. Readers — the local MCP server, `share serve`/`notify`, and read-only CLI
+commands (`search`, `recent`, `grep`, `health`) — open the SQLite index read-only without
+creating an empty database; only `index` and `prune` write, and the MCP server detects a rebuilt
+index file automatically without restart.
 
 ## CLI cheat sheet
 
@@ -491,16 +505,19 @@ and timers see it too.
 Pairing is a one-time ceremony with a short SAS check, then asking is one command:
 
 ```bash
-session-recall share init            # once per device, both sides
-session-recall share invite          # you: prints a one-time code
-session-recall share join <code>     # colleague: accepts it
-session-recall share complete        # you: finish the handshake
-session-recall share trust <name>    # both: confirm the SAS matched, name the peer
-session-recall share allow <name> <project>
-session-recall share notify          # owner side: worker + approval loop
+session-recall share init <your-name>  # once per device, both sides
+session-recall share invite            # you: prints a one-time code
+session-recall share join <code>       # colleague: accepts it
+session-recall share complete          # you: finish the handshake
+session-recall share trust <petname>   # both: confirm the SAS matched, name the peer
+session-recall share allow <project> --to <petname>
+session-recall share notify            # owner side: worker + Telegram approval loop (after share tg-setup)
 
-session-recall share ask <name> "how did you fix the local X launch?"
-session-recall share fetch           # collect the answers
+session-recall share ask <petname> \
+  --doing "setting up local X service from main" \
+  --problem "startup fails on auth token refresh loop" \
+  --want "how did you fix the local X launch?"
+session-recall share fetch             # collect the answers
 ```
 
 </details>
