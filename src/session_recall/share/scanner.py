@@ -84,3 +84,19 @@ def redact(text: str) -> tuple[str, int]:
         text, hits = pattern.subn(f"[REDACTED:{kind}]", text)
         count += hits
     return text, count
+
+
+def has_secret_crossing(text: str, pos: int) -> bool:
+    """True when an auto-redacted secret starts before `pos` and ends after it.
+
+    Used on resume to detect a previous partial upload that cut right through
+    a format-shaped secret; the client then resends from zero so the leaked
+    prefix on the hub is overwritten and the full secret is redacted locally.
+    """
+    for kind, pattern in _PATTERNS:
+        if kind not in _AUTO_REDACT:
+            continue
+        for m in pattern.finditer(text):
+            if m.start() < pos < m.end():
+                return True
+    return False

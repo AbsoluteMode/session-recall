@@ -63,6 +63,8 @@ def add_parser(sub) -> None:
                     help="accept the disclosure without the interactive prompt")
     pp = hsub.add_parser("push", help="upload new transcript bytes to the hub")
     pp.add_argument("--quiet", action="store_true", help="only print the summary")
+    pp.add_argument("--yes", action="store_true",
+                    help="accept an updated disclosure without the interactive prompt")
     ap = hsub.add_parser("ask", help="ask the team's history a question")
     ap.add_argument("question")
     ap.add_argument("-k", type=int, default=12, help="fragments to retrieve")
@@ -123,7 +125,8 @@ def _print_exploration(result: dict, as_json: bool = False) -> None:
 
 def _member(args) -> int | None:
     """Member-side commands. Return None when `args` is not one of them."""
-    from .client import CONFIG_PATH, CONSENT, HubConfig, HubError, join, push
+    from .client import (CONFIG_PATH, CONSENT, CONSENT_VERSION, HubConfig,
+                         HubError, join, push)
 
     if args.hub_cmd == "join":
         print(CONSENT)
@@ -153,6 +156,20 @@ def _member(args) -> int | None:
         if cfg is None:
             print("эта машина не подключена — сначала `session-recall hub join`")
             return 1
+        if cfg.scope != "guest" and cfg.consent_version < CONSENT_VERSION:
+            print(f"Условия подключения обновились "
+                  f"(было v{cfg.consent_version}, стало v{CONSENT_VERSION}):\n")
+            print(CONSENT)
+            if not getattr(args, "yes", False):
+                try:
+                    answer = input(
+                        "Принять обновлённые условия и продолжить загрузку? [y/N] ")
+                except EOFError:
+                    answer = ""
+                if answer.strip().lower() not in ("y", "yes", "д", "да"):
+                    print("отменено — ничего не отправлено")
+                    return 1
+            cfg.accept_consent()
         try:
             stats = push(cfg, progress=None if args.quiet else print)
         except HubError as failure:
@@ -199,7 +216,9 @@ def _member(args) -> int | None:
             print("не подключено к хабу (solo-режим: индекс остаётся локальным)")
             return 0
         print(json.dumps({"url": cfg.url, "config": str(CONFIG_PATH),
-                          "consented": cfg.consented, "scope": cfg.scope}, indent=2))
+                          "consented": cfg.consented,
+                          "consent_version": cfg.consent_version,
+                          "scope": cfg.scope}, indent=2))
         return 0
 
     if args.hub_cmd == "leave":

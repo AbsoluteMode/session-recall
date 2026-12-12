@@ -347,17 +347,14 @@ def make_handler(hub: Hub):
             raw_len = body.get("raw_len")
             if raw_len is not None and (not isinstance(raw_len, int) or raw_len < 0):
                 return self._send(400, {"error": "raw_len must be a non-negative int"})
-            # Mask BEFORE the bytes touch the disk: a credential that lands in
-            # the transcript tree is already in the backup and already indexed
-            # by the time anyone notices. surrogateescape keeps a transcript
-            # with odd bytes byte-exact instead of failing the upload.
-            text = data.decode("utf-8", errors="surrogateescape")
-            masked, hits = hub.secret_map.mask(text)
-            stored = masked.encode("utf-8", errors="surrogateescape")
-            size = storage.append(hub.transcripts, owner, path, offset, stored,
-                                  hub.ledger,
-                                  received_len=raw_len if raw_len is not None
-                                  else len(data))
+            # Mask BEFORE the bytes touch the disk (including any secret split
+            # across the previous chunk's tail): a credential that lands in the
+            # transcript tree is already in the backup and already indexed by
+            # the time anyone notices.
+            size, hits = storage.append_masked(
+                hub.transcripts, owner, path, offset, data, hub.ledger,
+                hub.secret_map,
+                received_len=raw_len if raw_len is not None else len(data))
             self._send(200, {"size": size, "masked": hits})
 
         def _search(self, owner: str, body: dict) -> None:
