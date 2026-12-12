@@ -69,7 +69,7 @@ def test_peer_name_is_an_inert_code_span():
     """Short strings stay on one line, but still cannot carry markup."""
     c = _cand(peer_name="egor*_[")
     header = preview(c, markdown=True).splitlines()[0]
-    assert header == "📥 *request from* `egor*_[`"
+    assert header == f"`[{c.id} v{c.version}]` 📥 *request from* `egor*_[`"
 
 
 # -- readability -------------------------------------------------------------
