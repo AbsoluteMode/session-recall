@@ -189,6 +189,25 @@ def _compile_u_escape_re(alts: list[bytes]) -> "re.Pattern[bytes] | None":
     return re.compile(b"\\\\u(?:" + b"|".join(branches) + b")")
 
 
+def _encode_anchor_ascii_u(anchor: str) -> bytes:
+    """Encode `anchor` keeping every char in 0x20..0x7F literal and encoding
+    every char >= 0x80 as lowercase \\uXXXX (or surrogate pair \\uXXXX\\uYYYY).
+
+    Built directly from the A=[0x20..0x7F] / U=[>=0x80] partition rather than
+    json.dumps(ensure_ascii=True), which escapes 0x7F (DEL) as \\u007f and
+    would otherwise miss raw `\\x7f\\u0440` when U has only one character.
+    """
+    parts: list[bytes] = []
+    for ch in anchor:
+        cp = ord(ch)
+        if cp < 0x80:
+            parts.append(bytes((cp,)))
+        else:
+            for cu in _utf16_units(ch):
+                parts.append(f"\\u{cu:04x}".encode("ascii"))
+    return b"".join(parts)
+
+
 def _extract_safe_anchor(pattern: str) -> str | None:
     """Pick the most selective substring of `pattern` that cannot be altered by
     JSON structural formatting or number re-serialization in `json.dumps`.
@@ -197,12 +216,14 @@ def _extract_safe_anchor(pattern: str) -> str | None:
     must contain this anchor inside a JSON string (or an unescaped boolean/null
     literal), so prefiltering raw bytes on the anchor has zero false negatives.
     Returns None when no safe anchor exists (e.g. purely structural/numeric
-    patterns), in which case grep falls back to streaming JSON parse.
+    patterns or lone surrogates), in which case grep falls back to streaming
+    JSON parse.
     """
     runs: list[str] = []
     cur: list[str] = []
     for ch in pattern:
-        if ch in _GREP_UNSAFE_ANCHOR_CHARS:
+        cp = ord(ch)
+        if ch in _GREP_UNSAFE_ANCHOR_CHARS or 0xD800 <= cp <= 0xDFFF:
             if cur:
                 runs.append("".join(cur))
                 cur = []
@@ -243,7 +264,7 @@ class _RawPrefilter:
     def __init__(self, anchor: str):
         self.anchor = anchor
         self.utf8_needle = anchor.encode("utf-8")
-        ascii_escaped = json.dumps(anchor, ensure_ascii=True)[1:-1].encode("ascii")
+        ascii_escaped = _encode_anchor_ascii_u(anchor)
         self.ascii_needle: bytes | None = (
             ascii_escaped if ascii_escaped != self.utf8_needle else None
         )
@@ -316,10 +337,12 @@ class _RawPrefilter:
             return True
         return False
 
-    def file_may_match(self, path: str, deadline: float | None = None) -> bool:
+    def file_may_match(self, path: str, deadline: float | None = None,
+                       block_bytes: int | None = None) -> bool:
         """Stream a file in fixed-size blocks with overlap; never mmaps so
         growing, empty, truncated, or Windows-locked transcripts stay safe."""
-        block_size = max(_GREP_BLOCK_BYTES, self.overlap * 2)
+        base_block = _GREP_BLOCK_BYTES if block_bytes is None else block_bytes
+        block_size = max(base_block, self.overlap * 2)
         tail = b""
         blocks = 0
         with open(path, "rb") as handle:

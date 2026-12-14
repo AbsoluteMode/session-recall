@@ -661,3 +661,319 @@ def test_cli_grep_warns_on_stderr_when_partial(tmp_path, monkeypatch, capsys):
     assert rc == 0
     assert "CLI_PARTIAL_MARK" in captured.out
     assert "partial:" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# Multi-format encoding fuzzer (Claude + Codex + Antigravity, single-char
+# anchors, DEL/0x7f + non-ASCII mixes, uppercase/lowercase \uXXXX, surrogate
+# pairs, \/, short escapes, and tiny block sizes forcing boundary crossings).
+# ---------------------------------------------------------------------------
+
+_FUZZ_ALPHA = (
+    list("abcdefXYZ0189 _-/.:,{}[]\"\\\n\t\r\b\f\x1b\x7f")
+    + list("привет≠ЖЁяñü中文😀🚀\u2028\xa0")
+)
+
+
+def _fuzz_enc_str(rng: random.Random, text: str) -> str:
+    short = {
+        '"': '\\"', "\\": "\\\\", "\n": "\\n",
+        "\t": "\\t", "\r": "\\r", "\b": "\\b", "\f": "\\f",
+    }
+
+    def u(cu: int, upper: bool) -> str:
+        hx = f"{cu:04x}"
+        return "\\u" + (hx.upper() if upper else hx)
+
+    def enc_char(ch: str) -> str:
+        r = rng.random()
+        cp = ord(ch)
+
+        def uesc(upper: bool) -> str:
+            if cp > 0xFFFF:
+                c = cp - 0x10000
+                return u(0xD800 + (c >> 10), upper) + u(
+                    0xDC00 + (c & 0x3FF), rng.random() < 0.5
+                )
+            return u(cp, upper)
+
+        if ch in short:
+            return short[ch] if r < 0.7 else uesc(r < 0.85)
+        if cp < 0x20:
+            return uesc(r < 0.5)
+        if ch == "/" and r < 0.3:
+            return "\\/"
+        if r < 0.25:
+            return uesc(r < 0.12)
+        return ch
+
+    return '"' + "".join(enc_char(c) for c in text) + '"'
+
+
+def run_fuzz_seed(
+    root: Path,
+    seed: int,
+    n_patterns: int = 250,
+    *,
+    n_claude: int = 8,
+    n_codex: int = 4,
+    n_antigravity: int = 4,
+    block_bytes: int | None = 128,
+) -> dict[str, int]:
+    """Generate a randomized multi-format corpus and compare fast Recall.grep
+    against the legacy full-parse oracle. Raises AssertionError on any mismatch.
+    """
+    import session_recall.retrieve as retrieve_mod
+
+    rng = random.Random(seed)
+
+    def rand_text() -> str:
+        return "".join(rng.choice(_FUZZ_ALPHA) for _ in range(rng.randint(5, 50)))
+
+    cdir = root / "claude" / "-work-fz"
+    cdir.mkdir(parents=True)
+    xdir = root / "codex" / "2026" / "06" / "10"
+    xdir.mkdir(parents=True)
+    aroot = root / "agy"
+    agy_summaries: list[str] = []
+
+    files_for_blobs: list[tuple[Path, str]] = []
+
+    # 1. Claude files
+    for f in range(n_claude):
+        lines = []
+        for i in range(rng.randint(3, 8)):
+            txt = rand_text()
+            role = rng.choice(["user", "assistant"])
+            num = rng.choice(["1e3", "42", "0.50", "-7", "1E+2"])
+            if rng.random() < 0.3:
+                content = (
+                    f'[{{"type":"tool_result","tool_use_id":"t{i}",'
+                    f'"content":{_fuzz_enc_str(rng, txt)}}}]'
+                )
+            elif role == "assistant":
+                content = f'[{{"type":"text","text":{_fuzz_enc_str(rng, txt)}}}]'
+            else:
+                content = _fuzz_enc_str(rng, txt)
+            sep = rng.choice([":", ": ", " : "])
+            lines.append(
+                f'{{"type"{sep}"{role}","uuid":"c{f}-{i}","sessionId":"cs{f % 4}",'
+                f'"cwd":"/work/fz","timestamp":"2026-06-{1 + (f % 20):02d}T10:{i:02d}:00Z",'
+                f'"n"{sep}{num}, "signature":{_fuzz_enc_str(rng, rand_text())},'
+                f'"message":{{"role":"{role}","content":{content}}}}}'
+            )
+        p = cdir / f"sess{f}.jsonl"
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        files_for_blobs.append((p, "claude"))
+
+    # 2. Codex files
+    for f in range(n_codex):
+        sid = f"00000000-0000-4000-8000-{seed:06d}{f:06d}"
+        lines = [
+            f'{{"type":"session_meta","timestamp":"2026-06-10T10:00:00Z",'
+            f'"payload":{{"id":"{sid}","cwd":"/work/fz","git":{{"branch":"main"}}}}}}'
+        ]
+        for i in range(rng.randint(3, 7)):
+            txt = rand_text()
+            sep = rng.choice([":", ": "])
+            kind = rng.choice(["user", "agent", "tool", "turn_ctx"])
+            if kind == "turn_ctx":
+                lines.append(
+                    f'{{"type":"turn_context","timestamp":"2026-06-10T10:{i:02d}:00Z",'
+                    f'"payload":{{"cwd":"/work/fz"}}}}'
+                )
+            elif kind == "tool":
+                lines.append(
+                    f'{{"type":"response_item","timestamp":"2026-06-10T10:{i:02d}:00Z",'
+                    f'"payload":{{"type":"function_call_output","output"{sep}'
+                    f'{_fuzz_enc_str(rng, txt)},"encrypted_content":{_fuzz_enc_str(rng, rand_text())}}}}}'
+                )
+            elif kind == "agent":
+                lines.append(
+                    f'{{"type":"event_msg","timestamp":"2026-06-10T10:{i:02d}:00Z",'
+                    f'"payload":{{"type":"agent_message","message"{sep}{_fuzz_enc_str(rng, txt)}}}}}'
+                )
+            else:
+                lines.append(
+                    f'{{"type":"event_msg","timestamp":"2026-06-10T10:{i:02d}:00Z",'
+                    f'"payload":{{"type":"user_message","message"{sep}{_fuzz_enc_str(rng, txt)}}}}}'
+                )
+        p = xdir / f"rollout-{f:03d}-{sid}.jsonl"
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        files_for_blobs.append((p, "codex"))
+
+    # 3. Antigravity files
+    for f in range(n_antigravity):
+        sid = f"11111111-0000-4000-8000-{seed:06d}{f:06d}"
+        logs = aroot / "brain" / sid / "logs"
+        logs.mkdir(parents=True)
+        lines = []
+        for i in range(rng.randint(3, 7)):
+            txt = rand_text()
+            sep = rng.choice([":", ": "])
+            kind = rng.choice(["user", "model", "tool"])
+            if kind == "user":
+                lines.append(
+                    f'{{"step_index":{i},"source":"USER_EXPLICIT","type":"USER_INPUT",'
+                    f'"created_at":"2026-06-12T10:{i:02d}:00Z","content"{sep}'
+                    f'{_fuzz_enc_str(rng, "<USER_REQUEST>\\n" + txt + "\\n</USER_REQUEST>")}}}'
+                )
+            elif kind == "model":
+                lines.append(
+                    f'{{"step_index":{i},"source":"MODEL","type":"PLANNER_RESPONSE",'
+                    f'"created_at":"2026-06-12T10:{i:02d}:00Z","content"{sep}'
+                    f'{_fuzz_enc_str(rng, txt)}}}'
+                )
+            else:
+                lines.append(
+                    f'{{"step_index":{i},"source":"MODEL","type":"GENERIC",'
+                    f'"created_at":"2026-06-12T10:{i:02d}:00Z","content"{sep}'
+                    f'{_fuzz_enc_str(rng, txt)}}}'
+                )
+        p = logs / "transcript_full.jsonl"
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        agy_summaries.append(json.dumps({
+            "conversation_id": sid, "cwd": "/work/fz", "sidechain": False,
+        }))
+        files_for_blobs.append((p, "antigravity"))
+
+    (aroot / "conversation_summaries.jsonl").write_text(
+        "\n".join(agy_summaries) + "\n", encoding="utf-8"
+    )
+
+    store = Store(root / "fz.db")
+    emb = FakeEmbedder()
+    index_corpus(
+        store, emb, root / "claude",
+        codex_dirs=[root / "codex"],
+        antigravity_dirs=[aroot],
+    )
+    recall = Recall(store, emb, None)
+
+    blobs: list[str] = []
+    for path, src in files_for_blobs:
+        for ev in iter_transcript_events(str(path), source=src):
+            blobs.append(json.dumps(sanitize_raw(ev.obj), ensure_ascii=False))
+
+    # Build pattern list: every single character in _FUZZ_ALPHA + random slices
+    patterns: list[str] = list(_FUZZ_ALPHA)
+    for _ in range(n_patterns):
+        b = rng.choice(blobs)
+        length = rng.randint(1, 14)
+        start = rng.randrange(0, max(1, len(b) - length))
+        pat = b[start:start + length]
+        if rng.random() < 0.08:
+            pat = rand_text()[:rng.randint(1, 6)]
+        if pat:
+            patterns.append(pat)
+
+    orig_block = retrieve_mod._GREP_BLOCK_BYTES
+    if block_bytes is not None:
+        retrieve_mod._GREP_BLOCK_BYTES = block_bytes
+    hits_total = 0
+    try:
+        for pat in patterns:
+            old = {(a.source, a.session_id, a.uuid) for a in _legacy_grep(recall, pat)}
+            new = {
+                (a.source, a.session_id, a.uuid)
+                for a in recall.grep(pat, limit=10_000, time_budget_s=None)
+            }
+            hits_total += len(old)
+            assert old == new, (
+                f"seed={seed} pat={pat!r} missing={sorted(old - new)[:3]} "
+                f"extra={sorted(new - old)[:3]}"
+            )
+    finally:
+        retrieve_mod._GREP_BLOCK_BYTES = orig_block
+        store.close()
+    return {"events": len(blobs), "patterns": len(patterns), "hits": hits_total}
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_fuzz_prefilter_zero_false_negatives_all_formats(tmp_path, seed):
+    """Property fuzzer across Claude, Codex, and Antigravity with random JSON
+    escapes (incl. DEL 0x7f + Cyrillic, uppercase/lowercase \\uXXXX, surrogate
+    pairs, \\/), single-char anchors, and tiny 128-byte block reads."""
+    stats = run_fuzz_seed(tmp_path / f"s{seed}", seed=seed, n_patterns=200, block_bytes=128)
+    assert stats["events"] > 30 and stats["hits"] > 0
+
+
+def test_block_boundary_crossing_escapes_and_lone_surrogate(tmp_path, monkeypatch):
+    """Matches crossing the read-block boundary (both tiny blocks and >1 MiB
+    lines) must never be missed for DEL+\\uXXXX, uppercase surrogate pairs, or
+    mixed UTF-8+\\uXXXX; lone-surrogate patterns must not crash."""
+    import session_recall.retrieve as retrieve_mod
+
+    proj = tmp_path / "projects" / "-work-bnd"
+    proj.mkdir(parents=True)
+    # Place each tricky sequence right across a 1 MiB boundary in a >2 MiB line
+    p = proj / "boundary.jsonl"
+    pad1 = "a" * (1024 * 1024 - 105)
+    pad2 = "b" * (1024 * 1024 - 30)
+    raw_line = (
+        '{"type":"user","uuid":"bnd1","sessionId":"sbnd","cwd":"/work/bnd",'
+        '"timestamp":"2026-06-15T10:00:00Z","message":{"role":"user","content":"'
+        + pad1 + "\x7f\\u0440\\uD83D\\uDE00" + pad2 + "п\\u0440ивет" + '"}}\n'
+    )
+    p.write_text(raw_line, encoding="utf-8")
+
+    store = Store(tmp_path / "bnd.db")
+    index_corpus(store, FakeEmbedder(), tmp_path / "projects")
+    recall = Recall(store, FakeEmbedder(), None)
+    try:
+        for pat in ("\x7fр", "\x7fр😀", "😀", "привет"):
+            assert [h.uuid for h in recall.grep(pat)] == ["bnd1"], f"missed {pat!r} at 1 MiB"
+
+        # Same checks under a tiny 64-byte read block so every escape crosses blocks
+        monkeypatch.setattr(retrieve_mod, "_GREP_BLOCK_BYTES", 64)
+        for pat in ("\x7fр", "\x7fр😀", "😀", "привет"):
+            assert [h.uuid for h in recall.grep(pat)] == ["bnd1"], f"missed {pat!r} at 64 B"
+
+        # Lone surrogate pattern falls back cleanly instead of raising UnicodeEncodeError
+        assert recall.grep("\ud800") == []
+    finally:
+        store.close()
+
+
+def test_hub_grep_mixed_version_compatibility(tmp_path, monkeypatch):
+    """Rolling upgrades across team machines must work in both directions:
+    1) New client <-> old hub (response has `anchors` only, no `degraded` key).
+    2) Old client <-> new hub (response includes `degraded`; old client reads
+       only `anchors` and ignores unknown keys).
+    """
+    # 1. New RemoteRecall + server.grep against an old hub omitting `degraded`
+    old_hub_payload = {
+        "anchors": [{
+            "session_id": "s-old", "uuid": "u-1", "role": "user",
+            "snippet": "CONSENT_VERSION hit", "score": 1.0,
+            "project": "app", "when": 1780000000, "source": "claude",
+            "owner": "bob",
+        }]
+    }
+    remote = RemoteRecall(HubConfig(url="http://old-hub", key="k"))
+    monkeypatch.setattr(remote, "_post", lambda path, body: old_hub_payload)
+    res = remote.grep("CONSENT_VERSION")
+    assert len(res) == 1 and res[0].session_id == "s-old" and res[0].owner == "bob"
+    assert res.degraded is None
+
+    monkeypatch.setattr(server, "_recall", remote)
+    monkeypatch.setattr(server, "_recall_handle", None)
+    try:
+        mcp_out = server.grep("CONSENT_VERSION")
+        assert mcp_out["degraded"] is None and "notice" not in mcp_out
+        assert len(mcp_out["anchors"]) == 1 and mcp_out["anchors"][0]["owner"] == "bob"
+    finally:
+        monkeypatch.setattr(server, "_recall", None)
+        monkeypatch.setattr(server, "_recall_handle", None)
+
+    # 2. Old client parsing a new hub payload containing `degraded`
+    new_hub_payload = {
+        "anchors": old_hub_payload["anchors"],
+        "degraded": "partial: grep time budget (20.0s) exceeded",
+    }
+    # Legacy RemoteRecall.grep literally did: self._anchors(body.get("anchors", []))
+    old_client_anchors = RemoteRecall._anchors(new_hub_payload.get("anchors", []))
+    assert len(old_client_anchors) == 1
+    assert old_client_anchors[0].session_id == "s-old"
+    assert old_client_anchors[0].owner == "bob"
+

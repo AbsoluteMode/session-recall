@@ -29,13 +29,15 @@ Route: pointer → `recall_search`; why / how decided → `explore` (when config
    decided" questions, `explore(question, scope_cwd/project/source)` runs multi-step synthesis on a
    local model or hub (pass `debug=true` only if you need `tool_calls`). Preserve any requested
    `source` filter across all calls.
-2. `recall_search` returns `{"anchors": [...], "degraded": null | str}`. A non-null `degraded`
-   means a part of the search did not work, and the answer then carries a `notice` line (`explore`
-   too): put it in your brief so the user learns which part failed. `fts-only` = the embedder was
-   unreachable and the hits are literal keyword matches only — search by exact identifiers
-   instead of paraphrases and never conclude "no history" from a thin degraded result.
+2. `recall_search` and `grep` return `{"anchors": [...], "degraded": null | str}`. A non-null
+   `degraded` means a part of the search did not work, and the answer then carries a `notice` line
+   (`explore` too): put it in your brief so the user learns which part failed. `fts-only` = the
+   embedder was unreachable and the hits are literal keyword matches only — search by exact
+   identifiers instead of paraphrases and never conclude "no history" from a thin degraded result.
    `no-rerank` = the reranker did not respond — the hits are real but crudely ordered, so read
-   further down the list.
+   further down the list. `partial` (on `grep`) = the time budget was reached before scanning every
+   transcript (freshest files were scanned first) — treat a miss as inconclusive and narrow by
+   `project`, `scope_cwd`, `source`, or date range.
 3. Hits are ranked snippets that may span several sessions AND several *different* sub-issues.
    Work out which hits belong to the SAME task vs adjacent ones.
 4. For the best 1-3 hits, `expand_around(session_id, uuid)` to read the surrounding arc
