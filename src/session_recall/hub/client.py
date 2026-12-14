@@ -35,7 +35,7 @@ from .. import config
 from ..share.scanner import has_secret_crossing, redact
 from ..transcripts import (ANTIGRAVITY_SUMMARY_SIDECAR, antigravity_sidecar_text,
                            antigravity_summaries, antigravity_transcript_files)
-from . import storage
+from . import storage, transport
 
 CONFIG_PATH = config.DATA_DIR / "hub.json"
 # Sized from the first real deploy, not from taste. At 256 KB a 3.5 GB
@@ -150,7 +150,7 @@ class HubClient:
                      "Content-Encoding": "gzip",
                      "Authorization": f"Bearer {self.cfg.key}"})
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with transport.urlopen(request, timeout=self.timeout) as response:
                 return json.loads(response.read())
         except urllib.error.HTTPError as failure:
             detail = ""
