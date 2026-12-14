@@ -813,10 +813,14 @@ def run_fuzz_seed(
             sep = rng.choice([":", ": "])
             kind = rng.choice(["user", "model", "tool"])
             if kind == "user":
+                # Built outside the f-string: a backslash inside an f-string
+                # expression is a SyntaxError before Python 3.12.
+                wrapped = _fuzz_enc_str(
+                    rng, "<USER_REQUEST>\\n" + txt + "\\n</USER_REQUEST>")
                 lines.append(
                     f'{{"step_index":{i},"source":"USER_EXPLICIT","type":"USER_INPUT",'
                     f'"created_at":"2026-06-12T10:{i:02d}:00Z","content"{sep}'
-                    f'{_fuzz_enc_str(rng, "<USER_REQUEST>\\n" + txt + "\\n</USER_REQUEST>")}}}'
+                    f'{wrapped}}}'
                 )
             elif kind == "model":
                 lines.append(
