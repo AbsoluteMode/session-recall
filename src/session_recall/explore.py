@@ -280,9 +280,15 @@ class _Session:
             # ~50 s on a hub for a string that occurs nowhere, and probing
             # identifiers that turn out absent is routine for this agent.
             hits = self.recall.keyword(str(pattern), k=_int(limit, 10, 1, 20), **scope)
-        else:
-            hits = self.recall.grep(str(pattern), limit=_int(limit, 10, 1, 20), **scope)
-        return self._anchors(hits)
+            return self._anchors(hits)
+        hits = self.recall.grep(str(pattern), limit=_int(limit, 10, 1, 20), **scope)
+        degraded = getattr(hits, "degraded", None)
+        head = ""
+        if degraded:
+            self.degraded = degraded
+            head = (f"WARNING: grep is incomplete ({degraded}); "
+                    "a miss is inconclusive.\n")
+        return head + self._anchors(hits)
 
     def expand(self, ref="", before=1, after=3, **_):
         name = str(ref).strip()

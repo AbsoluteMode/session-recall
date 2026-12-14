@@ -14,8 +14,10 @@ from .scope import repo_root, in_scope, project_label
 from .snippets import human_ask, query_snippet
 from .timefmt import humanize_ts
 from .transcripts import (
+    GrepBudgetExceeded,
     TranscriptEvent,
     is_navigable,
+    iter_grep_events,
     iter_transcript_events,
     sanitize_raw,
 )
@@ -52,6 +54,23 @@ FTS_MAX = 4096
 # Reciprocal-rank fusion constant for the no-reranker order (the usual 60).
 # WHY: docs/decisions/2026-12-12-loud-degrade-rrf-lean-answers.md
 RRF_K = 60
+# Protective time budget for raw grep so a huge multi-GB corpus never hits the
+# 60s HTTP client timeout on a hub; returns partial freshest-first results with
+# `degraded` set instead of failing.
+# WHY: docs/decisions/2026-12-14-fast-grep.md
+GREP_TIME_BUDGET_S = 20.0
+_GREP_BLOCK_BYTES = 1024 * 1024
+_GREP_UNSAFE_ANCHOR_CHARS = frozenset('"\\{}[]:,')
+_GREP_NUMERIC_CHARS = frozenset("0123456789.+-eE")
+_GREP_CTRL_FIRST: dict[str, bytes] = {
+    "b": b"0008",
+    "t": b"0009",
+    "n": b"000[aA]",
+    "f": b"000[cC]",
+    "r": b"000[dD]",
+}
+_GREP_HEX_U_FIRST = frozenset("u0123456789abcdef")
+_GREP_SPECIAL_LITERALS = frozenset(("Infinity", "-Infinity", "NaN"))
 _TEMPORAL = re.compile(
     r"(?i)(?<!\w)(последн\w*|сейчас|текущ\w*|актуальн\w*|недавн\w*|свеж\w*|"
     r"сегодня|вчера|на этой неделе|latest|newest|current(?:ly)?|recent(?:ly)?|"
@@ -109,6 +128,249 @@ def _turn_key(c) -> tuple:
     if c.source == "claude":
         return (c.source, c.uuid)
     return (c.source, c.session_id, c.uuid)
+
+
+def _utf16_units(ch: str) -> tuple[int, ...]:
+    cp = ord(ch)
+    if cp <= 0xFFFF:
+        return (cp,)
+    cp -= 0x10000
+    return (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
+
+
+def _hex_ci(code_unit: int) -> bytes:
+    parts: list[bytes] = []
+    for ch in f"{code_unit:04x}":
+        if ch.isalpha():
+            parts.append(f"[{ch}{ch.upper()}]".encode("ascii"))
+        else:
+            parts.append(ch.encode("ascii"))
+    return b"".join(parts)
+
+
+def _hex_upper_alts(code_unit: int) -> list[bytes]:
+    """Regex fragments (no lookaheads) matching \\uXXXX with >=1 uppercase A-F."""
+    hx = f"{code_unit:04x}"
+    out: list[bytes] = []
+    for idx, ch in enumerate(hx):
+        if not ch.isalpha():
+            continue
+        head = hx[:idx].encode("ascii")
+        mid = ch.upper().encode("ascii")
+        tail_parts: list[bytes] = []
+        for rest in hx[idx + 1:]:
+            if rest.isalpha():
+                tail_parts.append(f"[{rest}{rest.upper()}]".encode("ascii"))
+            else:
+                tail_parts.append(rest.encode("ascii"))
+        out.append(head + mid + b"".join(tail_parts))
+    return out
+
+
+def _compile_u_escape_re(alts: list[bytes]) -> "re.Pattern[bytes] | None":
+    """Compile \\u(?:...) grouping alternatives by 2-hex-char prefix for fast rejection."""
+    if not alts:
+        return None
+    grouped: dict[bytes, list[bytes]] = {}
+    ungrouped: list[bytes] = []
+    for alt in alts:
+        if len(alt) >= 2 and alt[0] != ord("[") and alt[1] != ord("["):
+            grouped.setdefault(alt[:2], []).append(alt[2:])
+        else:
+            ungrouped.append(alt)
+    branches: list[bytes] = []
+    for prefix in sorted(grouped):
+        tails = sorted(set(grouped[prefix]))
+        if len(tails) == 1:
+            branches.append(prefix + tails[0])
+        else:
+            branches.append(prefix + b"(?:" + b"|".join(tails) + b")")
+    branches.extend(sorted(set(ungrouped)))
+    return re.compile(b"\\\\u(?:" + b"|".join(branches) + b")")
+
+
+def _encode_anchor_ascii_u(anchor: str) -> bytes:
+    """Encode `anchor` keeping every char in 0x20..0x7F literal and encoding
+    every char >= 0x80 as lowercase \\uXXXX (or surrogate pair \\uXXXX\\uYYYY).
+
+    Built directly from the A=[0x20..0x7F] / U=[>=0x80] partition rather than
+    json.dumps(ensure_ascii=True), which escapes 0x7F (DEL) as \\u007f and
+    would otherwise miss raw `\\x7f\\u0440` when U has only one character.
+    """
+    parts: list[bytes] = []
+    for ch in anchor:
+        cp = ord(ch)
+        if cp < 0x80:
+            parts.append(bytes((cp,)))
+        else:
+            for cu in _utf16_units(ch):
+                parts.append(f"\\u{cu:04x}".encode("ascii"))
+    return b"".join(parts)
+
+
+def _extract_safe_anchor(pattern: str) -> str | None:
+    """Pick the most selective substring of `pattern` that cannot be altered by
+    JSON structural formatting or number re-serialization in `json.dumps`.
+
+    Any match of `pattern` in `json.dumps(sanitize_raw(obj), ensure_ascii=False)`
+    must contain this anchor inside a JSON string (or an unescaped boolean/null
+    literal), so prefiltering raw bytes on the anchor has zero false negatives.
+    Returns None when no safe anchor exists (e.g. purely structural/numeric
+    patterns or lone surrogates), in which case grep falls back to streaming
+    JSON parse.
+    """
+    runs: list[str] = []
+    cur: list[str] = []
+    for ch in pattern:
+        cp = ord(ch)
+        if ch in _GREP_UNSAFE_ANCHOR_CHARS or 0xD800 <= cp <= 0xDFFF:
+            if cur:
+                runs.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        runs.append("".join(cur))
+
+    best: str | None = None
+    best_key: tuple[int, int] = (-1, -1)
+    for run in runs:
+        # json.dumps only synthesizes spaces after `:` or `,`, never inside a
+        # non-structural run; stripping outer spaces keeps every interior char.
+        cleaned = run.strip(" ")
+        if not cleaned:
+            continue
+        if all(ch in _GREP_NUMERIC_CHARS for ch in cleaned):
+            continue
+        if cleaned in _GREP_SPECIAL_LITERALS:
+            continue
+        key = (len(cleaned), 0 if "/" in cleaned else 1)
+        if key > best_key:
+            best = cleaned
+            best_key = key
+    return best
+
+
+class _RawPrefilter:
+    """Sound raw-byte prefilter for JSONL transcript grep.
+
+    Skips files and lines in C-speed binary scans without parsing JSON, while
+    guaranteeing zero false negatives across UTF-8, lowercase/uppercase \\uXXXX
+    escapes, UTF-16 surrogate pairs, mixed UTF-8 + \\uXXXX encodings, escaped
+    slashes (\\/), and control-char escape normalization (\\u000a -> \\n, etc.).
+    WHY: docs/decisions/2026-12-14-fast-grep.md
+    """
+
+    def __init__(self, anchor: str):
+        self.anchor = anchor
+        self.utf8_needle = anchor.encode("utf-8")
+        ascii_escaped = _encode_anchor_ascii_u(anchor)
+        self.ascii_needle: bytes | None = (
+            ascii_escaped if ascii_escaped != self.utf8_needle else None
+        )
+        self.has_slash = "/" in anchor
+        self.overlap = max(
+            len(self.utf8_needle),
+            len(self.ascii_needle or b""),
+            12 * len(anchor),
+        )
+
+        # Rare-escape guard: only evaluated when both C-speed literal checks
+        # miss AND `\\u` is present in the buffer. Anchored on literal `\\u` so
+        # CPython's sre jumps directly between `\\u` occurrences.
+        u_alts: list[bytes] = []
+        seen_alts: set[bytes] = set()
+
+        def add_alt(frag: bytes) -> None:
+            if frag not in seen_alts:
+                seen_alts.add(frag)
+                u_alts.append(frag)
+
+        ascii_chars = {ch for ch in anchor if ord(ch) < 0x80}
+        nonascii_chars = sorted({ch for ch in anchor if ord(ch) >= 0x80})
+        for ch in sorted(ascii_chars):
+            add_alt(_hex_ci(ord(ch)))
+        if anchor[0] in _GREP_CTRL_FIRST:
+            add_alt(_GREP_CTRL_FIRST[anchor[0]])
+        if anchor[0] in _GREP_HEX_U_FIRST:
+            add_alt(b"00[01][A-F]")
+        for ch in nonascii_chars:
+            for cu in _utf16_units(ch):
+                for alt in _hex_upper_alts(cu):
+                    add_alt(alt)
+
+        self.rare_u_re = _compile_u_escape_re(u_alts)
+
+        # Mixed UTF-8 + lowercase \\uXXXX can only happen when the anchor has
+        # at least two non-ASCII characters; pure ensure_ascii=True buffers are
+        # rejected in O(1) via bytes.isascii(), and pure UTF-8 buffers fail
+        # mixed_u_re on the first hex prefix.
+        nonascii_count = sum(1 for ch in anchor if ord(ch) >= 0x80)
+        if nonascii_count >= 2:
+            self.mixed_u_re = _compile_u_escape_re([
+                f"{cu:04x}".encode("ascii")
+                for ch in nonascii_chars
+                for cu in _utf16_units(ch)
+            ])
+            self.mixed_utf8_re = re.compile(
+                b"|".join(re.escape(ch.encode("utf-8")) for ch in nonascii_chars)
+            )
+        else:
+            self.mixed_u_re = None
+            self.mixed_utf8_re = None
+
+    def matches(self, buf: bytes) -> bool:
+        if self.utf8_needle in buf:
+            return True
+        if self.ascii_needle is not None and self.ascii_needle in buf:
+            return True
+        if self.has_slash and b"\\/" in buf:
+            return True
+        if b"\\u" not in buf:
+            return False
+        if self.rare_u_re is not None and self.rare_u_re.search(buf) is not None:
+            return True
+        if (self.mixed_u_re is not None
+                and not buf.isascii()
+                and self.mixed_u_re.search(buf) is not None
+                and self.mixed_utf8_re.search(buf) is not None):
+            return True
+        return False
+
+    def file_may_match(self, path: str, deadline: float | None = None,
+                       block_bytes: int | None = None) -> bool:
+        """Stream a file in fixed-size blocks with overlap; never mmaps so
+        growing, empty, truncated, or Windows-locked transcripts stay safe."""
+        base_block = _GREP_BLOCK_BYTES if block_bytes is None else block_bytes
+        block_size = max(base_block, self.overlap * 2)
+        tail = b""
+        blocks = 0
+        with open(path, "rb") as handle:
+            while True:
+                if deadline is not None and (blocks & 7) == 7:
+                    if time.monotonic() >= deadline:
+                        raise GrepBudgetExceeded
+                chunk = handle.read(block_size)
+                if not chunk:
+                    return False
+                buf = tail + chunk if tail else chunk
+                if self.matches(buf):
+                    return True
+                tail = buf[-self.overlap:]
+                blocks += 1
+
+
+def _sig_mtime(sig: str | None, source: str) -> int:
+    """Extract the file freshness epoch from `indexed_files.sig` without stat()."""
+    if not sig:
+        return 0
+    parts = sig.split(":")
+    if source == "cursor" and len(parts) >= 4 and parts[-3].isdigit():
+        val = int(parts[-3])
+        return val // 1000 if val >= 100_000_000_000 else val
+    if len(parts) >= 3 and parts[-2].isdigit():
+        return int(parts[-2])
+    return 0
 
 
 class SearchResult(list):
@@ -565,53 +827,144 @@ class Recall:
         anchors += [self._anchor(c, None, pattern, now) for c in near[:k - len(anchors)]]
         return self._with_repos(anchors)
 
+    def _file_chunk_meta(self, path: str) -> list[tuple[str, str, str, str]]:
+        """Per-file (session_id, project, cwd, source) fallback metadata via
+        idx_chunks_file_path, fetched lazily only for candidate files."""
+        return self.store.db.execute(
+            "SELECT DISTINCT session_id, project, cwd, source "
+            "FROM chunks WHERE file_path = ?",
+            (path,),
+        ).fetchall()
+
     def grep(self, pattern: str, session_id: str | None = None,
              scope_cwd: str | None = None,
              source: str | None = None, limit: int = 20,
              start_ts: int | None = None,
              end_ts: int | None = None,
-             project: str | None = None) -> list[Anchor]:
+             project: str | None = None,
+             time_budget_s: float | None = GREP_TIME_BUDGET_S) -> SearchResult:
         self._validate_source(source)
-        if limit < 1:
-            return []
+        if limit < 1 or not pattern:
+            return SearchResult([])
+        # json.dumps(..., ensure_ascii=False) escapes every control character
+        # below 0x20, so a pattern containing raw control bytes can never match.
+        if any(ord(ch) < 0x20 for ch in pattern):
+            return SearchResult([])
+
+        # WHY: docs/decisions/2026-12-14-fast-grep.md
+        # Scan transcripts freshest-first using a sound raw-byte prefilter
+        # (skipping JSON parsing on non-matching files and lines) and lazy
+        # per-file chunk metadata instead of a full `chunks` table scan.
+        deadline = (
+            time.monotonic() + time_budget_s
+            if time_budget_s is not None and time_budget_s > 0
+            else None
+        )
+        anchor = _extract_safe_anchor(pattern)
+        prefilter = _RawPrefilter(anchor) if anchor is not None else None
+
         root = repo_root(scope_cwd) if scope_cwd else None
         # Sessions that worked on the scoped repo / named project from
         # elsewhere: they pass the filter whatever their cwd says.
         touched_root = self.store.sessions_touching(root=root) if root else set()
         touched_project = (self.store.sessions_touching(repo=project)
                            if project else set())
-        # Per-path chunk metadata. A file can carry SEVERAL (sid, cwd) pairs —
-        # resumed sessions mix sessionIds in one transcript — so this is only a
-        # fast-path skip (skip a file when NO row could match) and a fallback for
-        # turns lacking their own fields; the authoritative filter is per turn.
-        meta: dict[str, list[tuple[str, str, str, str]]] = {}
-        for sid, path, chunk_project, cwd, chunk_source in self.store.db.execute(
-                "SELECT DISTINCT session_id, file_path, project, cwd, source FROM chunks"
-                ).fetchall():
-            meta.setdefault(path, []).append((sid, chunk_project, cwd, chunk_source))
+
         # Scan ALL indexed transcripts, not just chunk-bearing ones: a file whose
         # every turn was filtered at extract (harness boilerplate, tool-only) is
         # exactly the under-the-hood content grep exists for.
-        indexed = self.store.db.execute(
-            "SELECT path, source FROM indexed_files").fetchall()
-        paths = [(p, s or "claude") for p, s in indexed if not source or s == source]
-        known = {p for p, _ in paths}
-        paths += [(p, rows[0][3]) for p, rows in meta.items()
-                  if p not in known and (not source or rows[0][3] == source)]
+        if source:
+            indexed = self.store.db.execute(
+                "SELECT path, sig, source FROM indexed_files WHERE source = ?",
+                (source,),
+            ).fetchall()
+        else:
+            indexed = self.store.db.execute(
+                "SELECT path, sig, source FROM indexed_files "
+                "WHERE source IS NULL OR source != 'metadocs'"
+            ).fetchall()
+
+        candidates: list[tuple[int, str, str]] = []
+        known: set[str] = set()
+        for p, sig, s in indexed:
+            src = s or "claude"
+            known.add(p)
+            candidates.append((_sig_mtime(sig, src), p, src))
+
+        # Compatibility for tests / legacy rows inserted into `chunks` without
+        # `indexed_files`: uses index-only scan on idx_chunks_file_path.
+        chunk_paths = [
+            row[0] for row in self.store.db.execute(
+                "SELECT DISTINCT file_path FROM chunks"
+            ).fetchall()
+            if row[0] not in known
+        ]
+        for p in chunk_paths:
+            row = self.store.db.execute(
+                "SELECT source, MAX(ts) FROM chunks WHERE file_path = ?",
+                (p,),
+            ).fetchone()
+            if not row:
+                continue
+            src = row[0] or "claude"
+            if src == "metadocs":
+                continue
+            if source and src != source:
+                continue
+            candidates.append((int(row[1] or 0), p, src))
+
+        # Order freshest transcripts first (deterministic path tie-break).
+        # When `session_id` is specified, probe files known to hold that session
+        # first so targeted grep hits in milliseconds even on old sessions.
+        sid_files: set[str] = set()
+        if session_id:
+            sid_files = {
+                row[0] for row in self.store.db.execute(
+                    "SELECT DISTINCT file_path FROM chunks WHERE session_id = ?",
+                    (session_id,),
+                ).fetchall()
+            }
+        candidates.sort(
+            key=lambda item: (0 if item[1] in sid_files else 1, -item[0], item[1])
+        )
+
         hits: list[Anchor] = []
-        for path, path_source in paths:
-            rows = meta.get(path)
-            if rows:
-                # Codex and Antigravity files have one stable session id. Claude
-                # resumed/mixed files may contain raw-only secondary sessions
-                # absent from chunks, so their authoritative filter stays per-event.
-                if (path_source in ("codex", "antigravity") and session_id
-                        and not any(s == session_id for s, _, _, _ in rows)):
+        degraded: str | None = None
+        total_files = len(candidates)
+        scanned = 0
+        line_filter = prefilter.matches if prefilter is not None else None
+
+        for _, path, path_source in candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                degraded = (
+                    f"partial: grep time budget ({time_budget_s:.1f}s) exceeded "
+                    f"after scanning {scanned}/{total_files} transcripts — "
+                    f"results are incomplete (freshest files were scanned first); "
+                    f"narrow by project, scope_cwd, source, or date range"
+                )
+                break
+
+            rows: list[tuple[str, str, str, str]] | None = None
+            if path_source in ("codex", "antigravity") and session_id and path not in sid_files:
+                # Codex and Antigravity files have one stable session id. Skip
+                # files whose chunks prove another session without touching disk.
+                rows = self._file_chunk_meta(path)
+                if rows and not any(s == session_id for s, _, _, _ in rows):
+                    scanned += 1
                     continue
+
             try:
+                if prefilter is not None and not prefilter.file_may_match(path, deadline=deadline):
+                    scanned += 1
+                    continue
+                if rows is None:
+                    rows = self._file_chunk_meta(path)
                 # Strictly streaming: the largest local Codex rollout can be
                 # hundreds of MB, and grep touches every indexed transcript.
-                for event in iter_transcript_events(path, source=path_source):
+                for event in iter_grep_events(
+                    path, source=path_source,
+                    line_filter=line_filter, deadline=deadline,
+                ):
                     if start_ts is not None or end_ts is not None:
                         if not event.ts:
                             continue
@@ -651,10 +1004,20 @@ class Recall:
                             source=event.source,
                         ))
                         if len(hits) >= limit:
-                            return self._with_repos(hits)
+                            return SearchResult(self._with_repos(hits))
+                scanned += 1
+            except GrepBudgetExceeded:
+                degraded = (
+                    f"partial: grep time budget ({time_budget_s:.1f}s) exceeded "
+                    f"after scanning {scanned}/{total_files} transcripts — "
+                    f"results are incomplete (freshest files were scanned first); "
+                    f"narrow by project, scope_cwd, source, or date range"
+                )
+                break
             except OSError:
+                scanned += 1
                 continue
-        return self._with_repos(hits)
+        return SearchResult(self._with_repos(hits), degraded)
 
     @staticmethod
     def _grep_label(cwd: str, rows) -> str:

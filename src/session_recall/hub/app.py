@@ -397,13 +397,16 @@ def make_handler(hub: Hub):
             if not isinstance(pattern, str) or not pattern:
                 return self._send(400, {"error": "pattern required"})
             start_ts, end_ts = _range(body)
+            raw_limit = body.get("limit")
+            limit = 20 if raw_limit is None else int(raw_limit)
             hits = hub.recall.grep(
                 pattern, body.get("session_id"), scope_cwd=body.get("scope_cwd"),
-                source=body.get("source"), limit=int(body.get("limit") or 20),
+                source=body.get("source"), limit=limit,
                 start_ts=start_ts, end_ts=end_ts, project=body.get("project"))
             owners = owners_for(hub, (a.session_id for a in hits))
             self._send(200, {
-                "anchors": [_anchor(a, owners.get(a.session_id)) for a in hits]})
+                "anchors": [_anchor(a, owners.get(a.session_id)) for a in hits],
+                "degraded": getattr(hits, "degraded", None)})
 
         def _recent(self, owner: str, body: dict) -> None:
             start_ts, end_ts = _range(body)

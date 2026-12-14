@@ -1038,3 +1038,137 @@ def is_navigable(event: TranscriptEvent) -> bool:
             and payload.get("type") == "message"):
         return False  # mirrored by the canonical event_msg surface
     return bool(event.content)
+
+
+class GrepBudgetExceeded(Exception):
+    """Internal signal raised when a streaming grep scan exceeds its time budget."""
+
+
+def iter_grep_events(
+    path: str | Path,
+    source: str | None = None,
+    *,
+    line_filter=None,
+    deadline: float | None = None,
+) -> Iterator[TranscriptEvent]:
+    """Stream normalized events for raw grep without rendering turn content.
+
+    When ``line_filter`` is provided (callable taking raw JSONL bytes -> bool),
+    lines that cannot match the pattern skip ``json.loads``, timestamp parsing,
+    and role rendering while still advancing ``byte_offset`` so synthetic
+    cursors stay identical to :func:`iter_transcript_events`. For Codex
+    rollouts, ``session_meta`` and ``turn_context`` lines are always parsed so
+    session identity and ``cwd`` stay accurate for later matching lines.
+    """
+    import time as _time
+
+    path = str(path)
+    source = source or detect_source(path)
+    fallback_sid = _codex_id_from_path(path) if source == "codex" else ""
+    session_id = fallback_sid
+    cwd = ""
+    git_branch = ""
+    if source == "antigravity":
+        agy_meta = antigravity_file_header(path)
+        session_id = agy_meta.session_id
+        cwd = agy_meta.cwd
+        git_branch = agy_meta.git_branch
+    saw_meta = False
+    offset = 0
+    with open(path, "rb") as handle:
+        for turn_index, raw in enumerate(handle):
+            if deadline is not None and (turn_index & 255) == 255:
+                if _time.monotonic() >= deadline:
+                    raise GrepBudgetExceeded
+            byte_offset = offset
+            byte_len = len(raw)
+            offset += byte_len
+
+            is_codex_state = (
+                source == "codex"
+                and (b"session_meta" in raw or b"turn_context" in raw)
+            )
+            matched_filter = True if line_filter is None else bool(line_filter(raw))
+            if not matched_filter and not is_codex_state:
+                continue
+
+            try:
+                obj = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+
+            if source == "claude":
+                message = obj.get("message") or {}
+                if not isinstance(message, dict):
+                    message = {}
+                timestamp = str(obj.get("timestamp") or "")
+                sid = str(obj.get("sessionId") or "")
+                yield TranscriptEvent(
+                    source=source, obj=obj, session_id=sid,
+                    uuid=str(obj.get("uuid") or f"claude:{sid}:{byte_offset}"),
+                    cwd=str(obj.get("cwd") or ""), git_branch=str(obj.get("gitBranch") or ""),
+                    ts=parse_ts(timestamp), timestamp=timestamp,
+                    role=str(message.get("role") or obj.get("type") or ""),
+                    type=str(obj.get("type") or ""), content="",
+                    byte_offset=byte_offset, byte_len=byte_len, turn_index=turn_index,
+                )
+                continue
+
+            if source == "cursor":
+                message = obj.get("message") or {}
+                message = message if isinstance(message, dict) else {}
+                timestamp_value = obj.get("timestamp")
+                timestamp = str(timestamp_value or "")
+                sid = str(obj.get("sessionId") or fallback_sid)
+                yield TranscriptEvent(
+                    source=source, obj=obj, session_id=sid,
+                    uuid=str(obj.get("uuid") or f"cursor:{sid}:{byte_offset}"),
+                    cwd=str(obj.get("cwd") or ""), git_branch="",
+                    ts=parse_ts(timestamp_value), timestamp=timestamp,
+                    role=str(message.get("role") or ""),
+                    type=str(obj.get("type") or "cursor_event"), content="",
+                    byte_offset=byte_offset, byte_len=byte_len, turn_index=turn_index,
+                )
+                continue
+
+            if source == "antigravity":
+                timestamp = str(obj.get("created_at") or obj.get("timestamp") or "")
+                role, event_type = _antigravity_role_and_type(obj)
+                yield TranscriptEvent(
+                    source=source, obj=obj, session_id=session_id,
+                    uuid=antigravity_cursor(session_id, byte_offset),
+                    cwd=cwd, git_branch=git_branch,
+                    ts=parse_ts(timestamp), timestamp=timestamp,
+                    role=role, type=event_type, content="",
+                    byte_offset=byte_offset, byte_len=byte_len, turn_index=turn_index,
+                )
+                continue
+
+            payload = obj.get("payload") or {}
+            payload = payload if isinstance(payload, dict) else {}
+            if obj.get("type") == "session_meta":
+                meta_id = str(
+                    payload.get("id") or _codex_uuid_from_path(path)
+                    or payload.get("session_id") or fallback_sid
+                )
+                if not saw_meta:
+                    saw_meta = True
+                    session_id = meta_id
+                cwd = str(payload.get("cwd") or cwd)
+                git = payload.get("git") if isinstance(payload.get("git"), dict) else {}
+                git_branch = str(git.get("branch") or git_branch)
+            elif obj.get("type") == "turn_context":
+                cwd = str(payload.get("cwd") or cwd)
+            if not matched_filter:
+                continue
+            timestamp = str(obj.get("timestamp") or payload.get("timestamp") or "")
+            role, event_type = _codex_role_and_type(obj)
+            yield TranscriptEvent(
+                source=source, obj=obj, session_id=session_id,
+                uuid=codex_cursor(session_id, byte_offset), cwd=cwd, git_branch=git_branch,
+                ts=parse_ts(timestamp), timestamp=timestamp, role=role, type=event_type,
+                content="", byte_offset=byte_offset, byte_len=byte_len,
+                turn_index=turn_index,
+            )

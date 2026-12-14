@@ -142,7 +142,8 @@ def test_local_mcp_server_cannot_write_and_sees_indexer_updates(tmp_path, monkey
         assert any(a["session_id"] == "sb" for a in hits["anchors"])
         assert "sb" in [s["session_id"] for s in server.recent_sessions()]
         grep_hits = server.grep("zirconium telemetry", limit=5)
-        assert any(a["session_id"] == "sb" for a in grep_hits)
+        assert grep_hits["degraded"] is None
+        assert any(a["session_id"] == "sb" for a in grep_hits["anchors"])
         expanded = server.expand_around("sb", "sb-u1", before=0, after=1)
         assert len(expanded) == 2
         stepped = server.step("sb", "sb-u1", "next", count=1)
@@ -249,7 +250,10 @@ def test_mcp_server_when_db_does_not_exist_yet_and_appears_later(tmp_path, monke
         assert "notice" in res
         assert "embedder or reranker" not in res["notice"]
         assert server.recent_sessions() == []
-        assert server.grep("anything") == []
+        grep_empty = server.grep("anything")
+        assert grep_empty["anchors"] == []
+        assert grep_empty["degraded"] and "session-recall index" in grep_empty["degraded"]
+        assert "notice" in grep_empty
         assert server.expand_around("s1", "u1") == []
         assert server.step("s1", "u1", "next") == []
         with pytest.raises(ValueError):
@@ -287,7 +291,7 @@ def test_mcp_server_with_empty_initialized_db(tmp_path, monkeypatch):
         res = server.recall_search("anything", k=5)
         assert res == {"anchors": [], "degraded": None}
         assert server.recent_sessions() == []
-        assert server.grep("anything") == []
+        assert server.grep("anything") == {"anchors": [], "degraded": None}
         assert server._r().store.read_only is True
     finally:
         _cleanup_server_recall()

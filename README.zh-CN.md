@@ -97,9 +97,10 @@ flowchart LR
 `grep` 和 `recent_sessions` 还接受本地日历日期（`on_date`，或 `start_date` / `end_date`，外加
 IANA `timezone`）。排好序的锚点自带出处与人类可读的时间戳。`expand_around` 和 `step` 默认把
 每条轮次截断到 2000 个字符（传 `full=true` 返回完整内容）；`step` 返回单条轮次（该方向第
-`count` 条），而 `expand_around` 返回一个窗口。`grep` 按需扫描**所有**已索引的会话记录——包括
-那些从未成为搜索分块的幕后轮次（工具输出、思考过程）——在 MCP 中默认返回 20 条匹配（CLI 中为
-100 条）。`explore` 运行在本地 OpenAI 兼容模型（`SESSION_RECALL_EXPLORE_URL`）或团队 hub 上，
+`count` 条），而 `expand_around` 返回一个窗口。`grep` 按需从新到旧扫描**所有**已索引的会话记录——包括
+那些从未成为搜索分块的幕后轮次（工具输出、思考过程）——通过无漏报的原始字节预过滤加速，在 MCP
+中默认返回 20 条匹配（CLI 中为 100 条）；MCP 返回 `{"anchors", "degraded"}`（若超大归档触发保护性
+时间预算而返回部分结果而非超时，还会附带 `"notice"`）。`explore` 运行在本地 OpenAI 兼容模型（`SESSION_RECALL_EXPLORE_URL`）或团队 hub 上，
 返回带引用的证据（`session_id` + `uuid`），默认省略 `tool_calls` 轨迹，传 `debug=true` 时才返回。
 一切只按需进行：不会向每条提示词主动注入上下文。
 

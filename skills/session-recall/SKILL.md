@@ -26,10 +26,13 @@ Treat each result's `source` (`claude`, `codex`, `cursor`, or `antigravity`) as 
 5. For deeper grounding, inspect anchors with `expand_around` and walk with `step` (returns ONE
    turn; both truncate turns to 2000 chars unless `full=true`). Use `grep` for exact identifiers
    that semantic search misses. On `explore`, pass `debug=true` only if you need `tool_calls`.
-6. `recall_search` answers `{"anchors": [...], "degraded": null | str}`. When `degraded` is set,
-   the answer carries a `notice` line (`explore` too) — always pass it on to the user. `fts-only`:
-   embedder unreachable, literal matching only — retry with exact identifiers and treat a thin
-   result as inconclusive. `no-rerank`: reranker did not respond — hits are real but crudely ordered.
+6. `recall_search` and `grep` answer `{"anchors": [...], "degraded": null | str}`. When `degraded`
+   is set, the answer carries a `notice` line (`explore` too) — always pass it on to the user.
+   `fts-only`: embedder unreachable, literal matching only — retry with exact identifiers and treat
+   a thin result as inconclusive. `no-rerank`: reranker did not respond — hits are real but crudely
+   ordered. `partial` (on `grep`): the time budget expired before scanning all files (freshest files
+   scanned first) — treat a miss as inconclusive and narrow by `project`, `scope_cwd`, `source`, or
+   date range.
 
 ## Deep-recall execution
 

@@ -468,7 +468,7 @@ def test_mcp_tools_forward_project_and_drop_empty_repos(tmp_path, home, monkeypa
     monkeypatch.setattr(server, "_recall", _recall(_index(tmp_path, home)))
     anchors = server.recall_search("память оркестратора", project="payments")["anchors"]
     assert anchors and anchors[0]["repos"] == ["payments", "food"]
-    assert server.grep("двух уровней", project="payments")
+    assert server.grep("двух уровней", project="payments")["anchors"]
     assert server.recent_sessions(project="payments")[0]["session_id"] == "cross"
     from session_recall.models import Anchor
     bare = server._adict(Anchor(session_id="s", uuid="u", role="doc", snippet="",
