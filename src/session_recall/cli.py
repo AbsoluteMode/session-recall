@@ -242,11 +242,14 @@ def main(argv=None):
             recall = Recall(store, make_embedder(), make_reranker(),
                             metadocs=metadocs_configured())
             start_ts, end_ts = _date_range(args, parser)
-            for a in recall.grep(
-                    args.pattern, session_id=args.session, scope_cwd=args.scope,
-                    source=args.source, limit=args.limit,
-                    start_ts=start_ts, end_ts=end_ts):
+            hits = recall.grep(
+                args.pattern, session_id=args.session, scope_cwd=args.scope,
+                source=args.source, limit=args.limit,
+                start_ts=start_ts, end_ts=end_ts)
+            for a in hits:
                 print(f"{a.source} {a.session_id} {a.uuid} [{a.role}] {a.snippet}")
+            if getattr(hits, "degraded", None):
+                print(f"session-recall: warning: {hits.degraded}", file=sys.stderr)
         elif args.cmd == "prune":
             print(f"pruned {store.prune_deleted(source=args.source)} deleted transcript(s)")
     except BaseException:

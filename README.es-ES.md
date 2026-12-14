@@ -108,9 +108,12 @@ del calendario local (`on_date`, o `start_date` / `end_date`, más un `timezone`
 clasificadas llevan su procedencia y una marca de tiempo legible. `expand_around` y `step`
 recortan cada turno a 2 000 caracteres por defecto (`full=true` devuelve el turno completo);
 `step` devuelve un solo turno (el `count`-ésimo en esa dirección), mientras que `expand_around`
-devuelve una ventana. `grep` escanea bajo demanda **todas** las transcripciones indexadas —
-incluidos los turnos internos (salida de herramientas, razonamiento) que nunca se convirtieron en
-fragmentos de búsqueda — y devuelve hasta 20 coincidencias por defecto en MCP (100 en la CLI).
+devuelve una ventana. `grep` escanea bajo demanda **todas** las transcripciones indexadas, de las
+más recientes a las más antiguas — incluidos los turnos internos (salida de herramientas,
+razonamiento) que nunca se convirtieron en fragmentos de búsqueda — mediante un prefiltro exacto
+de bytes, y devuelve hasta 20 coincidencias por defecto en MCP (100 en la CLI); en MCP devuelve
+`{"anchors", "degraded"}` (más `"notice"` si un archivo enorme alcanza el presupuesto protector de
+tiempo y devuelve resultados parciales en lugar de agotar el tiempo de espera).
 `explore` corre en un modelo local compatible con OpenAI (`SESSION_RECALL_EXPLORE_URL`) o en un
 hub de equipo, devuelve evidencia citada (`session_id` + `uuid`) y omite su traza `tool_calls`
 salvo con `debug=true`. Solo bajo demanda: sin inyección proactiva de contexto en cada prompt.

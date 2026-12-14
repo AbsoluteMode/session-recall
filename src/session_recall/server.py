@@ -90,8 +90,8 @@ class _EmptyRecall:
     def recent_sessions(self, **kwargs) -> list[dict]:
         return []
 
-    def grep(self, pattern: str, session_id: str | None = None, **kwargs) -> list:
-        return []
+    def grep(self, pattern: str, session_id: str | None = None, **kwargs) -> SearchResult:
+        return SearchResult([], degraded=self._reason)
 
     def keyword(self, pattern: str, **kwargs) -> list:
         return []
@@ -319,12 +319,18 @@ def grep(pattern: str, session_id: str | None = None, scope_cwd: str | None = No
          source: str | None = None, limit: int = 20,
          start_date: str | None = None, end_date: str | None = None,
          timezone: str | None = None, on_date: str | None = None,
-         project: str | None = None) -> list[dict]:
-    """On-demand substring scan over raw session transcripts.
+         project: str | None = None) -> dict:
+    """On-demand literal substring scan over raw session transcripts, freshest first.
 
-    Reads every transcript, so it is slow (seconds to a minute) — for an exact
-    identifier try recall_search with it first; use grep for what the index
-    does not hold (tool outputs, filtered turns) or to confirm an absence.
+    Returns {"anchors": [...], "degraded": null | str}, plus "notice" when
+    degraded is set — a line you MUST pass on to the user.
+
+    Scans every indexed transcript (including tool outputs and turns filtered
+    out of semantic chunks) using a byte prefilter so it usually finishes in
+    milliseconds to a couple of seconds. If a very large archive exceeds the
+    protective time budget, returns the freshest matches found so far with
+    `degraded` set ("partial: ...") instead of timing out — treat a miss as
+    inconclusive and narrow by project, scope_cwd, source, or date range.
 
     scope_cwd: pass your current working directory to restrict the scan to the
     current project/repo; omit for a global scan.
@@ -340,9 +346,14 @@ def grep(pattern: str, session_id: str | None = None, scope_cwd: str | None = No
     """
     start_ts, end_ts = date_range_to_epoch(
         start_date, end_date, timezone, on_date=on_date)
-    return [_adict(a) for a in _call(
+    hits = _call(
         "grep", pattern, session_id, scope_cwd=scope_cwd, source=source,
-        limit=limit, start_ts=start_ts, end_ts=end_ts, project=project)]
+        limit=limit, start_ts=start_ts, end_ts=end_ts, project=project)
+    degraded = getattr(hits, "degraded", None)
+    out = {"anchors": [_adict(a) for a in hits], "degraded": degraded}
+    if degraded:
+        out["notice"] = _notice(degraded)
+    return out
 
 
 @mcp.tool()

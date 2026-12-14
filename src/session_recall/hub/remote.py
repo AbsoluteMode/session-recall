@@ -109,12 +109,16 @@ class RemoteRecall:
              scope_cwd: str | None = None, source: str | None = None,
              limit: int = 20, start_ts: int | None = None,
              end_ts: int | None = None,
-             project: str | None = None) -> list[Anchor]:
-        return self._anchors(self._post("/v1/grep", {
+             project: str | None = None) -> SearchResult:
+        if not pattern or limit < 1:
+            return SearchResult([])
+        body = self._post("/v1/grep", {
             "pattern": pattern, "session_id": session_id, "scope_cwd": scope_cwd,
             "source": source, "limit": limit,
             "start_ts": start_ts, "end_ts": end_ts,
-            "project": project}).get("anchors", []))
+            "project": project})
+        return SearchResult(self._anchors(body.get("anchors", [])),
+                            body.get("degraded"))
 
     def recent_sessions(self, scope_cwd: str | None = None, limit: int = 10,
                         source: str | None = None, start_ts: int | None = None,

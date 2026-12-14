@@ -101,8 +101,10 @@ or `start_date` / `end_date`, plus an IANA `timezone`). Ranked anchors carry pro
 human-readable timestamp. `expand_around` and `step` truncate each turn to 2,000 characters by
 default (`full=true` returns the whole turn); `step` returns a single turn (`count`-th in that
 direction), while `expand_around` returns a window. `grep` scans **all** indexed transcripts on
-demand — including under-the-hood turns (tool output, thinking) that never became search chunks —
-and defaults to 20 matches in MCP (100 in the CLI). `explore` runs on a local OpenAI-compatible
+demand, freshest first — including under-the-hood turns (tool output, thinking) that never became
+search chunks — using a sound raw-byte prefilter, and defaults to 20 matches in MCP (100 in the
+CLI); in MCP it returns `{"anchors", "degraded"}` (plus `"notice"` if a huge archive hits the
+protective time budget and returns partial results instead of timing out). `explore` runs on a local OpenAI-compatible
 model (`SESSION_RECALL_EXPLORE_URL`) or a team hub, returns cited evidence (`session_id` + `uuid`),
 and omits its `tool_calls` trace unless `debug=true`. On-demand only: no proactive context
 injection into every prompt.
